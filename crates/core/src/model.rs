@@ -1,0 +1,566 @@
+use serde::{Deserialize, Deserializer, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub enum DisplayMode {
+    #[default]
+    Dynamic,
+    Fit,
+    Scroll,
+}
+
+/// 未知取值回退为 Fit（与现有 C# 的 Normalize 行为一致）；字段缺失 / 显式 `null` 时
+/// 走 `#[serde(default)]` 与 [`de_display_mode`]，均回退为 `Dynamic`。
+impl<'de> Deserialize<'de> for DisplayMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Ok(match text.as_str() {
+            "Dynamic" => DisplayMode::Dynamic,
+            "Scroll" => DisplayMode::Scroll,
+            _ => DisplayMode::Fit,
+        })
+    }
+}
+
+fn default_port() -> u32 {
+    3389
+}
+fn default_desktop_width() -> u32 {
+    1920
+}
+fn default_desktop_height() -> u32 {
+    1080
+}
+fn default_color_depth() -> u32 {
+    32
+}
+fn default_columns() -> u32 {
+    4
+}
+fn default_aspect_ratio() -> String {
+    "16:9".to_string()
+}
+fn default_window_width() -> u32 {
+    1520
+}
+fn default_window_height() -> u32 {
+    920
+}
+fn default_true() -> bool {
+    true
+}
+fn default_sidebar_width() -> u32 {
+    292
+}
+
+/// 把显式 `null` 当作「字段缺失」处理（回退到 `T::default()`）。
+///
+/// `#[serde(default)]` 只覆盖键缺失，不覆盖显式 `null`；现有 C# 写出的 data.json 可能含 null
+/// （C# 加载器会容错并在 Normalize 中修复），若这里直接报错，用户会丢失整份配置。
+fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// 同 [`de_null_default`]，但 null 回退到该字段自己的默认值函数，
+/// 保证「显式 null」与「键缺失」行为完全一致。
+macro_rules! null_tolerant_with_default {
+    ($name:ident, $ty:ty, $fallback:expr) => {
+        fn $name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<$ty, D::Error> {
+            Ok(Option::<$ty>::deserialize(deserializer)?.unwrap_or_else($fallback))
+        }
+    };
+}
+
+null_tolerant_with_default!(de_null_port, u32, default_port);
+null_tolerant_with_default!(de_null_desktop_width, u32, default_desktop_width);
+null_tolerant_with_default!(de_null_desktop_height, u32, default_desktop_height);
+null_tolerant_with_default!(de_null_color_depth, u32, default_color_depth);
+null_tolerant_with_default!(de_null_columns, u32, default_columns);
+null_tolerant_with_default!(de_null_aspect_ratio, String, default_aspect_ratio);
+null_tolerant_with_default!(de_null_window_width, u32, default_window_width);
+null_tolerant_with_default!(de_null_window_height, u32, default_window_height);
+null_tolerant_with_default!(de_null_true, bool, default_true);
+null_tolerant_with_default!(de_null_sidebar_width, u32, default_sidebar_width);
+
+/// `DisplayMode`：缺失 / `null` → `Dynamic`；未知字符串 → `Fit`（与 C# Normalize 一致）。
+fn de_display_mode<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DisplayMode, D::Error> {
+    Ok(match Option::<String>::deserialize(deserializer)? {
+        None => DisplayMode::Dynamic,
+        Some(text) => match text.as_str() {
+            "Dynamic" => DisplayMode::Dynamic,
+            "Scroll" => DisplayMode::Scroll,
+            _ => DisplayMode::Fit,
+        },
+    })
+}
+
+/// `Profiles`：整个数组为 `null` 时回退为空列表；数组内的 `null` 元素直接丢弃
+/// （与 C# 加载器 `if (profile == null) continue;` 一致）。
+fn de_profiles<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<RdpProfile>, D::Error> {
+    Ok(
+        Option::<Vec<Option<RdpProfile>>>::deserialize(deserializer)?
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .collect(),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RdpProfile {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub host: String,
+    #[serde(default = "default_port", deserialize_with = "de_null_port")]
+    pub port: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub username: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub encrypted_password: String,
+    #[serde(default, deserialize_with = "de_display_mode")]
+    pub display_mode: DisplayMode,
+    #[serde(
+        default = "default_desktop_width",
+        deserialize_with = "de_null_desktop_width"
+    )]
+    pub desktop_width: u32,
+    #[serde(
+        default = "default_desktop_height",
+        deserialize_with = "de_null_desktop_height"
+    )]
+    pub desktop_height: u32,
+    #[serde(
+        default = "default_color_depth",
+        deserialize_with = "de_null_color_depth"
+    )]
+    pub color_depth: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub show_connection_bar: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub start_focused: bool,
+    #[serde(skip)]
+    pub password: String,
+    #[serde(skip)]
+    pub password_unavailable: bool,
+}
+
+impl Default for RdpProfile {
+    fn default() -> Self {
+        RdpProfile {
+            id: RdpProfile::new_id(),
+            name: String::new(),
+            host: String::new(),
+            port: default_port(),
+            username: String::new(),
+            encrypted_password: String::new(),
+            display_mode: DisplayMode::default(),
+            desktop_width: default_desktop_width(),
+            desktop_height: default_desktop_height(),
+            color_depth: default_color_depth(),
+            show_connection_bar: false,
+            start_focused: false,
+            password: String::new(),
+            password_unavailable: false,
+        }
+    }
+}
+
+impl RdpProfile {
+    /// 32 位十六进制 ID（与现有 Guid "N" 格式一致）。
+    pub fn new_id() -> String {
+        uuid::Uuid::new_v4().simple().to_string()
+    }
+
+    pub fn normalize(&mut self) {
+        if self.id.trim().is_empty() {
+            self.id = RdpProfile::new_id();
+        }
+        if !(1..=65535).contains(&self.port) {
+            self.port = default_port();
+        }
+        if !(640..=7680).contains(&self.desktop_width) {
+            self.desktop_width = default_desktop_width();
+        }
+        if !(480..=4320).contains(&self.desktop_height) {
+            self.desktop_height = default_desktop_height();
+        }
+        if !matches!(self.color_depth, 16 | 24 | 32) {
+            self.color_depth = default_color_depth();
+        }
+    }
+
+    pub fn duplicate_key(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.host.trim().to_lowercase(),
+            self.port,
+            self.username.trim().to_lowercase()
+        )
+    }
+
+    pub fn endpoint(&self) -> String {
+        if self.port == default_port() {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            self.host.clone()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AppSettings {
+    #[serde(default = "default_columns", deserialize_with = "de_null_columns")]
+    pub columns: u32,
+    #[serde(
+        default = "default_aspect_ratio",
+        deserialize_with = "de_null_aspect_ratio"
+    )]
+    pub aspect_ratio: String,
+    #[serde(
+        default = "default_window_width",
+        deserialize_with = "de_null_window_width"
+    )]
+    pub window_width: u32,
+    #[serde(
+        default = "default_window_height",
+        deserialize_with = "de_null_window_height"
+    )]
+    pub window_height: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub window_maximized: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub auto_connect_on_startup: bool,
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
+    pub accept_certificate_warnings: bool,
+    #[serde(
+        default = "default_sidebar_width",
+        deserialize_with = "de_null_sidebar_width"
+    )]
+    pub sidebar_width: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sidebar_hidden: bool,
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
+    pub low_bandwidth_mode: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub auto_reconnect: bool,
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
+    pub bitmap_cache: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        AppSettings {
+            columns: default_columns(),
+            aspect_ratio: default_aspect_ratio(),
+            window_width: default_window_width(),
+            window_height: default_window_height(),
+            window_maximized: false,
+            auto_connect_on_startup: false,
+            accept_certificate_warnings: true,
+            sidebar_width: default_sidebar_width(),
+            sidebar_hidden: false,
+            low_bandwidth_mode: true,
+            auto_reconnect: false,
+            bitmap_cache: true,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn normalize(&mut self) {
+        self.columns = self.columns.clamp(1, 20);
+        if self.aspect_ratio != "16:9" && self.aspect_ratio != "4:3" {
+            self.aspect_ratio = default_aspect_ratio();
+        }
+        if self.window_width < 1000 {
+            self.window_width = default_window_width();
+        }
+        if self.window_height < 650 {
+            self.window_height = default_window_height();
+        }
+        if !(200..=600).contains(&self.sidebar_width) {
+            self.sidebar_width = default_sidebar_width();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AppData {
+    #[serde(default, deserialize_with = "de_profiles")]
+    pub profiles: Vec<RdpProfile>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub settings: AppSettings,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> RdpProfile {
+        RdpProfile {
+            id: "abc".into(),
+            name: String::new(),
+            host: "192.168.1.10".into(),
+            port: 3389,
+            username: "administrator".into(),
+            encrypted_password: String::new(),
+            display_mode: DisplayMode::Dynamic,
+            desktop_width: 1920,
+            desktop_height: 1080,
+            color_depth: 32,
+            show_connection_bar: false,
+            start_focused: false,
+            password: String::new(),
+            password_unavailable: false,
+        }
+    }
+
+    #[test]
+    fn normalize_fixes_out_of_range_values() {
+        let mut p = profile();
+        p.port = 0;
+        p.desktop_width = 100;
+        p.desktop_height = 9000;
+        p.color_depth = 15;
+        p.display_mode = DisplayMode::Scroll;
+        p.normalize();
+        assert_eq!(p.port, 3389);
+        assert_eq!(p.desktop_width, 1920);
+        assert_eq!(p.desktop_height, 1080);
+        assert_eq!(p.color_depth, 32);
+        assert_eq!(p.display_mode, DisplayMode::Scroll);
+    }
+
+    #[test]
+    fn duplicate_key_is_case_insensitive_and_trimmed() {
+        let mut a = profile();
+        a.host = "  HOST.local ".into();
+        a.username = " Admin ".into();
+        let mut b = profile();
+        b.host = "host.local".into();
+        b.username = "admin".into();
+        assert_eq!(a.duplicate_key(), b.duplicate_key());
+    }
+
+    #[test]
+    fn endpoint_hides_default_port() {
+        let mut p = profile();
+        assert_eq!(p.endpoint(), "192.168.1.10");
+        p.port = 3390;
+        assert_eq!(p.endpoint(), "192.168.1.10:3390");
+    }
+
+    #[test]
+    fn settings_normalize_clamps() {
+        let mut s = AppSettings {
+            columns: 0,
+            aspect_ratio: "21:9".into(),
+            window_width: 100,
+            sidebar_width: 5000,
+            ..AppSettings::default()
+        };
+        s.normalize();
+        assert_eq!(s.columns, 1);
+        assert_eq!(s.aspect_ratio, "16:9");
+        assert_eq!(s.window_width, 1520);
+        assert_eq!(s.sidebar_width, 292);
+    }
+
+    #[test]
+    fn json_uses_pascal_case_keys() {
+        let data = AppData {
+            profiles: vec![profile()],
+            ..AppData::default()
+        };
+        let text = serde_json::to_string(&data).unwrap();
+        assert!(text.contains("\"Profiles\""));
+        assert!(text.contains("\"Settings\""));
+        assert!(text.contains("\"EncryptedPassword\""));
+        assert!(text.contains("\"SidebarWidth\""));
+
+        // 逐键断言全部 24 个持久化键名（用解析后的 JSON 键集合，避免被子串误匹配）。
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let keys = |v: &serde_json::Value| -> Vec<String> {
+            let mut ks: Vec<String> = v
+                .as_object()
+                .expect("应为 JSON 对象")
+                .keys()
+                .cloned()
+                .collect();
+            ks.sort();
+            ks
+        };
+
+        assert_eq!(keys(&value), vec!["Profiles", "Settings"]);
+
+        let expected_profile_keys = vec![
+            "ColorDepth",
+            "DesktopHeight",
+            "DesktopWidth",
+            "DisplayMode",
+            "EncryptedPassword",
+            "Host",
+            "Id",
+            "Name",
+            "Port",
+            "ShowConnectionBar",
+            "StartFocused",
+            "Username",
+        ];
+        assert_eq!(keys(&value["Profiles"][0]), expected_profile_keys);
+
+        let expected_settings_keys = vec![
+            "AcceptCertificateWarnings",
+            "AspectRatio",
+            "AutoConnectOnStartup",
+            "AutoReconnect",
+            "BitmapCache",
+            "Columns",
+            "LowBandwidthMode",
+            "SidebarHidden",
+            "SidebarWidth",
+            "WindowHeight",
+            "WindowMaximized",
+            "WindowWidth",
+        ];
+        assert_eq!(keys(&value["Settings"]), expected_settings_keys);
+    }
+
+    #[test]
+    fn missing_fields_fall_back_to_defaults() {
+        let data: AppData = serde_json::from_str(r#"{"Profiles":[],"Settings":{}}"#).unwrap();
+        assert_eq!(data.settings.columns, 4);
+        assert_eq!(data.settings.sidebar_width, 292);
+        assert!(data.settings.accept_certificate_warnings);
+        assert!(data.settings.low_bandwidth_mode);
+        assert!(!data.settings.auto_reconnect);
+        assert!(data.settings.bitmap_cache);
+    }
+
+    #[test]
+    fn new_id_is_32_lowercase_hex() {
+        let id = RdpProfile::new_id();
+        assert_eq!(id.len(), 32);
+        assert!(id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+    }
+
+    #[test]
+    fn default_profile_uses_documented_defaults() {
+        let p = RdpProfile::default();
+        assert_eq!(p.name, "");
+        assert_eq!(p.host, "");
+        assert_eq!(p.port, 3389);
+        assert_eq!(p.username, "");
+        assert_eq!(p.encrypted_password, "");
+        assert_eq!(p.display_mode, DisplayMode::Dynamic);
+        assert_eq!(p.desktop_width, 1920);
+        assert_eq!(p.desktop_height, 1080);
+        assert_eq!(p.color_depth, 32);
+        assert!(!p.show_connection_bar);
+        assert!(!p.start_focused);
+        assert_eq!(p.password, "");
+        assert!(!p.password_unavailable);
+        assert_eq!(p.id.len(), 32);
+    }
+
+    #[test]
+    fn display_name_falls_back_to_host() {
+        let mut p = profile();
+        assert_eq!(p.display_name(), "192.168.1.10");
+        p.name = "  ".into();
+        assert_eq!(p.display_name(), "192.168.1.10");
+        p.name = "生产环境".into();
+        assert_eq!(p.display_name(), "生产环境");
+    }
+
+    #[test]
+    fn profile_object_deserializes_from_json() {
+        let json = r#"{
+            "Id": "0123456789abcdef0123456789abcdef",
+            "Name": "生产环境",
+            "Host": "10.0.0.5",
+            "Port": 3390,
+            "Username": "administrator",
+            "EncryptedPassword": "AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA",
+            "DisplayMode": "Scroll",
+            "DesktopWidth": 2560,
+            "DesktopHeight": 1440,
+            "ColorDepth": 24,
+            "ShowConnectionBar": true,
+            "StartFocused": true
+        }"#;
+        let p: RdpProfile = serde_json::from_str(json).unwrap();
+        assert_eq!(p.id, "0123456789abcdef0123456789abcdef");
+        assert_eq!(p.name, "生产环境");
+        assert_eq!(p.host, "10.0.0.5");
+        assert_eq!(p.port, 3390);
+        assert_eq!(p.username, "administrator");
+        assert_eq!(p.encrypted_password, "AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA");
+        assert_eq!(p.display_mode, DisplayMode::Scroll);
+        assert_eq!(p.desktop_width, 2560);
+        assert_eq!(p.desktop_height, 1440);
+        assert_eq!(p.color_depth, 24);
+        assert!(p.show_connection_bar);
+        assert!(p.start_focused);
+        // #[serde(skip)] 字段不参与反序列化
+        assert_eq!(p.password, "");
+        assert!(!p.password_unavailable);
+    }
+
+    #[test]
+    fn explicit_nulls_deserialize_and_normalize() {
+        let json = r#"{"Profiles":[null,{"Id":null,"Name":null,"Host":"1.2.3.4","Port":null,"Username":null,"EncryptedPassword":null,"DisplayMode":null,"DesktopWidth":null,"DesktopHeight":null,"ColorDepth":null,"ShowConnectionBar":null,"StartFocused":null}],"Settings":{"Columns":null,"AspectRatio":null,"WindowWidth":null,"WindowHeight":null,"WindowMaximized":null,"AutoConnectOnStartup":null,"AcceptCertificateWarnings":null,"SidebarWidth":null,"SidebarHidden":null,"LowBandwidthMode":null,"AutoReconnect":null,"BitmapCache":null}}"#;
+        let mut data: AppData = serde_json::from_str(json).unwrap();
+
+        // null 元素被丢弃，只保留一个 profile
+        assert_eq!(data.profiles.len(), 1);
+        let p = &mut data.profiles[0];
+        p.normalize();
+        assert_eq!(p.host, "1.2.3.4");
+        assert_eq!(p.port, 3389);
+        assert_eq!(p.desktop_width, 1920);
+        assert_eq!(p.desktop_height, 1080);
+        assert_eq!(p.color_depth, 32);
+        assert_eq!(p.display_mode, DisplayMode::Dynamic);
+        assert_eq!(p.name, "");
+        assert_eq!(p.username, "");
+        assert_eq!(p.encrypted_password, "");
+        assert!(!p.show_connection_bar);
+        assert!(!p.start_focused);
+        assert_eq!(p.id.len(), 32);
+
+        data.settings.normalize();
+        assert_eq!(data.settings, AppSettings::default());
+    }
+
+    #[test]
+    fn null_profiles_and_settings_fall_back_to_defaults() {
+        let data: AppData = serde_json::from_str(r#"{"Profiles":null,"Settings":null}"#).unwrap();
+        assert!(data.profiles.is_empty());
+        assert_eq!(data.settings, AppSettings::default());
+    }
+
+    #[test]
+    fn unknown_display_mode_falls_back_to_fit() {
+        let p: RdpProfile =
+            serde_json::from_str(r#"{"Host":"h","DisplayMode":"Whatever"}"#).unwrap();
+        assert_eq!(p.display_mode, DisplayMode::Fit);
+    }
+}

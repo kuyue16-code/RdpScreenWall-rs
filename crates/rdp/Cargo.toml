@@ -1,0 +1,38 @@
+[package]
+name = "rdp_wall_rdp"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# session：活动阶段；displaycontrol：动态分辨率（MS-RDPEDISP）；dvc：动态通道的载体；
+# cliprdr：剪贴板重定向（MS-RDPECLIP）；svc：静态虚拟通道，剪贴板帧要由它编码。
+ironrdp = { version = "0.17.0", features = [
+    "connector",
+    "session",
+    "graphics",
+    "input",
+    "displaycontrol",
+    "dvc",
+    "cliprdr",
+    "svc",
+] }
+# 会话任务跑在 tokio 上：服务端来包与 UI 指令用 select! 平等竞争，鼠标动一下就能立刻发出去。
+ironrdp-tokio = "0.10"
+# TLS 用 Windows 自带的 SChannel（ironrdp-tls 的 native-tls 后端）：本工程只跑 Windows，
+# 纯 Rust FFI，不需要 NASM，也不需要 C 编译器（rustls 的 ring / aws-lc-rs 都要编 C）。
+ironrdp-tls = { version = "0.3", features = ["native-tls"] }
+# 关掉 default（aws-lc-rs）：sspi 的这个 feature 只是给 rustls 装加密后端，
+# NTLM / Kerberos 自身用的是纯 Rust 实现。
+sspi = { version = "0.21.3", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+# 连接、断开、分辨率变化等关键事件走 tracing，由上层决定落 app.log 还是控制台。
+tracing = "0.1"
+# 本地剪贴板读写（Windows 隐藏窗口监听）。协议状态机用 ironrdp 的 cliprdr，不必再单独引一次。
+ironrdp-cliprdr-native = "0.7"
+# 泵消息队列：剪贴板后端的事件挂在隐藏窗口的子类化过程里，要靠本线程取消息才动。
+windows = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+anyhow = "1.0.105"
+tracing-subscriber = "0.3.23"

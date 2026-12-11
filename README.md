@@ -1,1 +1,161 @@
 # RdpScreenWall-rs
+
+多主机 Windows 远程桌面「屏幕墙」：把若干台主机的远程桌面嵌进同一张网格里，集中连接、集中查看、双击放大。
+
+本项目用**纯 Rust 的 RDP 协议栈**（[IronRDP](https://github.com/IronRDP/ironrdp)）和 [egui](https://github.com/emilk/egui) 界面重写，
+画面渲染、缩放、动态分辨率全部自己控制，不再依赖系统自带的 `mstscax.dll` ActiveX。
+
+![CI](https://github.com/kuyue16-code/RdpScreenWall-rs/actions/workflows/ci.yml/badge.svg)
+![License MIT](https://img.shields.io/badge/license-MIT-green.svg)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4.svg)
+![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)
+![Tests](https://img.shields.io/badge/unit%20tests-151-brightgreen.svg)
+
+> **状态：开发中。** [RdpScreenWall](https://github.com/kuyue16-code/RdpScreenWall)（C# / WinForms）仍是日常使用的发布版本；
+> 本仓库按子项目逐项对齐它的功能，目前**单台主机已完整可用**（连接、画面、键鼠、剪贴板、动态分辨率）。
+
+## 界面
+
+![主界面](docs/screenshots/main.png)
+
+| 添加 / 编辑主机 | 设置 |
+| --- | --- |
+| ![添加主机](docs/screenshots/add-host.png) | ![设置](docs/screenshots/settings.png) |
+
+截图里是示例主机（地址取文档专用网段 `192.0.2.0/24`），不含真实环境信息。
+
+## 为什么要重写
+
+C# 版把远程桌面托管在 `mstscax` ActiveX 里，显示质量长期受宿主限制：
+
+- 动态分辨率切换后缩放失效，返回小窗口要翻转 `SmartSizing` 才能压缩；
+- 切换放大主机时会闪出小窗口；
+- 事件订阅失败（`CONNECT_E_CANNOTCONNECT`），拿不到远端真实分辨率。
+
+换成自研渲染路径以后，帧缓冲、缩放策略、纹理上传都握在自己手里，这类问题从根上消掉；
+代价是要自己承担协议与会话管理——这正是本项目的主体。
+
+## 现在能做什么
+
+| 能力 | 状态 |
+| --- | --- |
+| 主机增删改查、搜索、快速填入 | ✅ |
+| 批量导入（CSV / TXT / 粘贴、多分隔符、引号字段、表头忽略、重复检测、实时预览） | ✅ |
+| 屏幕墙网格（每行 1–20 台、16:9 / 4:3、随窗口自适应） | ✅ |
+| 侧栏宽度拖动与隐藏恢复、放大查看状态机 | ✅ |
+| 连接：TCP → TLS 1.2/1.3 →（NLA / CredSSP：NTLM） | ✅ 真机验证 |
+| 画面渲染、键鼠输入、滚轮、指针坐标换算 | ✅ 真机验证 |
+| 剪贴板重定向（MS-RDPECLIP，文本 / 图片） | ✅ 通道已协商 |
+| 动态分辨率（MS-RDPEDISP） | ✅ 带三重节流 |
+| 配置读写与 C# 版兼容、DPAPI 密码加密 | ✅ |
+| 多路并发与性能（10 台） | 🚧 子项目 3 |
+| 音频重定向 | ❌ 未启用 RDPSND |
+| RemoteFX / GFX（ClearCodec） | ❌ 上游 IronRDP 尚未支持 |
+
+## 快速开始
+
+### 环境
+
+- Windows 10 / 11（x64 或 x86）
+- [rustup](https://rustup.rs/)，Rust ≥ 1.85（edition 2024；日常开发用 1.100）
+
+TLS 用系统 SChannel（`ironrdp-tls` 的 `native-tls` 后端），NLA 用 SSPI，**不需要 NASM，也不需要额外安装 C 编译器**。
+
+### 构建与运行
+
+```powershell
+cargo build --release
+# 产物：target/release/rdp_wall_ui.exe
+```
+
+发布版是 GUI 子系统程序，双击启动不会出现控制台窗口。
+
+### 测试
+
+```powershell
+cargo test --release --workspace   # 151 项：core 37 / rdp 61 / ui 53
+cargo clippy --workspace --all-targets --release -- -D warnings
+cargo fmt --all --check
+```
+
+这三条一起由 CI（`windows-latest`）把关。
+
+### 连接探针
+
+排查协议层问题时用命令行探针，不经过界面：
+
+```powershell
+cargo run --release -p rdp_wall_rdp --example probe_connect -- `
+  --host 192.0.2.10 -u <用户名> -p <密码> --seconds 20 --resize 1244x840 -o frame.bmp
+```
+
+它会连一次、收帧、发一次点击、请求一次改分辨率，把最后一帧存成 BMP，并打印完整的 `tracing` 协议日志。
+
+## 架构
+
+```text
+crates/core    领域与数据：模型 / 配置存储 / DPAPI / CSV / 日志         无 UI、无网络
+crates/rdp     会话引擎：连接 / 解码 / 帧 / 输入 / 动态分辨率 / 剪贴板   无 UI
+crates/ui      egui 界面：侧栏 / 屏幕墙 / 放大视图 / 对话框
+```
+
+依赖方向严格单向：`ui → rdp → core`。`core` 与 `rdp` 不引入任何界面代码，所以它们能脱离窗口单独测。
+
+```text
+UI 线程（egui，每帧重建界面）
+  │  命令通道（mpsc，有界 512）：Pointer / Keyboard / Resize / Disconnect
+  ▼
+会话线程（每台主机一条 OS 线程，线程内跑 current-thread tokio）
+  ├─ 收包 → ActiveStage::process → 解码进 DecodedImage
+  ├─ 剪贴板：native 后端 → 无界通道 → 会话循环；隐藏窗口消息按 100ms 泵一次
+  └─ 帧通道（watch，携带 Arc<Frame> 整帧 RGBA 快照）+ 状态广播（broadcast）
+  ▼
+UI 线程：取最新帧 → 更新纹理 → 请求重绘
+```
+
+几个不显然的取舍，完整清单见 [docs/design.md](docs/design.md) §13：
+
+- **一台主机一条 OS 线程**，而不是共享运行时里的任务——ironrdp-async 的连接序列把 `&dyn PduHint` 带过 await，future 不是 `Send`。
+- **帧是整帧快照**，只传「最新一帧」：界面跟不上时中间帧被覆盖，会话线程不会因为界面而堆积。
+- **剪贴板后端的事件挂在隐藏窗口的子类化过程里**，会话线程不取消息就永远收不到 `WM_CLIPBOARDUPDATE`，所以在 `select!` 里按 100ms 泵一次。
+- **动态分辨率三重节流**（尺寸连续保持 300ms、与上次相差超过 5% 且不少于 32px、没有请求在等回音）：改一次远端分辨率要走 Deactivate All → 重新激活，实测冻结 350ms；不加节流时拖一下窗口边框就是每秒十几次冻结。
+
+## 配置与兼容
+
+- 读写结构与 C# 版一致（`Profiles` / `Settings`，PascalCase 键），旧配置直接可用。
+- 目录解析：`%AppData%\RdpScreenWall` → 程序目录 `RdpScreenWallData` → `%LocalAppData%\RdpScreenWall` → 临时目录；不可写时自动迁移并保留原数据。
+- 密码用 **Windows DPAPI（CurrentUser）** 加密，不以明文落盘；配置文件复制到另一台机器或另一个 Windows 用户后无法解密，需要重录。
+- 每次写入维护 `data.json.bak`，主文件损坏时可回退。
+
+## 已知限制
+
+| 限制 | 原因 |
+| --- | --- |
+| 连续画面约 30–35 fps | 走 RDP 位图更新通道，IronRDP 尚未支持 RemoteFX / GFX。客户端侧不是瓶颈：实测界面收到的帧号与会话发出的只差 1–2 帧、会话线程 88% 空闲、输入到第一帧 5–8ms（数据见 design.md §13.3） |
+| 没有音频重定向 | 未启用 RDPSND |
+| `Esc` / `F11` 只作用于本地，不转发远端 | 放大视图必须随时有一个能退出的键 |
+| 小键盘按主键区扫描码发送 | egui 只给逻辑键，分不清物理键位 |
+| 中文输入法未验证 | 排在子项目 4 |
+| `tracing` 还没落进 `app.log` | 子项目 4；现在排障用探针示例 |
+
+## 里程碑
+
+- [x] **1 骨架与数据层**：workspace、模型 / 存储 / DPAPI / CSV / 日志、界面外壳，兼容旧 `data.json`
+- [x] **2 单会话 RDP 引擎**：连接、渲染、键鼠、剪贴板接入一格，真机走通验收
+- [ ] **3 多会话与屏幕墙**：会话单例与队列、多路渲染性能、10 台并发
+- [ ] **4 完善与发布**：失败详情打磨、连接栏、输入法、`app.log`、单文件打包
+
+每个子项目单独出验收，不合并成一次大改。
+
+## 文档
+
+- [docs/design.md](docs/design.md)——设计、线程模型、动态分辨率流程、功能对齐清单，以及**与设计不一致的实现记录**与真机验证 / 量测数据。
+- 界面与操作对照 C# 版：见 [RdpScreenWall](https://github.com/kuyue16-code/RdpScreenWall) 的 README。
+
+## 参与
+
+见 [CONTRIBUTING.md](CONTRIBUTING.md)。安全相关的发现请走 GitHub 的 Private vulnerability reporting，不要开公开 issue。
+
+## 许可
+
+[MIT](LICENSE)

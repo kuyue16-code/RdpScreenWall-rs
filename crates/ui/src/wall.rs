@@ -1,0 +1,621 @@
+use eframe::egui;
+use rdp_wall_core::model::DisplayMode;
+use rdp_wall_rdp::SessionStatus;
+use rdp_wall_rdp::command::SessionCommand;
+use rdp_wall_rdp::input::{DesktopSize, PointerButton, PointerEvent, Viewport};
+
+use crate::app::App;
+use crate::input_map;
+use crate::layout::{self, TileLayout, compute_tile_layout};
+use crate::live;
+use crate::sidebar;
+use crate::theme;
+
+/// 格子之间的间距（px）。
+const GAP: f32 = 12.0;
+/// 格子标题栏高度（px）。
+const HEADER_HEIGHT: f32 = 40.0;
+/// 每行数量允许的范围（与 `AppSettings::normalize` 一致）。
+const MIN_COLUMNS: u32 = 1;
+const MAX_COLUMNS: u32 = 20;
+/// 可选比例。
+const RATIOS: [&str; 2] = ["16:9", "4:3"];
+/// 整张画面用白色描边：纹理本身就是远程画面，不该再叠任何色调。
+const IMAGE_TINT: egui::Color32 = egui::Color32::WHITE;
+/// 完整覆盖一张纹理的 UV。
+const FULL_UV: egui::Rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+/// 绘制屏幕墙：工具栏 + 可滚动的格子网格（每格一路远程画面）。
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::central_panel(ui.style()).fill(theme::BG))
+        .show(ui, |ui| {
+            toolbar(ui, app);
+            grid(ui, app);
+        });
+}
+
+/// 放大视图：顶部「返回屏幕墙」条 + 主机标题 + 这一路的远程画面。
+///
+/// 只画 [`App::focus`] 里记录的那一台主机，屏幕墙在放大期间完全不绘制，因此不可能同时出现两台
+/// 主机的画面。鼠标事件按画面所在区域转发，键盘只在画面拿到焦点后才转发（点一下画面即接管键盘）。
+pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
+    let Some(id) = app.focus.current().map(str::to_owned) else {
+        return;
+    };
+    let Some(tile) = collect_tiles(app).into_iter().find(|tile| tile.id == id) else {
+        return;
+    };
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::central_panel(ui.style()).fill(theme::BG))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("← 返回屏幕墙").clicked() {
+                    app.exit_focus();
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Esc / F11 也可返回")
+                        .size(11.0)
+                        .color(theme::TEXT_FAINT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{}  ·  {}", tile.endpoint, tile.resolution))
+                            .size(12.0)
+                            .color(theme::TEXT_FAINT),
+                    );
+                });
+            });
+
+            let line = egui::Rect::from_min_size(
+                ui.available_rect_before_wrap().min,
+                egui::vec2(ui.available_width(), 1.0),
+            );
+            ui.painter().rect_filled(line, 0.0, theme::BORDER_SOFT);
+            ui.advance_cursor_after_rect(line);
+            ui.add_space(10.0);
+
+            ui.label(
+                egui::RichText::new(&tile.name)
+                    .strong()
+                    .size(18.0)
+                    .color(theme::TEXT),
+            );
+            ui.add_space(10.0);
+
+            let available = ui.available_size_before_wrap();
+            let area = egui::vec2(available.x.max(1.0), available.y.max(1.0));
+            let (rect, response) = ui.allocate_exact_size(area, egui::Sense::click_and_drag());
+            let picture = draw_surface(ui, rect, &tile);
+            if picture.is_none() && ui.is_rect_visible(rect) {
+                let painter = ui.painter();
+                painter.rect_filled(rect, 6.0, theme::SURFACE);
+                painter.rect_stroke(
+                    rect,
+                    6.0,
+                    egui::Stroke::new(1.0, theme::BORDER_SOFT),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    &tile.hint,
+                    egui::FontId::proportional(14.0),
+                    theme::TEXT_FAINT,
+                );
+            }
+
+            if response.clicked() {
+                response.request_focus();
+            }
+            if response.has_focus() {
+                forward_keyboard(app, &tile.id, ui.ctx());
+            }
+            if let (Some(desktop), Some(rect)) = (tile.desktop, picture) {
+                forward_pointer(app, &tile.id, rect, desktop, ui.ctx());
+            }
+            // 鼠标离开画面那一刻要让会话放开按住的键鼠。
+            if app.pointer_in_picture && !response.hovered() {
+                app.live
+                    .send(&tile.id, SessionCommand::Pointer(PointerEvent::Left));
+            }
+            app.pointer_in_picture = response.hovered();
+            request_dynamic_resize(app, &tile, area);
+        });
+}
+
+fn toolbar(ui: &mut egui::Ui, app: &mut App) {
+    let columns = app.data.settings.columns.clamp(MIN_COLUMNS, MAX_COLUMNS);
+    let aspect_ratio = app.data.settings.aspect_ratio.clone();
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("每行数量")
+                .size(12.0)
+                .color(theme::TEXT_DIM),
+        );
+        if ui
+            .add_enabled(
+                columns > MIN_COLUMNS,
+                egui::Button::new("−").min_size(egui::vec2(26.0, 24.0)),
+            )
+            .clicked()
+        {
+            set_columns(app, columns - 1);
+        }
+        ui.label(
+            egui::RichText::new(columns.to_string())
+                .strong()
+                .size(13.0)
+                .color(theme::TEXT),
+        );
+        if ui
+            .add_enabled(
+                columns < MAX_COLUMNS,
+                egui::Button::new("+").min_size(egui::vec2(26.0, 24.0)),
+            )
+            .clicked()
+        {
+            set_columns(app, columns + 1);
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        ui.label(
+            egui::RichText::new("比例")
+                .size(12.0)
+                .color(theme::TEXT_DIM),
+        );
+        for ratio in RATIOS {
+            let selected = aspect_ratio == ratio;
+            let text = egui::RichText::new(ratio).size(12.0).color(if selected {
+                theme::ACCENT
+            } else {
+                theme::TEXT_DIM
+            });
+            if ui
+                .add(
+                    egui::Button::new(text)
+                        .selected(selected)
+                        .min_size(egui::vec2(48.0, 24.0)),
+                )
+                .clicked()
+                && !selected
+            {
+                set_aspect_ratio(app, ratio);
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        if ui.button("全部连接").clicked() {
+            app.connect_all();
+        }
+        if ui.button("全部断开").clicked() {
+            app.disconnect_all();
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("设置").clicked() {
+                app.settings_open = true;
+            }
+        });
+    });
+
+    let line = egui::Rect::from_min_size(
+        ui.available_rect_before_wrap().min,
+        egui::vec2(ui.available_width(), 1.0),
+    );
+    ui.painter().rect_filled(line, 0.0, theme::BORDER_SOFT);
+    ui.advance_cursor_after_rect(line);
+    ui.add_space(8.0);
+}
+
+/// 修改每行数量并立即保存（下一帧按新列数重排）。
+fn set_columns(app: &mut App, columns: u32) {
+    app.data.settings.columns = columns.clamp(MIN_COLUMNS, MAX_COLUMNS);
+    save_settings(app, format!("每行 {} 台", app.data.settings.columns));
+}
+
+/// 修改比例并立即保存（下一帧按新比例重排）。
+fn set_aspect_ratio(app: &mut App, ratio: &str) {
+    app.data.settings.aspect_ratio = ratio.to_string();
+    save_settings(app, format!("比例 {}", ratio));
+}
+
+fn save_settings(app: &mut App, message: String) {
+    app.dirty = true;
+    sidebar::persist(app);
+    // persist() 成功会把 dirty 清零；失败时状态栏里已经是错误信息，不要覆盖。
+    if !app.dirty {
+        app.status = format!("{message}，已保存");
+    }
+}
+
+/// 格子渲染所需的快照：先取出数据，避免渲染期间与 `app` 的可变借用冲突。
+struct Tile {
+    id: String,
+    name: String,
+    endpoint: String,
+    /// 标题栏右侧的尺寸：已连接时是远程实际尺寸，未连接时是配置的桌面尺寸。
+    resolution: String,
+    dot: egui::Color32,
+    picture: Option<egui::TextureHandle>,
+    /// 没有画面时在格子里显示的那句话。
+    hint: String,
+    /// 远程画面尺寸，鼠标坐标换算要用。
+    desktop: Option<(u16, u16)>,
+    display_mode: DisplayMode,
+}
+
+fn collect_tiles(app: &App) -> Vec<Tile> {
+    app.data
+        .profiles
+        .iter()
+        .map(|profile| {
+            let status = app.live.status(&profile.id);
+            let picture = app.live.picture(&profile.id).cloned();
+            // 坐标换算按真正画出来的纹理尺寸来：动态分辨率改的就是它。
+            let desktop = picture
+                .as_ref()
+                .map(|texture| texture.resolution())
+                .map(|size| (size[0] as u16, size[1] as u16));
+            // 标题栏显示远程回报的尺寸；还没连上时显示配置里的桌面尺寸。
+            let resolution = match status {
+                Some(SessionStatus::Connected { width, height }) => (*width, *height),
+                _ => (profile.desktop_width as u16, profile.desktop_height as u16),
+            };
+            Tile {
+                id: profile.id.clone(),
+                name: profile.display_name(),
+                endpoint: profile.endpoint(),
+                resolution: format!("{}×{}", resolution.0, resolution.1),
+                dot: live::status_dot_color(status),
+                hint: hint_for(status).to_owned(),
+                desktop,
+                display_mode: profile.display_mode,
+                picture,
+            }
+        })
+        .collect()
+}
+
+/// 没有画面时格子里显示的那句话。
+fn hint_for(status: Option<&SessionStatus>) -> &'static str {
+    match status {
+        None => "未连接",
+        Some(SessionStatus::Connecting) => "连接中…",
+        Some(SessionStatus::Connected { .. }) => "等待画面…",
+        Some(SessionStatus::Closed) => "已结束",
+        Some(SessionStatus::Failed(_)) => "连接失败",
+    }
+}
+
+fn grid(ui: &mut egui::Ui, app: &mut App) {
+    let tiles = collect_tiles(app);
+    let available = ui.available_size_before_wrap();
+    // 纵向滚动条会占掉一点宽度，先预留出来，避免最后一列被裁掉。
+    let scroll_bar = ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin;
+    let layout = compute_tile_layout(
+        (available.x - scroll_bar).max(1.0),
+        available.y.max(1.0),
+        app.data.settings.columns,
+        &app.data.settings.aspect_ratio,
+        tiles.len(),
+        GAP,
+        HEADER_HEIGHT,
+    );
+
+    egui::ScrollArea::vertical()
+        .id_salt("wall-grid")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if tiles.is_empty() {
+                ui.add_space(24.0);
+                ui.label(
+                    egui::RichText::new("还没有主机，请在左侧添加或批量导入。")
+                        .size(13.0)
+                        .color(theme::TEXT_FAINT),
+                );
+                return;
+            }
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
+                for row in tiles.chunks(layout.columns as usize) {
+                    ui.horizontal(|ui| {
+                        for tile in row {
+                            tile_widget(ui, app, tile, &layout);
+                        }
+                    });
+                }
+            });
+        });
+}
+
+fn tile_widget(ui: &mut egui::Ui, app: &mut App, tile: &Tile, layout: &TileLayout) {
+    let size = egui::vec2(layout.tile_width, layout.tile_height);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let selected = app.selected.as_deref() == Some(tile.id.as_str());
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 6.0, theme::SURFACE);
+
+        let header = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER_HEIGHT));
+        let body = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), header.bottom() + 1.0),
+            rect.right_bottom(),
+        );
+        painter.rect_filled(header, 6.0, theme::SURFACE_2);
+        // 标题栏与画面之间的一像素分隔线。
+        let divider = egui::Rect::from_min_size(
+            egui::pos2(rect.left(), header.bottom()),
+            egui::vec2(rect.width(), 1.0),
+        );
+        painter.rect_filled(divider, 0.0, theme::BORDER_SOFT);
+        painter.rect_filled(body, 0.0, theme::BG);
+
+        let border_color = if selected {
+            theme::ACCENT
+        } else if response.hovered() {
+            theme::BORDER
+        } else {
+            theme::BORDER_SOFT
+        };
+        painter.rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(if selected { 2.0 } else { 1.0 }, border_color),
+            egui::StrokeKind::Inside,
+        );
+
+        painter.circle_filled(
+            egui::pos2(header.left() + 12.0, header.center().y),
+            4.0,
+            tile.dot,
+        );
+
+        let text_left = header.left() + 24.0;
+        let resolution_width = 64.0;
+        let text_rect = egui::Rect::from_min_max(
+            egui::pos2(text_left, header.top() + 3.0),
+            egui::pos2(
+                (header.right() - resolution_width).max(text_left),
+                header.bottom() - 3.0,
+            ),
+        );
+        let mut text_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(text_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        // 格子里的纵向间距是从外面继承的（那是格子之间的 GAP），标题栏内部要收紧，
+        // 否则地址这一行会被压到分隔线下面。
+        text_ui.spacing_mut().item_spacing.y = 1.0;
+        text_ui.add(
+            egui::Label::new(
+                egui::RichText::new(&tile.name)
+                    .strong()
+                    .size(13.0)
+                    .color(theme::TEXT),
+            )
+            // egui 0.38 的标签默认可选中文本（会感应点击 / 拖动），会把格子的点击抢走。
+            .selectable(false)
+            .truncate(),
+        );
+        text_ui.add(
+            egui::Label::new(
+                egui::RichText::new(&tile.endpoint)
+                    .size(11.0)
+                    .color(theme::TEXT_FAINT),
+            )
+            .selectable(false)
+            .truncate(),
+        );
+
+        let resolution_rect = egui::Rect::from_min_max(
+            egui::pos2(header.right() - resolution_width, header.top() + 3.0),
+            egui::pos2(header.right() - 6.0, header.bottom() - 3.0),
+        );
+        let mut resolution_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(resolution_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        resolution_ui.add(
+            egui::Label::new(
+                egui::RichText::new(&tile.resolution)
+                    .size(11.0)
+                    .color(theme::TEXT_FAINT),
+            )
+            .selectable(false)
+            .truncate(),
+        );
+
+        // 画面区：有帧就按比例画满，没帧才显示状态文字。
+        if draw_surface(ui, body, tile).is_none() {
+            let mut body_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(body.shrink(4.0))
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
+            );
+            body_ui.add_space((body.height() / 2.0 - 10.0).max(0.0));
+            body_ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&tile.hint)
+                        .size(12.0)
+                        .color(theme::TEXT_FAINT),
+                )
+                .selectable(false),
+            );
+        }
+    }
+
+    if response.clicked() {
+        app.selected = Some(tile.id.clone());
+    }
+    // 双击进入放大视图。
+    if response.double_clicked() {
+        app.enter_focus(&tile.id);
+    }
+
+    response.context_menu(|ui| {
+        let label = if app.focus.is_focused(&tile.id) {
+            "返回屏幕墙"
+        } else {
+            "放大查看"
+        };
+        if ui.button(label).clicked() {
+            app.toggle_focus(&tile.id);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("连接").clicked() {
+            app.connect_host(&tile.id);
+            ui.close();
+        }
+        if ui.button("断开").clicked() {
+            app.disconnect_host(&tile.id);
+            ui.close();
+        }
+    });
+}
+
+/// 按比例画出一路的远程画面，返回实际绘制区域（鼠标坐标要按这块换算）。
+///
+/// 没有画面时只画背景，返回 `None`。
+fn draw_surface(ui: &mut egui::Ui, area: egui::Rect, tile: &Tile) -> Option<egui::Rect> {
+    let texture = tile.picture.as_ref()?;
+    let size = texture.resolution();
+    let (x, y, width, height) = layout::fit_rect(
+        size[0] as u32,
+        size[1] as u32,
+        area.width().max(0.0),
+        area.height().max(0.0),
+    );
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(area.left() + x, area.top() + y),
+        egui::vec2(width, height),
+    );
+    ui.painter().image(texture.id(), rect, FULL_UV, IMAGE_TINT);
+    Some(rect)
+}
+
+/// 鼠标事件转发给这一路会话：只要鼠标在画面上就转，不需要先点一下。
+fn forward_pointer(
+    app: &mut App,
+    host_id: &str,
+    picture: egui::Rect,
+    desktop: (u16, u16),
+    ctx: &egui::Context,
+) {
+    let viewport = Viewport {
+        draw_width: picture.width(),
+        draw_height: picture.height(),
+        desktop: DesktopSize {
+            width: desktop.0,
+            height: desktop.1,
+        },
+    };
+    let events: Vec<egui::Event> = ctx.input(|input| input.events.clone());
+    for event in events {
+        match event {
+            egui::Event::PointerMoved(position) if picture.contains(position) => {
+                let (x, y) = desktop_point(&viewport, picture, position);
+                app.live.send(
+                    host_id,
+                    SessionCommand::Pointer(PointerEvent::Moved { x, y }),
+                );
+            }
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } if picture.contains(pos) => {
+                // 先报坐标再报按键：ironrdp 的输入状态机用的是它记住的那个位置。
+                let (x, y) = desktop_point(&viewport, picture, pos);
+                app.live.send(
+                    host_id,
+                    SessionCommand::Pointer(PointerEvent::Moved { x, y }),
+                );
+                if let Some(button) = pointer_button(button) {
+                    app.live.send(
+                        host_id,
+                        SessionCommand::Pointer(PointerEvent::Button { button, pressed }),
+                    );
+                }
+            }
+            egui::Event::MouseWheel { unit, delta, .. } => {
+                let (vertical, amount) = if delta.y.abs() >= delta.x.abs() {
+                    (true, delta.y)
+                } else {
+                    (false, delta.x)
+                };
+                let notches = input_map::wheel_notches(unit, amount);
+                if notches != 0 {
+                    app.live.send(
+                        host_id,
+                        SessionCommand::Pointer(PointerEvent::Wheel { vertical, notches }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 画面在窗口里被居中缩放，坐标换算的原点因此是画面矩形的左上角，不是整个可用区域。
+fn desktop_point(viewport: &Viewport, picture: egui::Rect, position: egui::Pos2) -> (u16, u16) {
+    viewport.map_position(position.x - picture.left(), position.y - picture.top())
+}
+
+fn pointer_button(button: egui::PointerButton) -> Option<PointerButton> {
+    match button {
+        egui::PointerButton::Primary => Some(PointerButton::Left),
+        egui::PointerButton::Secondary => Some(PointerButton::Right),
+        egui::PointerButton::Middle => Some(PointerButton::Middle),
+        egui::PointerButton::Extra1 => Some(PointerButton::X1),
+        egui::PointerButton::Extra2 => Some(PointerButton::X2),
+    }
+}
+
+/// 键盘事件只有在画面拿到键盘焦点后才转发，免得本地界面还在输东西就发到远端。
+fn forward_keyboard(app: &mut App, host_id: &str, ctx: &egui::Context) {
+    let events: Vec<egui::Event> = ctx.input(|input| input.events.clone());
+    for event in events {
+        match event {
+            egui::Event::Key { key, pressed, .. } => {
+                for event in input_map::key_events(key, pressed) {
+                    app.live.send(host_id, SessionCommand::Keyboard(event));
+                }
+            }
+            egui::Event::Text(text) => {
+                for event in input_map::text_events(&text) {
+                    app.live.send(host_id, SessionCommand::Keyboard(event));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 「动态分辨率」模式下，放大视图的尺寸变化要通知远端。
+///
+/// 只有这里会调用它，所以「回到屏幕墙就不改远端分辨率」这条规则是由调用位置保证的。
+fn request_dynamic_resize(app: &mut App, tile: &Tile, area: egui::Vec2) {
+    let Some((width, height)) = layout::resize_target(tile.display_mode, area.x, area.y) else {
+        return;
+    };
+    app.live
+        .request_resize(&tile.id, tile.display_mode, width, height);
+}

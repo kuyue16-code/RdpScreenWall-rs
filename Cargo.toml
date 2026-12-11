@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/rdp", "crates/ui"]
+
+[workspace.package]
+edition = "2024"
+# edition 2024 的最低工具链；日常开发用 1.100。
+rust-version = "1.85"

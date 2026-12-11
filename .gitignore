@@ -1,0 +1,11 @@
+# 构建产物
+/target
+
+# 连接探针的抓帧结果，只用于人工核对
+/probe-out*.bmp
+
+# 编辑器与系统杂项
+.idea/
+.vscode/
+*.user
+Thumbs.db
