@@ -8,9 +8,12 @@
 //! 3. 在会话线程上泵 Windows 消息——native 后端的事件循环挂在这个隐藏窗口的子类化过程里，线程不取
 //!    消息它就永远收不到 `WM_CLIPBOARDUPDATE`。
 //!
-//! 文本与图片走标准格式；文件粘贴需要远端也支持，能力协商不过时自动退化成「只传文本」。
+//! 文本与图片走标准格式；文件走 `fileclip` 装饰器：native 后端不碰 CF_HDROP，
+//! 由我们补通告与读盘供数，本地复制文件后可以直接在远端 Ctrl+V。
 
-use std::sync::{Mutex, MutexGuard};
+pub mod fileclip;
+
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use ironrdp::cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy, CliprdrBackendFactory};
@@ -21,6 +24,8 @@ use tracing::{debug, warn};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
+
+use fileclip::{FileClip, FileClipFactory};
 
 /// 创建剪贴板隐藏窗口的串行锁。
 ///
@@ -54,15 +59,21 @@ pub(crate) struct SessionClipboard {
     /// 必须活到会话结束：它一 Drop 就摘掉剪贴板监听窗口，转发随之失效。
     _watch: ironrdp_cliprdr_native::WinClipboard,
     messages: mpsc::UnboundedReceiver<ClipboardMessage>,
+    /// 文件组转发的共享状态（见 [`fileclip`]）：工厂产出的后端与消息泵节拍共用。
+    clip: Arc<FileClip>,
 }
 
 impl SessionClipboard {
     /// 建立本地剪贴板监听。失败只影响剪贴板，不影响画面与键鼠，因此返回 `None` 让调用方继续连接。
     pub(crate) fn new() -> Option<Self> {
         let (sender, messages) = mpsc::unbounded_channel();
+        let proxy = ChannelClipboardProxy {
+            sender: sender.clone(),
+        };
         let _guard = create_lock();
         match ironrdp_cliprdr_native::WinClipboard::new(ChannelClipboardProxy { sender }) {
             Ok(watch) => Some(Self {
+                clip: Arc::new(FileClip::new(proxy)),
                 _watch: watch,
                 messages,
             }),
@@ -74,8 +85,17 @@ impl SessionClipboard {
     }
 
     /// 交给 `CLIPRDR` 静态通道的后端工厂。每连一次都要一个新的后端实例，所以工厂要留着。
+    /// native 后端套一层 [`FileClipFactory`]：文本照旧，文件请求归会话共享的 [`FileClip`]。
     pub(crate) fn backend_factory(&self) -> Box<dyn CliprdrBackendFactory + Send> {
-        self._watch.backend_factory()
+        Box::new(FileClipFactory::new(
+            self._watch.backend_factory(),
+            Arc::clone(&self.clip),
+        ))
+    }
+
+    /// 消息泵节拍上查一次本地文件复制（见 [`FileClip::poll`]）。
+    pub(crate) fn poll_files(&self) {
+        self.clip.poll();
     }
 
     /// 等后端下一条消息；`None` 表示通道已关闭。没有本地监听时永远等待，用来把 `select!` 里的

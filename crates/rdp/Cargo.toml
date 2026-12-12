@@ -32,12 +32,15 @@ tracing = "0.1"
 ironrdp-cliprdr-native = "0.7"
 # 泵消息队列：剪贴板后端的事件挂在隐藏窗口的子类化过程里，要靠本线程取消息才动。
 # Win32_Networking_WinSock + Win32_System_IO：向系统要这条 TCP 连接的 RTT 与线路字节（屏幕墙上的
-# 「延迟 / 带宽」）；Win32_Foundation：复制连接句柄给采样用。
+# 「延迟 / 带宽」）；Win32_Foundation：复制连接句柄给采样用；
+# Win32_System_DataExchange + Win32_UI_Shell：文件剪贴板转发（CF_HDROP 枚举，见 clipboard/fileclip）。
 windows = { version = "0.101.0", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Networking_WinSock",
     "Win32_System_IO",
     "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_UI_Shell",
 ] }
 
 [dev-dependencies]

@@ -384,7 +384,7 @@ fn handle_keys(app: &mut App, ctx: &egui::Context) {
         }
         Shortcut::PasteImport(text) => {
             if text.trim().is_empty() {
-                app.status = "剪贴板里没有文本。".into();
+                app.status = "剪贴板里没有文本；复制的是文件时，请在放大视图里点一下画面，再按 Ctrl+V 粘贴到远程桌面。".into();
             } else {
                 app.bulk_dialog = Some(BulkDialog {
                     text,

@@ -397,6 +397,12 @@ async fn active_session(
 
             _ = clipboard_pump.tick() => {
                 clipboard::pump_messages();
+                // 同一节拍查一次本地文件复制：序列号变了且剪贴板上有 CF_HDROP，就把文件组
+                // 清单经消息通道发出去（见 clipboard::fileclip）。走通道是为了排在 native 刚发
+                // 的文本 FormatList 之后，远端最终看到的是文件列表。
+                if let Some(clipboard) = clipboard.as_ref() {
+                    clipboard.poll_files();
+                }
                 Vec::new()
             }
 
