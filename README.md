@@ -42,6 +42,7 @@ C# 版把远程桌面托管在 `mstscax` ActiveX 里，显示质量长期受宿�
 | 主机增删改查、搜索、快速填入 | ✅ |
 | 批量导入（CSV / TXT / 粘贴、多分隔符、引号字段、表头忽略、重复检测、实时预览） | ✅ |
 | 屏幕墙网格（每行 1–20 台、16:9 / 4:3、随窗口自适应） | ✅ |
+| 每格实时指标（TCP RTT 延迟 / 帧率 / 上下行带宽）与格内连接按钮 | ✅ 界面已核对，数值待真机 |
 | 侧栏宽度拖动与隐藏恢复、放大查看状态机 | ✅ |
 | 连接：TCP → TLS 1.2/1.3 →（NLA / CredSSP：NTLM） | ✅ 真机验证 |
 | 画面渲染、键鼠输入、滚轮、指针坐标换算 | ✅ 真机验证 |
@@ -59,7 +60,8 @@ C# 版把远程桌面托管在 `mstscax` ActiveX 里，显示质量长期受宿�
 - Windows 10 / 11（x64 或 x86）
 - [rustup](https://rustup.rs/)，Rust ≥ 1.85（edition 2024；日常开发用 1.100）
 
-TLS 用系统 SChannel（`ironrdp-tls` 的 `native-tls` 后端），NLA 用 SSPI，**不需要 NASM，也不需要额外安装 C 编译器**。
+TLS 用系统 SChannel（`ironrdp-tls` 的 `native-tls` 后端），NLA 用 SSPI，**不需要 NASM**；依赖里的
+`libz-sys` 要用 MSVC 的 `cl.exe` 现场编一份 zlib，所以要装 Visual Studio Build Tools。
 
 ### 构建与运行
 
@@ -70,10 +72,13 @@ cargo build --release
 
 发布版是 GUI 子系统程序，双击启动不会出现控制台窗口。
 
+构建失败在 `libz-sys` 上且没有任何错误细节，通常是 `target/` 的路径里有中文（Windows 用户名是中文）；
+改用一个纯英文的 `CARGO_TARGET_DIR` 就能过，详见 [CONTRIBUTING.md](CONTRIBUTING.md#构建排错目标目录路径里有中文)。
+
 ### 测试
 
 ```powershell
-cargo test --release --workspace   # 151 项：core 37 / rdp 61 / ui 53
+cargo test --release --workspace   # 172 项：core 37 / rdp 69 / ui 66
 cargo clippy --workspace --all-targets --release -- -D warnings
 cargo fmt --all --check
 ```
@@ -149,6 +154,7 @@ UI 线程：取最新帧 → 更新纹理 → 请求重绘
 
 ## 文档
 
+- [CHANGELOG.md](CHANGELOG.md)——每个版本改了什么，以及当时的验证范围（哪些真机核对过、哪些还没有）。
 - [docs/design.md](docs/design.md)——设计、线程模型、动态分辨率流程、功能对齐清单，以及**与设计不一致的实现记录**与真机验证 / 量测数据。
 - 界面与操作对照 C# 版：见 [RdpScreenWall](https://github.com/kuyue16-code/RdpScreenWall) 的 README。
 
