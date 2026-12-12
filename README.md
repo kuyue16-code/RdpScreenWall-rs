@@ -9,7 +9,7 @@
 ![License MIT](https://img.shields.io/badge/license-MIT-green.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4.svg)
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)
-![Tests](https://img.shields.io/badge/unit%20tests-183-brightgreen.svg)
+![Tests](https://img.shields.io/badge/unit%20tests-185-brightgreen.svg)
 
 > **状态：开发中。** [RdpScreenWall](https://github.com/kuyue16-code/RdpScreenWall)（C# / WinForms）仍是日常使用的发布版本；
 > 本仓库按子项目逐项对齐它的功能，目前**单台主机已完整可用**（连接、画面、键鼠、剪贴板、动态分辨率）。
@@ -39,7 +39,7 @@ C# 版把远程桌面托管在 `mstscax` ActiveX 里，显示质量长期受宿�
 
 | 能力 | 状态 |
 | --- | --- |
-| 主机增删改查、搜索、快速填入（表单分四段，分辨率下拉 + 自定义尺寸） | ✅ |
+| 主机增删改查、搜索、快速填入（两栏表单：分辨率下拉 + 自定义宽高、密码显示开关、保存并连接） | ✅ |
 | 批量导入（CSV / TXT / 粘贴、多分隔符、引号字段、表头忽略、重复检测、实时预览） | ✅ |
 | 屏幕墙网格（每行 1–20 台、16:9 / 4:3、随窗口自适应） | ✅ |
 | 每格实时指标（TCP RTT 延迟 / 帧率 / 上下行带宽）与格内连接按钮 | ✅ 界面已核对，数值待真机 |
