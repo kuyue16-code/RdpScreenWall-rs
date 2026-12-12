@@ -103,7 +103,8 @@ pub(crate) async fn run(
     let host_id = params.host_id.clone();
     report(&status, &host_id, SessionStatus::Connecting);
 
-    // 剪贴板监听窗口属于当前这条线程，消息也得由这条线程泵，所以在会话任务里创建。
+    // 本机剪贴板监听住在它自己的线程上（见 clipboard::SessionClipboard::new），这里只留下
+    // 收消息的一端与后端工厂。
     let mut clipboard = clipboard::SessionClipboard::new();
 
     match connect(&params, clipboard.as_ref()).await {
@@ -198,9 +199,7 @@ async fn connect(
         }),
     ));
     if let Some(clipboard) = clipboard {
-        connector.attach_static_channel(ironrdp::cliprdr::Cliprdr::new(
-            clipboard.backend_factory().build_cliprdr_backend(),
-        ));
+        connector.attach_static_channel(ironrdp::cliprdr::Cliprdr::new(clipboard.build_backend()));
     }
 
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
@@ -323,8 +322,8 @@ async fn active_session(
         },
     );
 
-    // 剪贴板后端的事件挂在隐藏窗口的子类化过程里，本线程不取消息它就永远收不到；锁超时清理慢一些没关系。
-    let mut clipboard_pump = interval(clipboard::MESSAGE_PUMP_INTERVAL);
+    // 本机剪贴板的通告由节拍驱动：复制之后最迟一拍通告到远端。锁超时清理慢一些没关系。
+    let mut clipboard_announce = interval(clipboard::ANNOUNCE_INTERVAL);
     let mut clipboard_cleanup = interval(clipboard::TIMEOUT_CLEANUP_INTERVAL);
     // 每秒结算一次延迟、帧率与带宽。空闲的连接也要报：界面靠它把「延迟 12ms」维持在屏上。
     let mut stats_tick = interval(stats::STATS_INTERVAL);
@@ -389,21 +388,19 @@ async fn active_session(
             }
 
             message = clipboard::SessionClipboard::next_message(&mut *clipboard) => {
-                match message {
-                    Some(message) => clipboard::outputs_for(&mut stage, message),
-                    None => Vec::new(),
+                match (message, clipboard.as_ref()) {
+                    (Some(message), Some(clipboard)) => clipboard.translate(&mut stage, message),
+                    // 通道已经关闭：next_message 已把监听关掉，这里无事可做。
+                    _ => Vec::new(),
                 }
             }
 
-            _ = clipboard_pump.tick() => {
-                clipboard::pump_messages();
-                // 同一节拍查一次本地文件复制：序列号变了且剪贴板上有 CF_HDROP，就把文件组
-                // 清单经消息通道发出去（见 clipboard::fileclip）。走通道是为了排在 native 刚发
-                // 的文本 FormatList 之后，远端最终看到的是文件列表。
-                if let Some(clipboard) = clipboard.as_ref() {
-                    clipboard.poll_files();
+            _ = clipboard_announce.tick() => {
+                // 本机复制了文字、图片或文件（含往格子里拖文件），序列号一变就在这一拍通告远端。
+                match clipboard.as_ref() {
+                    Some(clipboard) => clipboard.announce(&mut stage),
+                    None => Vec::new(),
                 }
-                Vec::new()
             }
 
             _ = clipboard_cleanup.tick() => clipboard::drive_timeouts(&mut stage),

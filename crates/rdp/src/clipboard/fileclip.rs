@@ -1,17 +1,18 @@
-//! 文件剪贴板转发（MS-RDPECLIP 文件组）：本地复制文件 → 远端 Ctrl+V 直接粘贴。
+//! 本机剪贴板的「通告远端」与「文件供数」（MS-RDPECLIP）。
 //!
-//! 方向是「本地 → 远端」：用户在本机桌面 Ctrl+C 文件，切到放大视图 Ctrl+V，远端资源管理器
-//! 从我们这里把文件逐块读走。协议状态机（FileGroupDescriptorW 通告、Preferred DropEffect、
-//! 描述符的延迟渲染、Lock 快照）都在 `ironrdp-cliprdr` 里；native 后端只做了文本/图片，
-//! 文件相关的回调全是空壳，所以在这里套一层装饰器：
+//! 这一层做三件事：
 //!
-//! - 通告：本地剪贴板的变化发生在应用外，native 的监听只会宣布文本格式。会话线程按节拍查
-//!   `GetClipboardSequenceNumber`，序列号变了且剪贴板上有 CF_HDROP，就把清单经同一条消息
-//!   通道发 `SendInitiateFileCopy`——排在 native 刚发的文本 FormatList 之后，远端最终看到
-//!   的就是文件列表；
-//! - 供数：远端 rdpclip 请求 `FileContentsRequest`（SIZE 要大小、RANGE 要分片）时按
+//! - **通告本机剪贴板**：会话线程按节拍查 `GetClipboardSequenceNumber`，变了就把当前内容告诉远端。
+//!   剪贴板上有可转发的普通文件时通告文件组（`FileGroupDescriptorW`，远端按文件粘贴）；否则通告
+//!   剪贴板上的全部格式（文本 / 图片）。两条路并成一条，远端看到的永远是本机剪贴板的完整现状——
+//!   native 后端的通用清单不带文件组，两份各发各的会互相覆盖。
+//! - **文件供数**：远端 rdpclip 请求 `FileContentsRequest`（SIZE 要大小、RANGE 要分片）时按
 //!   「列表下标 ↔ 本地路径」读盘回包；
-//! - 通告前把目录、超长名等协议层会丢弃的条目先过滤掉，下标对齐由我们自己保证。
+//! - **写剪贴板**：界面把拖进窗口的文件放进本机剪贴板（CF_HDROP），之后的通告与供数同上。
+//!
+//! native 后端（`ironrdp-cliprdr-native`）负责另外两件事：把远端内容装到本机剪贴板上（延迟渲染）、
+//! 远端来取文本 / 图片数据。文件相关的回调在它那里是空壳，所以外面套一层装饰器
+//! （[`FilePasteBackend`]）：补上能力位，把文件请求接到这里。
 //!
 //! v1 只转发普通文件：复制文件夹不进通告（混选时只公告其中的文件），远端 → 本地的文件
 //! 下载也不做（文本方向已经覆盖日常需要）。
@@ -21,27 +22,29 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
-use ironrdp::cliprdr::backend::{
-    ClipboardMessage, ClipboardMessageProxy, CliprdrBackend, CliprdrBackendFactory,
-};
+use ironrdp::cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy, CliprdrBackend};
 use ironrdp::cliprdr::pdu::{
-    ClipboardFileAttributes, ClipboardFormat, ClipboardGeneralCapabilityFlags, FileContentsFlags,
-    FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataRequest,
-    FormatDataResponse, LockDataId,
+    ClipboardFileAttributes, ClipboardFormat, ClipboardFormatId, ClipboardFormatName,
+    ClipboardGeneralCapabilityFlags, FileContentsFlags, FileContentsRequest, FileContentsResponse,
+    FileDescriptor, FormatDataRequest, FormatDataResponse, LockDataId,
 };
 use ironrdp::core::impl_as_any;
 use tracing::{debug, warn};
-use windows::Win32::Foundation::{GlobalFree, HANDLE};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard,
     SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+use windows::core::HRESULT;
 
 use super::ChannelClipboardProxy;
 
@@ -60,77 +63,94 @@ const MAX_NAME_CHARS: usize = 259;
 /// 免得被当作内存放大攻击的面。
 const MAX_CHUNK: u32 = 64 * 1024 * 1024;
 
-/// 会话期间共享的文件剪贴板状态：通告出去的清单（路径与描述符同序）＋ 协商结果。
+/// 会话期间共享的剪贴板通告状态：通告出去的文件清单（路径与描述符同序）＋ 协商进度。
+///
+/// 建在剪贴板线程上（[`FileClip::new`] 记下当时的线程号），会话线程通过 [`FileClip::announce`]
+/// 与 [`FileClip::chunk`] 使用它。
 #[derive(Debug)]
 pub(crate) struct FileClip {
     proxy: ChannelClipboardProxy,
-    /// 通告顺序即 FileContentsRequest 的 lindex；剪贴板再变化时整体替换。
+    /// 最近一次通告的文件清单，顺序即 FileContentsRequest 的 lindex；剪贴板再变化时整体替换。
     paths: Mutex<Vec<PathBuf>>,
-    /// 上次看到的剪贴板序列号；0 表示还没成功读到过。
+    /// 上次读清楚剪贴板时看到的序列号。
     last_sequence: AtomicU32,
-    /// 能力协商给了 STREAM_FILECLIP 才通告；server 不支持时这条路整条静默。
+    /// 能力协商给了 STREAM_FILECLIP 才通告文件组；server 不支持时文件这条路整条静默。
     stream_fileclip: AtomicBool,
+    /// 剪贴板通道握手完成（远端确认了第一份格式清单）。握手有自己的报文顺序，之前不通告。
+    ready: AtomicBool,
+    /// 剪贴板线程的线程号：native 后端的隐藏窗口只可能住在这条线程上，
+    /// 本机剪贴板的属主是不是它，就是「上面是不是远端内容的镜像」的判据。
+    clipboard_thread: u32,
 }
 
 impl FileClip {
+    /// 必须在剪贴板线程上调用：这里记下的线程号就是隐藏窗口所在的线程。
     pub(crate) fn new(proxy: ChannelClipboardProxy) -> Self {
+        // SAFETY: 只读取当前线程的线程号。
+        let clipboard_thread = unsafe { GetCurrentThreadId() };
         Self {
             proxy,
             paths: Mutex::new(Vec::new()),
             last_sequence: AtomicU32::new(0),
             stream_fileclip: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            clipboard_thread,
         }
     }
 
-    /// 每个消息泵节拍调用一次（会话线程上）。
-    pub(crate) fn poll(&self) {
-        if !self.stream_fileclip.load(Ordering::Relaxed) {
-            return;
+    /// 剪贴板通道握手完成：从这一刻起，本机剪贴板的通告由这里统一负责。
+    pub(crate) fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
+    }
+
+    /// 看一眼本机剪贴板，有变化就给出要通告给远端的内容。会话线程每个节拍调用一次。
+    ///
+    /// `force` 为真时不看序列号，把现在这一份再通告一遍——native 后端报告本机剪贴板变了
+    /// （或远端要求重发清单）时用。
+    pub(crate) fn announce(&self, force: bool) -> Action {
+        if !self.is_ready() {
+            return Action::Nothing;
         }
-        // SAFETY: user32 纯查询，无所有权语义；返回 0 表示剪贴板正被别的进程占用，下一拍再看。
+        // SAFETY: user32 纯查询，无所有权语义。
         let sequence = unsafe { GetClipboardSequenceNumber() };
-        if sequence == 0 || self.last_sequence.load(Ordering::Relaxed) == sequence {
-            return;
+        // 先不读内容：没变化就不必去开剪贴板（每路会话每拍都会走到这里）。
+        if sequence == 0 || (!force && self.last_sequence.load(Ordering::Relaxed) == sequence) {
+            return Action::Nothing;
         }
 
-        let drop_list = read_drop_list();
-        let candidates = drop_list
-            .as_deref()
-            .map(|paths| copy_candidates(paths.to_vec()))
-            .unwrap_or_default();
-        match poll_action(
-            self.last_sequence.load(Ordering::Relaxed),
-            sequence,
-            drop_list.as_deref(),
-            candidates.len(),
+        let Some(snapshot) = read_local_clipboard(self.clipboard_thread) else {
+            // 剪贴板被别的进程锁着：序列号不推进，下一拍重试。读失败也记账的话，这次复制就
+            // 永远等不到下一次「变化」——「本机 Ctrl+C 文件，远端贴不出来」的根因之一。
+            return Action::Locked;
+        };
+        self.last_sequence.store(sequence, Ordering::Relaxed);
+
+        match announce_contents(
+            Some(&snapshot),
+            self.stream_fileclip.load(Ordering::Relaxed),
         ) {
-            // 序列号读不出来或没变化：无事可做。
-            PollAction::Nothing => return,
-            // 剪贴板被别的进程锁住：不推进序列号，下一拍重试。旧实现在这里先记下序列号
-            // 再读，读失败就把这次复制永远吞掉了——「本地 Ctrl+C 文件远端收不到」的根因。
-            PollAction::Retry => return,
-            // 读到了但没有任何可转发的文件（多半是纯文本复制）：记下即可。
-            PollAction::MarkSeen => {
-                self.last_sequence.store(sequence, Ordering::Relaxed);
-                return;
+            Action::Files(files) => {
+                debug!(count = files.len(), "本机剪贴板里有文件，向远端通告文件组");
+                // 清单与通告同序替换：远端按下标来要文件时，拿到的就是它刚看到的那一个。
+                *self.lock_paths() = snapshot.files.into_iter().map(|file| file.path).collect();
+                Action::Files(files)
             }
-            PollAction::Announce => self.last_sequence.store(sequence, Ordering::Relaxed),
+            Action::Formats(formats) => {
+                debug!(count = formats.len(), "本机剪贴板变化，向远端通告格式清单");
+                // 这一份不含可转发的文件：旧清单作废，远端再按旧下标来要文件时回错误，
+                // 而不是给它别的文件。
+                *self.lock_paths() = Vec::new();
+                Action::Formats(formats)
+            }
+            other => other,
         }
-
-        let (paths, descriptors): (Vec<PathBuf>, Vec<FileDescriptor>) = candidates
-            .into_iter()
-            .map(|file| (file.path, file.descriptor))
-            .unzip();
-        *self.lock_paths() = paths;
-        debug!(
-            count = descriptors.len(),
-            "本地剪贴板复制了文件，向远端通告文件组格式"
-        );
-        self.proxy
-            .send_clipboard_message(ClipboardMessage::SendInitiateFileCopy(descriptors));
     }
 
-    /// 远端请求文件内容：读盘并按协议回包。任何一步失败都回错误响应——远端粘贴框会报
+    /// 远端请求文件内容：读盘并回包。任何一步失败都回错误响应——远端粘贴框会报
     /// 失败，但会话不受影响。
     pub(crate) fn serve(&self, request: FileContentsRequest) {
         let response = self.chunk(&request);
@@ -177,56 +197,132 @@ impl FileClip {
     }
 }
 
-/// [`poll_action`] 的结论：这一拍该干什么。
+/// [`FileClip::announce`] 的结论：这一拍把什么通告给远端。
 #[derive(Debug, PartialEq, Eq)]
-enum PollAction {
-    /// 序列号读不出来或没有变化：什么都不做。
+pub(crate) enum Action {
+    /// 没有要通告的：剪贴板没变，或者上面是远端内容的镜像。
     Nothing,
-    /// 剪贴板被别的进程锁住：序列号不推进，下一拍重试。
-    Retry,
-    /// 读到了清单但没有任何可转发的文件：推进序列号，不通告。
-    MarkSeen,
-    /// 有可转发的文件：推进序列号并向远端通告文件组。
-    Announce,
+    /// 剪贴板被别的程序锁着，读不到内容：这一拍作罢，下一拍重来。
+    Locked,
+    /// 有可转发的文件：通告文件组，远端按文件粘贴。
+    Files(Vec<FileDescriptor>),
+    /// 文本 / 图片，或文件里没有可转发的普通文件：通告剪贴板上的全部格式。
+    Formats(Vec<ClipboardFormat>),
 }
 
-/// `FileClip::poll` 每一拍的判定，拆出来才能单测——「复制丢了」的根因就是
-/// 读失败也把序列号推进了，之后再没有变化可等。
-fn poll_action(
-    last_sequence: u32,
-    sequence: u32,
-    drop_list: Option<&[PathBuf]>,
-    candidates: usize,
-) -> PollAction {
-    if sequence == 0 || last_sequence == sequence {
-        return PollAction::Nothing;
+/// 本机剪贴板此刻的内容 → 要通告给远端的内容。
+///
+/// `local` 为 `None` 表示剪贴板被锁着、读不到。
+fn announce_contents(local: Option<&LocalClipboard>, file_streams: bool) -> Action {
+    let Some(local) = local else {
+        return Action::Locked;
+    };
+    // 属主是剪贴板线程上的窗口 = 远端内容的延迟渲染镜像（native 后端装上去的）。
+    // 把它通告回远端，远端会把自己刚复制的东西再当成我们发来的清单处理一遍。
+    if local.mirrors_remote {
+        return Action::Nothing;
     }
-    match drop_list {
-        None => PollAction::Retry,
-        Some(_) if candidates == 0 => PollAction::MarkSeen,
-        Some(_) => PollAction::Announce,
+    if file_streams && !local.files.is_empty() {
+        return Action::Files(
+            local
+                .files
+                .iter()
+                .map(|file| file.descriptor.clone())
+                .collect(),
+        );
     }
+    // 文字、图片，以及没有可转发普通文件的文件列表（只有文件夹，或远端不支持文件流）：
+    // 一律通告剪贴板上的全部格式。
+    Action::Formats(local.formats.clone())
 }
 
-/// 把 native 后端与文件能力拼成一个后端工厂：产出的后端文本部分照旧，文件请求归 [`FileClip`]。
-pub(crate) struct FileClipFactory {
-    inner: Box<dyn CliprdrBackendFactory + Send>,
-    clip: Arc<FileClip>,
+/// 本机剪贴板某一刻的内容。
+struct LocalClipboard {
+    /// CF_HDROP 里可转发的普通文件，顺序即通告顺序。
+    files: Vec<CopiedFile>,
+    /// 剪贴板上的全部格式（有 CF_UNICODETEXT 时去掉两种 ANSI 文本）。
+    formats: Vec<ClipboardFormat>,
+    /// 属主是剪贴板线程上的窗口：这是 native 后端为远端内容装的延迟渲染镜像。
+    mirrors_remote: bool,
 }
 
-impl FileClipFactory {
-    pub(crate) fn new(inner: Box<dyn CliprdrBackendFactory + Send>, clip: Arc<FileClip>) -> Self {
-        Self { inner, clip }
-    }
-}
-
-impl CliprdrBackendFactory for FileClipFactory {
-    fn build_cliprdr_backend(&self) -> Box<dyn CliprdrBackend> {
-        Box::new(FilePasteBackend {
-            inner: self.inner.build_cliprdr_backend(),
-            clip: Arc::clone(&self.clip),
+/// 读一份本机剪贴板的现状。剪贴板被别人锁着时返回 `None`，调用方下一拍重试。
+fn read_local_clipboard(mirror_thread: u32) -> Option<LocalClipboard> {
+    // 剪贴板只在一瞬间打开：路径清单、格式名拷出来就关，查文件属性放到关闭之后——
+    // 开着的时候别的程序（含界面线程）都打不开剪贴板。
+    // SAFETY: Open/Close 成对；清单里的字符串与格式名在 Close 前已拷出。属主查询只读窗口归属。
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let paths = query_hdrop();
+        let formats = local_formats();
+        let mirrors_remote = GetClipboardOwner()
+            .is_ok_and(|owner| GetWindowThreadProcessId(owner, None) == mirror_thread);
+        let _ = CloseClipboard();
+        Some(LocalClipboard {
+            files: copy_candidates(paths),
+            formats,
+            mirrors_remote,
         })
     }
+}
+
+// 剪贴板上的全部格式。非标准格式带上名字（`FileGroupDescriptorW`、`PNG` 这类靠名字对上）。
+///
+/// 调用方必须已经打开剪贴板。
+fn local_formats() -> Vec<ClipboardFormat> {
+    let mut formats = Vec::new();
+    let mut name = [0u16; 256];
+    // SAFETY: 调用方持有打开的剪贴板；传给 Win32 的缓冲区长度就是切片长度；格式名在返回前已拷出。
+    unsafe {
+        let mut raw = EnumClipboardFormats(0);
+        while raw != 0 {
+            let id = ClipboardFormatId::new(raw);
+            let mut format = ClipboardFormat::new(id);
+            if !id.is_standard() {
+                // 返回值是不含 null 的码元数，0 表示取不到名字。
+                let read = GetClipboardFormatNameW(raw, &mut name).max(0) as usize;
+                if read != 0 {
+                    format = format.with_name(ClipboardFormatName::new(String::from_utf16_lossy(
+                        &name[..read],
+                    )));
+                }
+            }
+            formats.push(format);
+            raw = EnumClipboardFormats(raw);
+        }
+    }
+    prefer_unicode_text(formats)
+}
+
+/// 有 CF_UNICODETEXT 时去掉 CF_TEXT / CF_OEMTEXT（与 native 后端同一规则）：远端若挑中 ANSI
+/// 文本，取回去的是系统转码的版本，中文会变成问号。
+fn prefer_unicode_text(formats: Vec<ClipboardFormat>) -> Vec<ClipboardFormat> {
+    let has_unicode = formats
+        .iter()
+        .any(|format| format.id() == ClipboardFormatId::CF_UNICODETEXT);
+    if !has_unicode {
+        return formats;
+    }
+    formats
+        .into_iter()
+        .filter(|format| {
+            !matches!(
+                format.id(),
+                ClipboardFormatId::CF_TEXT | ClipboardFormatId::CF_OEMTEXT
+            )
+        })
+        .collect()
+}
+
+/// 给 native 后端套上文件能力：文本部分照旧，文件请求归会话共享的 [`FileClip`]。
+pub(crate) fn file_backend(
+    native: Box<dyn CliprdrBackend>,
+    clip: Arc<FileClip>,
+) -> Box<dyn CliprdrBackend> {
+    Box::new(FilePasteBackend {
+        inner: native,
+        clip,
+    })
 }
 
 #[derive(Debug)]
@@ -252,6 +348,7 @@ impl CliprdrBackend for FilePasteBackend {
     }
 
     fn on_ready(&mut self) {
+        self.clip.mark_ready();
         self.inner.on_ready();
     }
 
@@ -303,12 +400,11 @@ impl CliprdrBackend for FilePasteBackend {
 /// 静态断言：后端要跨线程送到会话里用。
 const _: fn() = || {
     fn assert_send<T: Send>() {}
-    assert_send::<FileClipFactory>();
     assert_send::<FilePasteBackend>();
 };
 
 /// 把一批文件放进本地剪贴板（CF_HDROP）：屏幕拖拽落格后由界面调用，之后的通告与供数
-/// 完全走 [`FileClip::poll`] 的既有通路，再补一个 Ctrl+V 就等价于「本地复制 → 远端粘贴」。
+/// 完全走 [`FileClip::announce`] 的既有通路，再补一个 Ctrl+V 就等价于「本地复制 → 远端粘贴」。
 /// 写成功后内存归系统所有；下一次 Ctrl+C 自然覆盖它。
 ///
 /// 不在单测里跑真剪贴板：那会动到用户机器上正在用的剪贴板内容。
@@ -318,20 +414,25 @@ pub fn publish_files_to_clipboard(paths: &[PathBuf]) -> io::Result<()> {
     }
     let payload = hdrop_payload(paths);
     // SAFETY: Open/Empty/Set/Close 成对；Set 成功前内存归我们（失败路径 GlobalFree），
-    // 成功后所有权移交系统，绝不能再碰。写入发生在 GlobalLock 与 GlobalUnlock 之间。
+    // 成功后所有权移交系统，绝不能再碰。写入发生在 GlobalLock 与 unlock 之间。
     unsafe {
-        OpenClipboard(None).map_err(clipboard_error)?;
+        open_clipboard()?;
         let result = (|| -> io::Result<()> {
             EmptyClipboard().map_err(clipboard_error)?;
             let memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, payload.len())
                 .map_err(clipboard_error)?;
-            let locked = GlobalLock(memory);
-            if locked.is_null() {
+            let written = (|| -> io::Result<()> {
+                let locked = GlobalLock(memory);
+                if locked.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), locked.cast::<u8>(), payload.len());
+                unlock(memory)
+            })();
+            if let Err(error) = written {
                 let _ = GlobalFree(Some(memory));
-                return Err(io::Error::last_os_error());
+                return Err(error);
             }
-            std::ptr::copy_nonoverlapping(payload.as_ptr(), locked.cast::<u8>(), payload.len());
-            GlobalUnlock(memory).map_err(clipboard_error)?;
             match SetClipboardData(CF_HDROP, Some(HANDLE(memory.0))) {
                 Ok(_) => Ok(()),
                 Err(error) => {
@@ -342,6 +443,41 @@ pub fn publish_files_to_clipboard(paths: &[PathBuf]) -> io::Result<()> {
         })();
         let _ = CloseClipboard();
         result
+    }
+}
+
+/// 打开剪贴板；被别的线程或进程占着时稍等重试。
+///
+/// 剪贴板同一时刻只允许一个持有者，而每路会话都在按节拍读它。拖拽落格只此一次机会，
+/// 撞上那几微秒不能算失败。
+fn open_clipboard() -> io::Result<()> {
+    const ATTEMPTS: u32 = 20;
+    const WAIT: Duration = Duration::from_millis(5);
+    for attempt in 0..ATTEMPTS {
+        // SAFETY: 与调用方的 CloseClipboard 成对。
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            return Ok(());
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(WAIT);
+        }
+    }
+    // 再开一次只为取到准确的错误信息。
+    // SAFETY: 同上；失败时剪贴板没有被打开，无需关闭。
+    unsafe { OpenClipboard(None) }.map_err(clipboard_error)
+}
+
+/// 解锁 `GlobalAlloc` 出来的内存块。
+///
+/// `windows` 库把「返回 0」一律折成 `Err`，而 `GlobalUnlock` 在加锁计数**减到 0（也就是解锁
+/// 成功）**时恰恰返回 0，此时 `GetLastError` 是 0；只有错误码非零才是真失败。0.9.3 及之前把
+/// 这一步的「成功」当成了失败：拖拽落格后内存刚写完就提前退出，剪贴板被清空却什么也没写进去。
+fn unlock(memory: HGLOBAL) -> io::Result<()> {
+    // SAFETY: 调用方持有这块内存的锁。
+    match unsafe { GlobalUnlock(memory) } {
+        Ok(()) => Ok(()),
+        Err(error) if error.code() == HRESULT(0) => Ok(()),
+        Err(error) => Err(clipboard_error(error)),
     }
 }
 
@@ -371,18 +507,7 @@ fn clipboard_error(error: windows::core::Error) -> io::Error {
     io::Error::other(error.to_string())
 }
 
-/// 读剪贴板上的 CF_HDROP 文件路径清单。剪贴板被别人锁住时返回 `None`，下一拍重试。
-fn read_drop_list() -> Option<Vec<PathBuf>> {
-    // SAFETY: Open/Close 成对；清单里的字符串在 Close 前已从内存拷出。
-    unsafe {
-        OpenClipboard(None).ok()?;
-        let paths = query_hdrop();
-        let _ = CloseClipboard();
-        Some(paths)
-    }
-}
-
-// SAFETY: 调用方持有打开的剪贴板句柄；HDROP 在剪贴板关闭前有效，路径在返回前已拷出。
+/// SAFETY: 调用方持有打开的剪贴板句柄；HDROP 在剪贴板关闭前有效，路径在返回前已拷出。
 unsafe fn query_hdrop() -> Vec<PathBuf> {
     unsafe {
         let Ok(handle) = GetClipboardData(CF_HDROP) else {
@@ -529,19 +654,22 @@ mod tests {
         clip
     }
 
-    #[test]
-    fn size_request_returns_file_length() {
-        let path = scratch_file("size.txt", b"hello world");
-        let clip = clip_with_paths(vec![path]);
-        let request = FileContentsRequest {
+    fn size_request(index: i32) -> FileContentsRequest {
+        FileContentsRequest {
             stream_id: 7,
-            index: 0,
+            index,
             flags: FileContentsFlags::SIZE,
             position: 0,
             requested_size: 8,
             data_id: None,
-        };
-        let response = clip.chunk(&request);
+        }
+    }
+
+    #[test]
+    fn size_request_returns_file_length() {
+        let path = scratch_file("size.txt", b"hello world");
+        let clip = clip_with_paths(vec![path]);
+        let response = clip.chunk(&size_request(0));
         assert!(!response.is_error());
         assert_eq!(response.data_as_size().unwrap(), 11);
     }
@@ -568,15 +696,10 @@ mod tests {
         // 越界/负数下标都回错误而不是 panic：清单是通告时的快照，远端可能拿到旧列表。
         let clip = clip_with_paths(vec![PathBuf::from("不存在的文件")]);
         for index in [1, i32::MAX] {
-            let request = FileContentsRequest {
-                stream_id: 2,
-                index,
-                flags: FileContentsFlags::RANGE,
-                position: 0,
-                requested_size: 16,
-                data_id: None,
-            };
-            assert!(clip.chunk(&request).is_error(), "index {index} 要回错误");
+            assert!(
+                clip.chunk(&size_request(index)).is_error(),
+                "index {index} 要回错误"
+            );
         }
     }
 
@@ -630,27 +753,6 @@ mod tests {
         assert!(!name_within_wire_limit(""));
     }
 
-    /// v0.8.0 的 bug：剪贴板打不开也把序列号推进了，之后再也等不到「变化」。
-    /// 现在读失败只重试，读到才记账——复制不会被静默吞掉。
-    #[test]
-    fn a_locked_clipboard_retries_instead_of_swallowing_the_copy() {
-        // 剪贴板被锁（drop_list 为 None）：不推进，下一拍重试。
-        assert_eq!(poll_action(41, 42, None, 0), PollAction::Retry);
-        // 重试成功后有文件：通告。
-        let files = [PathBuf::from("a.txt")];
-        assert_eq!(
-            poll_action(41, 42, Some(&files), 1),
-            PollAction::Announce,
-            "读到文件要通告"
-        );
-        // 纯文本复制（清单为空 / 文件全被过滤）：记下这一版，不通告。
-        assert_eq!(poll_action(41, 42, Some(&[]), 0), PollAction::MarkSeen);
-        assert_eq!(poll_action(41, 42, Some(&files), 0), PollAction::MarkSeen);
-        // 没有变化、或序列号读不出来：什么都不做。
-        assert_eq!(poll_action(42, 42, Some(&files), 1), PollAction::Nothing);
-        assert_eq!(poll_action(42, 0, None, 0), PollAction::Nothing);
-    }
-
     #[test]
     fn hdrop_payload_is_a_utf16_list_behind_a_20_byte_header() {
         let paths = vec![PathBuf::from("a.txt"), PathBuf::from("报告.txt")];
@@ -669,5 +771,127 @@ mod tests {
         assert_eq!(parts.next(), Some(""), "列表以多一个 \\0 收尾");
         // 48 = 20 字节头 + (5 + 6 + 2) 个码元 × 2 字节；多一格就说明写重复了。
         assert_eq!(payload.len(), 48, "整块内存不多不少");
+    }
+
+    fn unicode_text() -> ClipboardFormat {
+        ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)
+    }
+
+    fn text_only() -> LocalClipboard {
+        LocalClipboard {
+            files: Vec::new(),
+            formats: vec![unicode_text()],
+            mirrors_remote: false,
+        }
+    }
+
+    fn with_files() -> LocalClipboard {
+        LocalClipboard {
+            files: vec![CopiedFile {
+                path: PathBuf::from("a.txt"),
+                descriptor: FileDescriptor::new("a.txt".to_owned()),
+            }],
+            ..text_only()
+        }
+    }
+
+    /// 拖拽落格、本地 Ctrl+C 之后：有可转发的文件就通告文件组——带的是文件描述符，
+    /// 远端据此显示文件名与大小。
+    #[test]
+    fn copied_files_are_announced_as_a_file_group() {
+        assert_eq!(
+            announce_contents(Some(&with_files()), true),
+            Action::Files(vec![FileDescriptor::new("a.txt".to_owned())])
+        );
+    }
+
+    /// 0.9.3 及之前文字和图片没有可靠的通告路径。现在文本、图片、只有文件夹的文件列表，
+    /// 一律通告剪贴板上的全部格式；远端不支持文件流时文件也退回这条路。
+    #[test]
+    fn text_images_and_folder_only_lists_announce_every_format() {
+        assert_eq!(
+            announce_contents(Some(&text_only()), true),
+            Action::Formats(vec![unicode_text()])
+        );
+        assert_eq!(
+            announce_contents(Some(&with_files()), false),
+            Action::Formats(vec![unicode_text()]),
+            "远端没协商出文件流：退回普通格式清单"
+        );
+    }
+
+    /// 剪贴板被锁（v0.8.0 的 bug：读失败也把序列号推进了，之后再也等不到「变化」）。
+    /// 读不到内容只是这一拍作罢，调用方不会把它当成「通告过了」。
+    #[test]
+    fn a_locked_clipboard_is_reported_as_locked() {
+        assert_eq!(announce_contents(None, true), Action::Locked);
+        assert_eq!(announce_contents(None, false), Action::Locked);
+    }
+
+    /// 属主是剪贴板线程上的窗口 = 远端内容的延迟渲染镜像（native 装上去的）。把它通告回远端，
+    /// 远端会把自己刚复制的东西再当成我们发来的清单处理一遍。
+    #[test]
+    fn a_mirror_of_the_remote_clipboard_is_not_announced_back() {
+        let mut mirror = text_only();
+        mirror.mirrors_remote = true;
+        assert_eq!(announce_contents(Some(&mirror), true), Action::Nothing);
+        let mut mirror = with_files();
+        mirror.mirrors_remote = true;
+        assert_eq!(announce_contents(Some(&mirror), true), Action::Nothing);
+    }
+
+    /// 握手没完成之前不通告：第一份格式清单必须和 Capabilities、临时目录按顺序一起发。
+    #[test]
+    fn nothing_is_announced_before_the_channel_is_ready() {
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let clip = FileClip::new(ChannelClipboardProxy { sender });
+        assert_eq!(clip.announce(false), Action::Nothing);
+        assert_eq!(clip.announce(true), Action::Nothing);
+        clip.mark_ready();
+        assert!(clip.is_ready());
+    }
+
+    #[test]
+    fn unicode_text_replaces_the_ansi_variants() {
+        let formats = vec![
+            ClipboardFormat::new(ClipboardFormatId::CF_OEMTEXT),
+            ClipboardFormat::new(ClipboardFormatId::CF_TEXT),
+            ClipboardFormat::new(ClipboardFormatId::CF_BITMAP),
+            ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+        ];
+        let kept: Vec<_> = prefer_unicode_text(formats)
+            .into_iter()
+            .map(|format| format.id())
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                ClipboardFormatId::CF_BITMAP,
+                ClipboardFormatId::CF_UNICODETEXT
+            ]
+        );
+    }
+
+    /// 只有 ANSI 文本时原样保留：没有更好的选择。
+    #[test]
+    fn ansi_only_text_is_kept() {
+        let formats = vec![
+            ClipboardFormat::new(ClipboardFormatId::CF_TEXT),
+            ClipboardFormat::new(ClipboardFormatId::CF_OEMTEXT),
+        ];
+        assert_eq!(prefer_unicode_text(formats).len(), 2);
+    }
+
+    /// 0.9.0 – 0.9.3「拖拽没复制成功」的根因：`GlobalUnlock` 把加锁计数减到 0 时返回 0，
+    /// `windows` 库把它折成一个错误码为 0 的 `Err`（「操作成功完成。」），写剪贴板的流程在这里提前退出。
+    #[test]
+    fn unlocking_a_freshly_locked_block_is_a_success() {
+        // SAFETY: 分配、加锁、解锁、释放成对，只动这一块自己分配的内存。
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, 16).expect("分配全局内存");
+            assert!(!GlobalLock(memory).is_null());
+            unlock(memory).expect("把加锁计数减到 0 的解锁是成功，不是失败");
+            let _ = GlobalFree(Some(memory));
+        }
     }
 }

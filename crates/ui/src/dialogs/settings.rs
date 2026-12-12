@@ -139,12 +139,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     .color(theme::TEXT_DIM),
             );
             ui.label(
-                egui::RichText::new("文件：本桌 Ctrl+C 文件 → 点一下远程画面再 Ctrl+V；或选中一格后把文件拖进窗口，自动送达那台")
+                egui::RichText::new("文件：本桌 Ctrl+C 文件 → 放大主机、点一下画面，再按 Ctrl+V；或选中一格后把文件拖进窗口，自动送达那台")
                     .size(theme::size::CAPTION)
                     .color(theme::TEXT_DIM),
             );
             ui.label(
-                egui::RichText::new("光标在搜索框、或放大视图里点过画面（键盘发往远端）时，除 Esc / F11 外都不抢键。")
+                egui::RichText::new("光标在搜索框、或放大视图里点过画面（键盘发往远端）时，除 Esc / F11 外都不抢键；发往远端后 Ctrl+C / X / V 也原样发到远端。")
                     .size(theme::size::CAPTION)
                     .color(theme::TEXT_FAINT),
             );

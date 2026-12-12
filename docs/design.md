@@ -58,7 +58,7 @@ src/main.rs           # 组装与启动（或 crates/app）
 - `frame`：帧缓冲（RGBA 整帧快照，每帧一个 `Arc`）；向 UI 暴露只读快照。
 - `display`：动态分辨率请求的尺寸规整（640–7680 × 480–4320、向下取偶）；通道可用性不单独维护状态机，由 `ActiveStage::encode_resize` 返回 `None` 表示目标机不支持。
 - `input`：键鼠事件编码与发送。
-- `clipboard`：`ironrdp::cliprdr` 客户端 + `ironrdp-cliprdr-native` 的 `WinClipboard`，与系统剪贴板双向同步；监听窗口建在会话线程上，事件靠该线程泵消息驱动。
+- `clipboard`：`ironrdp::cliprdr` 客户端 + `ironrdp-cliprdr-native` 的 `WinClipboard`，与系统剪贴板双向同步。每路会话的监听窗口与消息循环独占一条「剪贴板线程」（`SessionClipboard::new` 创建，会话结束时通知它退出）；会话线程按 100ms 的节拍检查本机剪贴板，变了就通告远端。
 - `error`：连接/会话错误映射为可读文案（超时、认证失败、证书、许可、网络等），附错误码与排查建议。
 
 ### 3.3 `crates/ui`
@@ -75,7 +75,7 @@ UI 线程（egui）
   ▼
 会话线程（每台主机一条，各自跑 current-thread tokio 运行时）
   ├─ 收包 → ActiveStage::process → 解码进 DecodedImage
-  ├─ 剪贴板：native 后端 → unbounded 通道 → 会话循环；隐藏窗口消息按 100ms 泵一次
+  ├─ 剪贴板：剪贴板线程（隐藏窗口 + 消息循环）→ unbounded 通道 → 会话循环；会话循环按 100ms 查一次本机剪贴板并通告远端
   └─ 帧通道（watch，携带 Arc<Frame> 整帧 RGBA 快照）+ 状态广播（broadcast）
   ▼
 UI 线程：收到帧 → 更新纹理 → 请求重绘
@@ -184,7 +184,7 @@ UI 线程：收到帧 → 更新纹理 → 请求重绘
 | `display` 维护 `Pending/Ready/Unavailable` | 只做尺寸规整；不支持时 `encode_resize` 返回 `None` | 可用性已经表达在协议返回值里，再造一层状态是重复 |
 | 远程持有焦点时不拦截本地快捷键 | Esc 与 F11 只作用于本地，永不转发远端 | 放大视图必须随时能退出；远端需要这两个键的场景改由其它键完成 |
 | 键盘按物理键位区分小键盘 | 统一按主键区扫描码发送 | egui 只给逻辑键，`Key::Numpad*` 与主键区不可靠区分 |
-| 剪贴板后端跟着会话任务跑 | 监听窗口建在会话线程，`select!` 里按 100ms 泵一次 Windows 消息 | `ironrdp-cliprdr-native` 的事件处理挂在隐藏窗口的子类化过程里，线程不取消息就永远收不到 `WM_CLIPBOARDUPDATE` |
+| 剪贴板后端跟着会话任务跑 | 每路会话一条独立的剪贴板线程 | `ironrdp-cliprdr-native` 的事件处理挂在隐藏窗口的子类化过程里，线程不取消息就永远收不到。更要紧的是：远端内容在本机剪贴板上是延迟渲染，隐藏窗口提供数据时要停下来等会话循环去远端取数（最长 10 秒）；隐藏窗口若和会话循环在同一条线程上，就没有谁能去取，界面一按 Ctrl+V 就冻结（0.9.4 修复） |
 | 剪贴板后端可并发创建 | 创建过程加进程级串行锁 | 窗口类的探测与注册不是原子操作，「全部连接」时会有会话建窗失败 |
 
 ### 13.2 真机验证记录（一台内网 Windows 10 测试机，文档地址 192.0.2.10）

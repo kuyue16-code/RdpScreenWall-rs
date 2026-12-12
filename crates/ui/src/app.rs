@@ -49,9 +49,6 @@ pub struct App {
     pub keys_on_remote: bool,
     /// 拖拽文件落格后的「代发 Ctrl+V」：（目标主机，到点时刻）。到点由 `fire_due_drop_paste` 处理。
     pub drop_paste: Option<(String, std::time::Instant)>,
-    /// Ctrl+C/X/V 这一击是否已在「按下」时补过：随后的字母抬起只销账，不再补第二击
-    /// （见 `wall::forward_keyboard`）。
-    pub combo_in_flight: Option<egui::Key>,
 }
 
 impl App {
@@ -77,7 +74,6 @@ impl App {
             settings_open: false,
             keys_on_remote: false,
             drop_paste: None,
-            combo_in_flight: None,
         };
         if app.data.settings.auto_connect_on_startup {
             app.connect_all();
@@ -238,8 +234,9 @@ impl App {
 
     /// 拖拽文件的「代发 Ctrl+V」到点：把 <kbd>Ctrl</kbd>+<kbd>V</kbd> 展开成扫描码发给那一路。
     ///
-    /// 为什么要等（见 `wall::DROP_PASTE_DELAY`）：文件组通告要过会话的剪贴板消息泵再走
-    /// 一个网络来回，按早了远端缓存里还是旧内容，等于白按一次。
+    /// 为什么要等（见 `wall::DROP_PASTE_DELAY`）：文件写进剪贴板之后，要等会话的下一个剪贴板
+    /// 节拍（最长 100ms）把文件组通告给远端，再走一个网络来回；按早了远端缓存里还是旧内容，
+    /// 等于白按一次。
     fn fire_due_drop_paste(&mut self, ctx: &egui::Context) {
         let Some((host, due)) = self.drop_paste.take() else {
             return;
@@ -253,7 +250,7 @@ impl App {
         }
         let name = self.display_name_of(&host);
         rdp_wall_core::log::write(self.store.directory(), &format!("代发 Ctrl+V → 「{name}」"));
-        for event in crate::input_map::combo_events(egui::Key::Paste) {
+        for event in crate::input_map::paste_combo() {
             self.live.send(
                 &host,
                 rdp_wall_rdp::command::SessionCommand::Keyboard(event),
@@ -277,9 +274,8 @@ enum Shortcut {
     DeleteSelected,
     /// Ctrl+C：复制选中主机的地址。
     CopyAddress,
-    /// Ctrl+V：剪贴板里有文本，打开批量导入并预填。文本由 egui 递来——
-    /// egui-winit 会把 <kbd>Ctrl</kbd>+<kbd>V</kbd> 连剪贴板内容一起转成
-    /// [`egui::Event::Paste`]，不必自己再开 arboard。
+    /// Ctrl+V：剪贴板里有文本，打开批量导入并预填。文本由 egui 递来——粘贴键触发之后
+    /// egui-winit 读一遍剪贴板，把内容连 [`egui::Event::Paste`] 一起送回来（见 [`local_clipboard_edit`]）。
     PasteImport(String),
     /// Ctrl+F：光标跳进侧栏搜索框。
     FocusSearch,
@@ -287,10 +283,8 @@ enum Shortcut {
 
 /// 一帧输入事件里挑出按下的快捷键。
 ///
-/// Ctrl+C / Ctrl+V 不是普通按键：egui-winit 的 `clipboard_shortcuts`（默认开）会把
-/// <kbd>Ctrl</kbd>+<kbd>C</kbd>/<kbd>V</kbd>（以及 Ctrl+Insert / Shift+Insert 等）转成
-/// [`egui::Event::Copy`] / [`egui::Event::Paste`]，Key 事件根本不会送到应用里。所以这里
-/// 听的是这两个事件——顺带白拿剪贴板文本，也保住了 TextEdit 的原生复制粘贴。
+/// Ctrl+C / Ctrl+V 听的是 [`egui::Event::Copy`] / [`egui::Event::Paste`]，不是按键本身：
+/// 粘贴要连剪贴板文本一起拿到才好预填，而读剪贴板归 egui-winit（见 [`local_clipboard_edit`]）。
 ///
 /// - `input_locked`：光标在搜索框里、或键盘正被放大视图的远程画面拿走。这种时刻
 ///   Ctrl+C / Enter 之类必须让位——搜索框里 Ctrl+C 是复制选中文字，放大视图里它们
@@ -344,6 +338,68 @@ fn pick_shortcut(events: &[egui::Event], input_locked: bool, any_focus: bool) ->
     None
 }
 
+/// 本机的一次复制 / 剪切 / 粘贴。
+#[derive(Debug, PartialEq, Eq)]
+enum ClipboardEdit {
+    Cut,
+    Copy,
+    Paste,
+}
+
+impl ClipboardEdit {
+    /// 让 egui-winit 代为执行的那一步。它做完会在下一帧递来 [`egui::Event::Cut`] /
+    /// [`egui::Event::Copy`] / [`egui::Event::Paste`]，文本框和 [`pick_shortcut`] 听的都是这些事件。
+    fn command(self) -> egui::ViewportCommand {
+        match self {
+            Self::Cut => egui::ViewportCommand::RequestCut,
+            Self::Copy => egui::ViewportCommand::RequestCopy,
+            Self::Paste => egui::ViewportCommand::RequestPaste,
+        }
+    }
+}
+
+/// 一个按键是不是本机的复制 / 剪切 / 粘贴。规则与 egui-winit 内置的那套一致：Ctrl 加 X / C / V，
+/// 键盘上专门的剪切 / 复制 / 粘贴键，以及 Windows 惯例的 Shift+Delete、Ctrl+Insert、Shift+Insert。
+fn clipboard_edit_of(key: egui::Key, modifiers: egui::Modifiers) -> Option<ClipboardEdit> {
+    let command = modifiers.command_only();
+    match key {
+        egui::Key::Cut => Some(ClipboardEdit::Cut),
+        egui::Key::Copy => Some(ClipboardEdit::Copy),
+        egui::Key::Paste => Some(ClipboardEdit::Paste),
+        egui::Key::X if command => Some(ClipboardEdit::Cut),
+        egui::Key::C if command => Some(ClipboardEdit::Copy),
+        egui::Key::V if command => Some(ClipboardEdit::Paste),
+        egui::Key::Delete if modifiers.shift => Some(ClipboardEdit::Cut),
+        egui::Key::Insert if modifiers.ctrl => Some(ClipboardEdit::Copy),
+        egui::Key::Insert if modifiers.shift => Some(ClipboardEdit::Paste),
+        _ => None,
+    }
+}
+
+/// 一帧输入事件里按下的复制 / 剪切 / 粘贴；按住不放的重复不算，一次按压只触发一次。
+fn pick_clipboard_edit(events: &[egui::Event]) -> Option<ClipboardEdit> {
+    events.iter().find_map(|event| match event {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } => clipboard_edit_of(*key, *modifiers),
+        _ => None,
+    })
+}
+
+/// 把这一帧按下的复制 / 剪切 / 粘贴交给 egui-winit 执行（读、写剪贴板都归它，应用里不用再碰 arboard）。
+fn local_clipboard_edit(ctx: &egui::Context) {
+    let edit = ctx.input(|input| pick_clipboard_edit(&input.events));
+    if let Some(edit) = edit {
+        ctx.send_viewport_cmd(edit.command());
+        // 结果事件要到下一帧才递回来：不主动重画，就得等鼠标动一下才粘贴出来。
+        ctx.request_repaint();
+    }
+}
+
 /// 侧栏搜索框的固定 Id：Ctrl+F 把光标送进去，反过来也用它认出「输入被搜索框拿走」。
 pub(crate) fn search_id() -> egui::Id {
     egui::Id::unique("sidebar-search")
@@ -355,6 +411,12 @@ pub(crate) fn search_id() -> egui::Id {
 /// （`input_locked`）除 Esc / F11 外一律不抢，Ctrl+C 之类就留在本地也不生效，
 /// 远端照常收到它们。
 fn handle_keys(app: &mut App, ctx: &egui::Context) {
+    // 本机的复制 / 剪切 / 粘贴排在对话框判断之前：主机对话框、搜索框里的文本框全靠这几个事件。
+    // 只有键盘被远程画面拿走时不触发——那时 Ctrl+C / X / V 要原样发到远端（见 `wall::forward_keyboard`），
+    // 本地若再去读剪贴板，读到的是远端内容的镜像，等于绕远端一圈把同一份内容又读回来。
+    if !app.keys_on_remote {
+        local_clipboard_edit(ctx);
+    }
     // 对话框打开时不抢按键。设置窗口不在列：它没有文本输入，且放大视图的 Esc
     // 必须永远是出口（守卫写在这之上的 Esc 分支之前等于把出口也锁了）。
     if app.host_dialog.is_some()
@@ -416,7 +478,7 @@ fn handle_keys(app: &mut App, ctx: &egui::Context) {
         }
         Shortcut::PasteImport(text) => {
             if text.trim().is_empty() {
-                app.status = "剪贴板里没有文本；复制的是文件时，请在放大视图里点一下画面，再按 Ctrl+V 粘贴到远程桌面。".into();
+                app.status = "剪贴板里没有文本；复制的是文件时，请放大主机、点一下画面，再按 Ctrl+V 粘贴到远程桌面。".into();
             } else {
                 app.bulk_dialog = Some(BulkDialog {
                     text,
@@ -437,9 +499,27 @@ fn handle_keys(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// 窗口失去焦点（切到别的窗口）时，让正拿着键盘的那一路会话放开全部按键。
+///
+/// 焦点一丢，系统就不再送来松开事件：按着 Alt 切走窗口，Alt 会一直按在远端手里，
+/// 回来之后每次点击都成了 Alt+点击、每次输入都成了组合键。
+fn release_remote_keys(app: &mut App, ctx: &egui::Context) {
+    let blurred = ctx.input(|input| input.events.contains(&egui::Event::WindowFocused(false)));
+    if !blurred || !app.keys_on_remote {
+        return;
+    }
+    if let Some(id) = app.focus.current().map(str::to_owned) {
+        app.live.send(
+            &id,
+            rdp_wall_rdp::command::SessionCommand::Pointer(rdp_wall_rdp::input::PointerEvent::Left),
+        );
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         handle_keys(self, ui.ctx());
+        release_remote_keys(self, ui.ctx());
         // `keys_on_remote` 每帧重算：先清掉，放大视图的绘制里若画面正拿着焦点会写回 true。
         self.keys_on_remote = false;
         self.pump_sessions(ui.ctx());
@@ -497,17 +577,21 @@ mod tests {
         );
     }
 
+    fn edit(wanted: egui::Key, ctrl: bool, shift: bool) -> Option<ClipboardEdit> {
+        clipboard_edit_of(
+            wanted,
+            egui::Modifiers {
+                ctrl,
+                shift,
+                alt: false,
+                command: ctrl,
+                mac_cmd: false,
+            },
+        )
+    }
+
     #[test]
     fn ctrl_combos_need_ctrl_and_plain_keys_must_not_have_it() {
-        // Ctrl+C / Ctrl+V 由 egui-winit 转成 Copy / Paste 事件（见 pick_shortcut 注释）。
-        assert_eq!(
-            pick_shortcut(&[egui::Event::Copy], false, false),
-            Some(Shortcut::CopyAddress)
-        );
-        assert_eq!(
-            pick_shortcut(&[egui::Event::Paste("财务,1.2.3.4".into())], false, false),
-            Some(Shortcut::PasteImport("财务,1.2.3.4".into()))
-        );
         assert_eq!(pick(egui::Key::F, true), Some(Shortcut::FocusSearch));
         // 裸按 C/V/F 不是快捷键；Ctrl+Enter 也不是。
         assert_eq!(pick(egui::Key::C, false), None);
@@ -516,12 +600,188 @@ mod tests {
         assert_eq!(pick(egui::Key::Enter, true), None);
     }
 
+    /// 拿真正的 egui 上下文走一帧：送进这些输入事件，返回这一帧结束时发给平台的
+    /// 「复制 / 剪切 / 粘贴」指令（egui 自己还会发主题之类的指令，与这里无关，滤掉）。
+    fn clipboard_commands_for(events: Vec<egui::Event>) -> Vec<egui::ViewportCommand> {
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput {
+            events,
+            ..Default::default()
+        });
+        local_clipboard_edit(&ctx);
+        let mut output = ctx.end_pass();
+        // 窗口不存在，字体纹理的增量无处可交：标记成「已处理」，否则 egui 会把它当成丢失的增量。
+        output.textures_delta.clear();
+        output
+            .viewport_output
+            .into_values()
+            .flat_map(|viewport| viewport.commands)
+            .filter(|command| {
+                matches!(
+                    command,
+                    egui::ViewportCommand::RequestCut
+                        | egui::ViewportCommand::RequestCopy
+                        | egui::ViewportCommand::RequestPaste
+                )
+            })
+            .collect()
+    }
+
+    /// 同一个键的松开事件。
+    fn release(wanted: egui::Key, ctrl: bool) -> egui::Event {
+        let egui::Event::Key {
+            key,
+            physical_key,
+            modifiers,
+            ..
+        } = key(wanted, ctrl, false, false, false)
+        else {
+            unreachable!("key() 造的就是 Key 事件");
+        };
+        egui::Event::Key {
+            key,
+            physical_key,
+            pressed: false,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// 本机按下 Ctrl+V：这一帧结束时向平台发出「读剪贴板来粘贴」的指令。
+    /// 平台（eframe）执行后，下一帧才会递来 [`egui::Event::Paste`]。
+    #[test]
+    fn a_local_paste_press_asks_the_platform_to_paste() {
+        assert_eq!(
+            clipboard_commands_for(vec![
+                key(egui::Key::ControlLeft, false, false, false, false),
+                key(egui::Key::V, true, false, false, false),
+            ]),
+            vec![egui::ViewportCommand::RequestPaste]
+        );
+    }
+
+    /// 普通按键、松开事件都不惊动剪贴板：否则每敲一个键，界面都要去读一遍剪贴板。
+    #[test]
+    fn a_plain_key_press_asks_the_platform_for_nothing() {
+        assert!(
+            clipboard_commands_for(vec![
+                key(egui::Key::V, false, false, false, false),
+                key(egui::Key::A, true, false, false, false),
+                release(egui::Key::V, true),
+            ])
+            .is_empty()
+        );
+    }
+
+    /// 手敲一遍 Ctrl+V 的四个按键事件，逐个变成发给远端的扫描码：和代发粘贴用的那一轮一模一样，
+    /// 也不再被认成本机的粘贴快捷键。
+    #[test]
+    fn a_typed_paste_combo_reaches_the_remote_as_scancodes() {
+        let typed = [
+            key(egui::Key::ControlLeft, false, false, false, false),
+            key(egui::Key::V, true, false, false, false),
+            release(egui::Key::V, true),
+            release(egui::Key::ControlLeft, true),
+        ];
+        let forwarded: Vec<_> = typed
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::Key { key, pressed, .. } => {
+                    crate::input_map::key_event(*key, *pressed)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(forwarded, crate::input_map::paste_combo());
+        assert!(pick_shortcut(&typed, true, false).is_none());
+    }
+
+    /// egui-winit 不再自己截这些组合键（见 `main.rs`）：复制 / 粘贴事件改由应用按需触发，
+    /// 触发之后 `pick_shortcut` 的两个快捷键照旧认它们。
+    #[test]
+    fn copy_and_paste_events_still_drive_their_shortcuts() {
+        assert_eq!(
+            pick_shortcut(&[egui::Event::Copy], false, false),
+            Some(Shortcut::CopyAddress)
+        );
+        assert_eq!(
+            pick_shortcut(&[egui::Event::Paste("财务,1.2.3.4".into())], false, false),
+            Some(Shortcut::PasteImport("财务,1.2.3.4".into()))
+        );
+    }
+
+    /// 本机复制 / 剪切 / 粘贴的判定，和 egui-winit 内置（已关掉）的那套逐条对齐。
+    #[test]
+    fn clipboard_edits_match_the_builtin_shortcuts() {
+        assert_eq!(edit(egui::Key::C, true, false), Some(ClipboardEdit::Copy));
+        assert_eq!(edit(egui::Key::X, true, false), Some(ClipboardEdit::Cut));
+        assert_eq!(edit(egui::Key::V, true, false), Some(ClipboardEdit::Paste));
+        assert_eq!(
+            edit(egui::Key::Copy, false, false),
+            Some(ClipboardEdit::Copy)
+        );
+        assert_eq!(edit(egui::Key::Cut, false, false), Some(ClipboardEdit::Cut));
+        assert_eq!(
+            edit(egui::Key::Paste, false, false),
+            Some(ClipboardEdit::Paste)
+        );
+        // Windows 惯例：Shift+Delete 剪切，Ctrl+Insert 复制，Shift+Insert 粘贴。
+        assert_eq!(
+            edit(egui::Key::Delete, false, true),
+            Some(ClipboardEdit::Cut)
+        );
+        assert_eq!(
+            edit(egui::Key::Insert, true, false),
+            Some(ClipboardEdit::Copy)
+        );
+        assert_eq!(
+            edit(egui::Key::Insert, false, true),
+            Some(ClipboardEdit::Paste)
+        );
+    }
+
+    /// 不带修饰键、或者修饰键不对的，都是普通按键：屏幕墙的 Delete 是删除主机，
+    /// Insert 更是什么快捷键都不是——它们不能被当成本机的剪切 / 粘贴。
+    #[test]
+    fn plain_keys_are_not_clipboard_edits() {
+        assert_eq!(edit(egui::Key::C, false, false), None);
+        assert_eq!(edit(egui::Key::V, false, false), None);
+        assert_eq!(edit(egui::Key::Delete, false, false), None);
+        assert_eq!(edit(egui::Key::Insert, false, false), None);
+        assert_eq!(edit(egui::Key::Delete, true, false), None);
+        assert_eq!(edit(egui::Key::A, true, false), None);
+        // 带 Shift 的 Ctrl+C 是别的组合键（多数软件里是整行 / 整词复制）。
+        assert_eq!(edit(egui::Key::C, true, true), None);
+    }
+
+    /// 只认按下，不认松开和按住不放的重复：按住 Ctrl+V 不能一帧粘贴一次。
+    #[test]
+    fn only_a_fresh_press_triggers_a_clipboard_edit() {
+        assert_eq!(
+            pick_clipboard_edit(&[key(egui::Key::V, true, false, false, false)]),
+            Some(ClipboardEdit::Paste)
+        );
+        assert_eq!(
+            pick_clipboard_edit(&[key(egui::Key::V, true, false, false, true)]),
+            None
+        );
+        let released = egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        assert_eq!(pick_clipboard_edit(&[released]), None);
+    }
+
     #[test]
     fn locked_input_only_leaves_esc_and_f11() {
         let events = [
             egui::Event::Copy,
             key(egui::Key::Enter, false, false, false, false),
             egui::Event::Paste("x".into()),
+            key(egui::Key::V, true, false, false, false),
         ];
         assert_eq!(pick_shortcut(&events, true, false), None);
         assert_eq!(

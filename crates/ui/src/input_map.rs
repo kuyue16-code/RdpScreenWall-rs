@@ -45,33 +45,21 @@ pub fn text_events(text: &str) -> Vec<KeyboardEvent> {
         .collect()
 }
 
-/// 一次按键（或松开）要发给远端的全部事件。
+/// <kbd>Ctrl</kbd>+<kbd>V</kbd> 从按下到松开的完整一轮，顺序与手敲一致：
+/// Ctrl 按下 → V 按下 → V 松开 → Ctrl 松开。
 ///
-/// 绝大多数键就是一条扫描码事件。`Copy` / `Cut` / `Paste` 不一样：那是 egui-winit 把 Ctrl+X/C/V
-/// 换出来的伪键，换完就不再投递原始按键了，而远端只认扫描码，所以这里还原成「Ctrl + 字母」两步。
-pub fn key_events(key: Key, pressed: bool) -> Vec<KeyboardEvent> {
-    let letter = match key {
-        Key::Copy => Key::C,
-        Key::Cut => Key::X,
-        Key::Paste => Key::V,
-        _ => return key_event(key, pressed).into_iter().collect(),
-    };
-    let control = key_event(Key::ControlLeft, pressed);
-    let character = key_event(letter, pressed);
-    match (control, character) {
-        (Some(control), Some(character)) if pressed => vec![control, character],
-        (Some(control), Some(character)) => vec![character, control],
-        _ => Vec::new(),
+/// 拖拽文件之后的「代发粘贴」用它；平时按键走 [`key_event`]，组合键到了远端由远端自己解释。
+pub fn paste_combo() -> Vec<KeyboardEvent> {
+    let mut events = Vec::new();
+    for (key, pressed) in [
+        (Key::ControlLeft, true),
+        (Key::V, true),
+        (Key::V, false),
+        (Key::ControlLeft, false),
+    ] {
+        events.extend(key_event(key, pressed));
     }
-}
-
-/// 一个伪键（Copy / Cut / Paste）从按下到松开的完整一轮，顺序与手敲一致：
-/// Ctrl 按下 → 字母按下 → 字母松开 → Ctrl 松开。发给远端和代发都走这一条。
-pub fn combo_events(key: Key) -> Vec<KeyboardEvent> {
-    key_events(key, true)
-        .into_iter()
-        .chain(key_events(key, false))
-        .collect()
+    events
 }
 
 /// 一格滚轮对应的触控板位移（点）。
@@ -203,9 +191,8 @@ fn scan_code(key: Key) -> Option<(bool, u8)> {
 
 #[cfg(test)]
 mod tests {
-    use super::combo_events;
     use super::key_event;
-    use super::key_events;
+    use super::paste_combo;
     use super::text_events;
     use super::wheel_notches;
     use egui::Key;
@@ -419,89 +406,44 @@ mod tests {
         assert_eq!(wheel_notches(MouseWheelUnit::Line, 1_000_000.0), i16::MAX);
     }
 
+    fn scancode(code: u8, pressed: bool) -> KeyboardEvent {
+        KeyboardEvent::Scancode {
+            extended: false,
+            code,
+            pressed,
+        }
+    }
+
     #[test]
     fn a_plain_key_becomes_one_event() {
         assert_eq!(
-            key_events(Key::A, true),
-            vec![KeyboardEvent::Scancode {
+            key_event(Key::A, true),
+            Some(KeyboardEvent::Scancode {
                 extended: false,
                 code: 0x1E,
                 pressed: true
-            }]
+            })
         );
-    }
-
-    #[test]
-    fn egui_copy_pseudo_key_is_sent_as_ctrl_plus_c() {
-        // egui-winit 会把 Ctrl+C 换成 Key::Copy 并吞掉原来的按键，远端只认扫描码。
-        let control = KeyboardEvent::Scancode {
-            extended: false,
-            code: 0x1D,
-            pressed: true,
-        };
-        let c_press = KeyboardEvent::Scancode {
-            extended: false,
-            code: 0x2E,
-            pressed: true,
-        };
-        let c_release = KeyboardEvent::Scancode {
-            extended: false,
-            code: 0x2E,
-            pressed: false,
-        };
-        let control_release = KeyboardEvent::Scancode {
-            extended: false,
-            code: 0x1D,
-            pressed: false,
-        };
-        assert_eq!(key_events(Key::Copy, true), vec![control, c_press]);
-        assert_eq!(
-            key_events(Key::Copy, false),
-            vec![c_release, control_release]
-        );
-    }
-
-    #[test]
-    fn paste_and_cut_pseudo_keys_expand_the_same_way() {
-        assert_eq!(key_events(Key::Paste, true).len(), 2);
-        assert_eq!(key_events(Key::Cut, true).len(), 2);
-        assert_eq!(
-            key_events(Key::Paste, true)[1],
-            KeyboardEvent::Scancode {
-                extended: false,
-                code: 0x2F,
-                pressed: true
-            }
-        );
-        assert_eq!(
-            key_events(Key::Cut, true)[1],
-            KeyboardEvent::Scancode {
-                extended: false,
-                code: 0x2D,
-                pressed: true
-            }
-        );
+        assert_eq!(key_event(Key::C, true), Some(scancode(0x2E, true)));
+        assert_eq!(key_event(Key::V, false), Some(scancode(0x2F, false)));
     }
 
     #[test]
     fn an_unmappable_key_produces_nothing() {
-        assert!(key_events(Key::MediaPlayPause, true).is_empty());
+        assert!(key_event(Key::MediaPlayPause, true).is_none());
     }
 
+    /// 远端的粘贴动作认的就是这个顺序：Ctrl 按下 → V 按下 → V 松开 → Ctrl 松开。
     #[test]
-    fn a_combo_taps_the_key_with_ctrl_held_and_releases_in_order() {
-        // Ctrl 按下 → V 按下 → V 松开 → Ctrl 松开：远端的粘贴动作认的就是这个顺序。
-        let combo = combo_events(Key::Paste);
-        let shape: Vec<(u8, bool)> = combo
-            .into_iter()
-            .map(|event| match event {
-                KeyboardEvent::Scancode { code, pressed, .. } => (code, pressed),
-                KeyboardEvent::Unicode { .. } => panic!("组合键不该出 Unicode"),
-            })
-            .collect();
+    fn the_paste_combo_taps_v_with_ctrl_held_and_releases_in_order() {
         assert_eq!(
-            shape,
-            vec![(0x1D, true), (0x2F, true), (0x2F, false), (0x1D, false)]
+            paste_combo(),
+            vec![
+                scancode(0x1D, true),
+                scancode(0x2F, true),
+                scancode(0x2F, false),
+                scancode(0x1D, false),
+            ]
         );
     }
 }

@@ -24,7 +24,10 @@ const MIN_COLUMNS: u32 = 1;
 const MAX_COLUMNS: u32 = 20;
 /// 可选比例。
 const RATIOS: [&str; 2] = ["16:9", "4:3"];
-/// 整张画面用白色描边：纹理本身就是远程画面，不该再叠任何色调。
+/// 放大视图标题行里「键盘现在发给谁」那句话的位置宽度。
+const KEYBOARD_HINT_WIDTH: f32 = 214.0;
+
+/// 画面整块用白色描边：纹理本身就是远程画面，不该再叠任何色调。
 const IMAGE_TINT: egui::Color32 = egui::Color32::WHITE;
 /// 完整覆盖一张纹理的 UV。
 const FULL_UV: egui::Rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
@@ -135,8 +138,8 @@ fn pointer_inside(ctx: &egui::Context, rect: egui::Rect) -> bool {
         .is_some_and(|pos| rect.contains(pos))
 }
 
-/// 拖拽交接之后到代发 Ctrl+V 之间的等待。通告要过剪贴板消息泵（100ms 节拍）再走一个网络
-/// 来回才被远端 rdpclip 缓存；按得太早，远端粘到的还是上一份剪贴板。
+/// 拖拽交接之后到代发 Ctrl+V 之间的等待。文件组要等会话的下一个剪贴板节拍（最长 100ms）
+/// 通告给远端，再走一个网络来回才被远端 rdpclip 缓存；按得太早，远端粘到的还是上一份剪贴板。
 pub const DROP_PASTE_DELAY: Duration = Duration::from_millis(600);
 
 /// 把这一帧被拖进窗口的文件取走（winit 每个文件一条事件，路径是绝对路径）。
@@ -151,8 +154,8 @@ fn take_dropped_files(ctx: &egui::Context) -> Vec<PathBuf> {
     })
 }
 
-/// 拖到格子上 = 复制文件到那一台：写进本地剪贴板（CF_HDROP），会话在下一个泵节拍向远端
-/// 通告文件组；`auto_paste` 为真时再等 [`DROP_PASTE_DELAY`] 代发一个 Ctrl+V。
+/// 拖到格子上 = 复制文件到那一台：写进本地剪贴板（CF_HDROP），会话在下一个剪贴板节拍
+/// （最长 100ms）向远端通告文件组；`auto_paste` 为真时再等 [`DROP_PASTE_DELAY`] 代发一个 Ctrl+V。
 /// 弹窗开着时不代发——那一下按键可能本该落在弹窗里。
 fn hand_off_files(
     app: &mut App,
@@ -249,38 +252,48 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(10.0);
 
             // 主机名与「地址 · 尺寸 · 延迟/帧率/带宽」同一行：放大看的就是这一台，信息别拆到两条栏上。
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(&tile.name)
-                        .strong()
-                        .family(theme::bold_family())
-                        .size(theme::size::BRAND)
-                        .color(theme::TEXT),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut details = format!("{}  ·  {}", tile.endpoint, tile.resolution);
-                    if let Some(stats) = tile.stats {
-                        details.push_str(&format!(
-                            "  ·  {}",
-                            live::metrics_text(
-                                &stats,
-                                layout::MetricsLevel::Full,
-                                live::BitrateUnit::from_setting(&app.data.settings.bandwidth_unit),
-                            )
-                        ));
-                    }
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(details)
-                                .monospace()
-                                .size(theme::size::AUX)
-                                .color(theme::TEXT_FAINT),
-                        )
-                        .selectable(false)
-                        .truncate(),
+            let keyboard_hint = ui
+                .horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(&tile.name)
+                            .strong()
+                            .family(theme::bold_family())
+                            .size(theme::size::BRAND)
+                            .color(theme::TEXT),
                     );
-                });
-            });
+                    // 「键盘现在发给谁」占的位置：画面有没有焦点要到下面分配完才知道，字留到那时再补。
+                    let (keyboard_hint, _) = ui.allocate_exact_size(
+                        egui::vec2(KEYBOARD_HINT_WIDTH, 18.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut details = format!("{}  ·  {}", tile.endpoint, tile.resolution);
+                        if let Some(stats) = tile.stats {
+                            details.push_str(&format!(
+                                "  ·  {}",
+                                live::metrics_text(
+                                    &stats,
+                                    layout::MetricsLevel::Full,
+                                    live::BitrateUnit::from_setting(
+                                        &app.data.settings.bandwidth_unit
+                                    ),
+                                )
+                            ));
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(details)
+                                    .monospace()
+                                    .size(theme::size::AUX)
+                                    .color(theme::TEXT_FAINT),
+                            )
+                            .selectable(false)
+                            .truncate(),
+                        );
+                    });
+                    keyboard_hint
+                })
+                .inner;
             ui.add_space(10.0);
 
             let available = ui.available_size_before_wrap();
@@ -310,6 +323,7 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
             }
             // 把「键盘在远端手里」这件事告诉 App：全局快捷键据此让位。
             app.keys_on_remote = response.has_focus();
+            paint_keyboard_hint(ui, keyboard_hint, app.keys_on_remote);
             if response.has_focus() {
                 forward_keyboard(app, &tile.id, ui.ctx());
             }
@@ -861,6 +875,27 @@ fn tile_widget(
     pointer_on_picture
 }
 
+/// 放大视图标题行里的「键盘现在发给谁」。
+///
+/// 键盘只在本应用的窗口里有焦点、并且画面被点过之后才发给远端。远端的快捷键没反应，十有八九
+/// 是键盘还留在本地——这句话一直摆着，用不着猜。
+fn paint_keyboard_hint(ui: &egui::Ui, area: egui::Rect, on_remote: bool) {
+    let (text, color) = if on_remote {
+        ("键盘已发往远端", theme::SUCCESS)
+    } else {
+        ("键盘未发往远端 · 点一下画面接管", theme::WARNING)
+    };
+    let painter = ui.painter();
+    painter.circle_filled(egui::pos2(area.left() + 4.0, area.center().y), 3.5, color);
+    painter.text(
+        egui::pos2(area.left() + 14.0, area.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(theme::size::AUX),
+        color,
+    );
+}
+
 /// 按比例画出一路的远程画面，返回实际绘制区域（鼠标坐标要按这块换算）。
 ///
 /// 没有画面时只画背景，返回 `None`。
@@ -977,43 +1012,15 @@ fn pointer_button(button: egui::PointerButton) -> Option<PointerButton> {
 
 /// 键盘事件只有在画面拿到键盘焦点后才转发，免得本地界面还在输东西就发到远端。
 ///
-/// Ctrl+C / X / V 是特例，也是真机连环踩出来的坑：egui-winit 在**按下**那一刻就把组合键
-/// 吞掉；`Event::Copy/Cut` 总会来，`Event::Paste` 只在剪贴板有文本时才来——纯文件的
-/// 剪贴板什么事件都没有（0.9.1 挂在伪事件上的补发因此落空）。抬起事件不受拦截影响。
-/// 所以一击要发两次机会都要认，并且只发一次：
-/// - 按下时伪事件来了 → 立刻补「字母按下 + 抬起」（Ctrl 还物理按在远端手里）；这一击
-///   记在 `App::combo_in_flight`，随后的字母抬起只销账不再补——粘贴回到按下即响应；
-/// - 什么都没来（文件剪贴板的 Ctrl+V）→ 字母抬起这一下补全一击。
+/// 每个按键都原样发成扫描码，Ctrl+C / X / V 也不例外：组合键到了远端由远端自己解释。
+/// egui-winit 内置的「把这些组合键截成本机的复制 / 剪切 / 粘贴」已经关掉（见 `main.rs`）——
+/// 它会吞掉原始按键，剪贴板里只有文件时更是什么都不发，远端因此收不到 Ctrl+V。
 fn forward_keyboard(app: &mut App, host_id: &str, ctx: &egui::Context) {
     let events: Vec<egui::Event> = ctx.input(|input| input.events.clone());
     for event in events {
         match event {
-            egui::Event::Copy => tap_clipboard_letter(app, host_id, egui::Key::C),
-            egui::Event::Cut => tap_clipboard_letter(app, host_id, egui::Key::X),
-            egui::Event::Paste(_) => tap_clipboard_letter(app, host_id, egui::Key::V),
-            egui::Event::Key {
-                key,
-                pressed: false,
-                modifiers,
-                ..
-            } if modifiers.command && matches!(key, egui::Key::C | egui::Key::V | egui::Key::X) => {
-                match release_action(app.combo_in_flight, key) {
-                    ReleaseAction::Spent => app.combo_in_flight = None,
-                    ReleaseAction::Tap => {
-                        if let Some(tap) = clipboard_letter_tap(key) {
-                            for event in tap {
-                                app.live.send(host_id, SessionCommand::Keyboard(event));
-                            }
-                        }
-                    }
-                }
-            }
             egui::Event::Key { key, pressed, .. } => {
-                // 新一轮普通按键：把可能残留的「已补过」标记清掉。
-                if app.combo_in_flight == Some(key) {
-                    app.combo_in_flight = None;
-                }
-                for event in input_map::key_events(key, pressed) {
+                if let Some(event) = input_map::key_event(key, pressed) {
                     app.live.send(host_id, SessionCommand::Keyboard(event));
                 }
             }
@@ -1025,41 +1032,6 @@ fn forward_keyboard(app: &mut App, host_id: &str, ctx: &egui::Context) {
             _ => {}
         }
     }
-}
-
-/// `forward_keyboard` 里「字母松开」分支的两种去向（拆出来才能单测）。
-#[derive(Debug, PartialEq, Eq)]
-enum ReleaseAction {
-    /// 按下时已经补过一击：这次抬起只销账。
-    Spent,
-    /// 按下时什么事件都没来（纯文件剪贴板）：抬起这一下补全一击。
-    Tap,
-}
-
-fn release_action(in_flight: Option<egui::Key>, key: egui::Key) -> ReleaseAction {
-    if in_flight == Some(key) {
-        ReleaseAction::Spent
-    } else {
-        ReleaseAction::Tap
-    }
-}
-
-/// 伪事件（按下时刻）就补一击，并把这一击记在案，防止随后的抬起再补一次。
-fn tap_clipboard_letter(app: &mut App, host_id: &str, letter: egui::Key) {
-    app.combo_in_flight = Some(letter);
-    if let Some(tap) = clipboard_letter_tap(letter) {
-        for event in tap {
-            app.live.send(host_id, SessionCommand::Keyboard(event));
-        }
-    }
-}
-
-/// 字母键的「按下 + 抬起」一击；键认不出来时返回 `None`。
-fn clipboard_letter_tap(key: egui::Key) -> Option<[rdp_wall_rdp::input::KeyboardEvent; 2]> {
-    Some([
-        input_map::key_event(key, true)?,
-        input_map::key_event(key, false)?,
-    ])
 }
 
 /// 「动态分辨率」模式下，放大视图的尺寸变化要通知远端。
@@ -1181,21 +1153,6 @@ mod tests {
                 vertical: true,
                 notches: 1,
             }]
-        );
-    }
-
-    /// 文本 / 图片剪贴板：按下时伪事件已补过一击，抬起只销账；纯文件剪贴板：按下什么都没
-    /// 来，抬起补一击。挂起的必须是这把键本身——先 Ctrl+C 再 Ctrl+V（文件）时不能被旧账吞掉。
-    #[test]
-    fn a_tapped_combo_is_settled_on_release_and_not_tapped_twice() {
-        assert_eq!(
-            release_action(Some(egui::Key::V), egui::Key::V),
-            ReleaseAction::Spent
-        );
-        assert_eq!(release_action(None, egui::Key::V), ReleaseAction::Tap);
-        assert_eq!(
-            release_action(Some(egui::Key::C), egui::Key::V),
-            ReleaseAction::Tap
         );
     }
 }

@@ -20,6 +20,11 @@ fn main() -> eframe::Result<()> {
             .with_title("RDP 屏幕墙")
             .with_inner_size([1520.0, 920.0])
             .with_min_inner_size([1180.0, 720.0]),
+        // 关掉 egui-winit 内置的剪贴板快捷键。它默认把 Ctrl+C / X / V 截成「复制 / 剪切 / 粘贴」
+        // 事件：一按下就读一遍剪贴板，原始按键也不再交给应用。放大视图里这些组合键要原样发到
+        // 远端，而剪贴板里只有文件时它连事件都不产生，远端就收不到 Ctrl+V。
+        // 本地文本框用的那几个事件改由 `app::handle_keys` 按需触发。
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     eframe::run_native(
