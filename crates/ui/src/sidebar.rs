@@ -438,14 +438,30 @@ fn footer(ui: &mut egui::Ui, app: &mut App) {
 
 pub(crate) fn open_config_directory(app: &mut App) {
     let directory = app.store.directory().to_path_buf();
-    match std::process::Command::new("explorer")
-        .arg(&directory)
-        .spawn()
-    {
-        // explorer 即使成功也会返回非零退出码，因此只判断能否启动。
-        Ok(_) => app.status = format!("已打开配置目录：{}", directory.display()),
-        Err(err) => app.status = format!("打开配置目录失败：{err}"),
-    }
+    // 目录还不存在时 explorer 会静默打开「文档」，看上去就像按钮没反应。
+    let outcome = match std::fs::create_dir_all(&directory) {
+        Ok(()) => match std::process::Command::new("explorer")
+            .arg(&directory)
+            .spawn()
+        {
+            // explorer 即使成功也会返回非零退出码，因此只判断能否启动。
+            Ok(_) => Ok(()),
+            Err(err) => Err(format!("启动 explorer 失败：{err}")),
+        },
+        Err(err) => Err(format!("创建目录失败：{err}")),
+    };
+    app.status = match &outcome {
+        Ok(()) => format!("已打开配置目录：{}", directory.display()),
+        Err(reason) => format!("打开配置目录失败：{reason}"),
+    };
+    // 状态栏那行很快会被别的提示盖掉，失败原因得在 app.log 里留一份才对得起来。
+    rdp_wall_core::log::write(
+        &directory,
+        &match &outcome {
+            Ok(()) => format!("打开配置目录：{}", directory.display()),
+            Err(reason) => format!("打开配置目录失败：{reason}"),
+        },
+    );
 }
 
 #[cfg(test)]
