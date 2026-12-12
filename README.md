@@ -9,7 +9,7 @@
 ![License MIT](https://img.shields.io/badge/license-MIT-green.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4.svg)
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)
-![Tests](https://img.shields.io/badge/unit%20tests-151-brightgreen.svg)
+![Tests](https://img.shields.io/badge/unit%20tests-173-brightgreen.svg)
 
 > **状态：开发中。** [RdpScreenWall](https://github.com/kuyue16-code/RdpScreenWall)（C# / WinForms）仍是日常使用的发布版本；
 > 本仓库按子项目逐项对齐它的功能，目前**单台主机已完整可用**（连接、画面、键鼠、剪贴板、动态分辨率）。
@@ -78,7 +78,7 @@ cargo build --release
 ### 测试
 
 ```powershell
-cargo test --release --workspace   # 172 项：core 37 / rdp 69 / ui 66
+cargo test --release --workspace   # 173 项：core 37 / rdp 70 / ui 66
 cargo clippy --workspace --all-targets --release -- -D warnings
 cargo fmt --all --check
 ```
