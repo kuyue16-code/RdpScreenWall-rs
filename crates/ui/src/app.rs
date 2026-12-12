@@ -247,13 +247,13 @@ impl App {
             ctx.request_repaint_after(due - now);
             return;
         }
-        for pressed in [true, false] {
-            for event in crate::input_map::key_events(egui::Key::Paste, pressed) {
-                self.live.send(
-                    &host,
-                    rdp_wall_rdp::command::SessionCommand::Keyboard(event),
-                );
-            }
+        let name = self.display_name_of(&host);
+        rdp_wall_core::log::write(self.store.directory(), &format!("代发 Ctrl+V → 「{name}」"));
+        for event in crate::input_map::combo_events(egui::Key::Paste) {
+            self.live.send(
+                &host,
+                rdp_wall_rdp::command::SessionCommand::Keyboard(event),
+            );
         }
     }
 }

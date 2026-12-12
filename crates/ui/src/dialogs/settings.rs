@@ -139,7 +139,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     .color(theme::TEXT_DIM),
             );
             ui.label(
-                egui::RichText::new("文件：本桌 Ctrl+C 文件 → 到远端按 Ctrl+V；或把文件直接拖到某一格画面上")
+                egui::RichText::new("文件：本桌 Ctrl+C 文件 → 点一下远程画面再 Ctrl+V；或选中一格后把文件拖进窗口，自动送达那台")
                     .size(theme::size::CAPTION)
                     .color(theme::TEXT_DIM),
             );

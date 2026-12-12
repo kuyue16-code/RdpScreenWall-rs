@@ -53,7 +53,8 @@ const GRID_RULES: PointerRules = PointerRules {
 /// 绘制屏幕墙：工具栏 + 可滚动的格子网格（每格一路远程画面）。
 ///
 /// 选中一格之后，鼠标停在这格的画面上就能直接操作远端，不必先放大。
-/// 从桌面把文件拖进来，落点所在的那一格就是接收方：文件复制进本地剪贴板并代发 Ctrl+V。
+/// 从桌面拖文件进来交给「选中的那一台」（winit 拖拽期间不透传坐标，落点量不到）：
+/// 文件写进本地剪贴板、向那一路通告，再代发 Ctrl+V。
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let operating = operating_target(app, ui.ctx());
     let drops = take_dropped_files(ui.ctx());
@@ -61,22 +62,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .frame(egui::Frame::central_panel(ui.style()).fill(theme::BG))
         .show(ui, |ui| {
             toolbar(ui, app);
-            // 外部拖拽期间系统不一定把光标位置送进 egui：量不到位置就退回「选中的那一台」。
+            // winit 的 DragOver 不给坐标，拖拽全程 egui 的光标都停在进入窗口前的旧位置：
+            // 落点命中只配当兜底，优先送给「选中的那台」，状态栏写明送给了谁。
             let drop_pos = ui
                 .ctx()
                 .input(|input| input.pointer.hover_pos())
                 .filter(|_| !drops.is_empty());
-            let mut target = grid(ui, app, operating.as_deref(), drop_pos);
-            if target.is_none() && !drops.is_empty() && drop_pos.is_none() {
-                target = app.selected.clone();
-            }
+            let hit = grid(ui, app, operating.as_deref(), drop_pos);
             if !drops.is_empty() {
                 let modals = modals_open(app, ui.ctx());
+                let target = app.selected.clone().or(hit);
                 match target {
                     Some(host) => hand_off_files(app, &host, drops, ui.ctx(), !modals),
                     None => {
-                        app.status =
-                            "文件没落在任何格子上：拖到某一路画面上，或先选中主机再拖进来。".into();
+                        app.status = "没有接收方：先点选一格主机，再把文件拖进来。".into();
                     }
                 }
             }
@@ -154,7 +153,20 @@ fn hand_off_files(
         return;
     }
     let name = app.display_name_of(host_id);
-    match rdp_wall_rdp::publish_files_to_clipboard(&files) {
+    let result = rdp_wall_rdp::publish_files_to_clipboard(&files);
+    // 每一步都落一行 app.log：真机上「到底走到哪一步」只有日志说得清。
+    rdp_wall_core::log::write(
+        app.store.directory(),
+        &format!(
+            "拖入文件 {} 个 → 「{name}」：{}",
+            files.len(),
+            match &result {
+                Ok(()) => "已写入本地剪贴板".to_owned(),
+                Err(error) => format!("写剪贴板失败：{error}"),
+            }
+        ),
+    );
+    match result {
         Ok(()) => {
             let connected = matches!(
                 app.live.status(host_id),
@@ -926,6 +938,12 @@ fn forward_keyboard(app: &mut App, host_id: &str, ctx: &egui::Context) {
                     app.live.send(host_id, SessionCommand::Keyboard(event));
                 }
             }
+            // egui-winit 把 Ctrl+C / X / V 换成这三个事件，Key 版本根本不会送进来——
+            // 转发远端时还原成「Ctrl + 字母」扫描码。文件粘贴到远端的键盘通路就走这里；
+            // 漏掉它们时远端只会收到「什么都没按」，右键菜单反而是好的（0.9.0 的教训）。
+            egui::Event::Copy => forward_combo(app, host_id, egui::Key::Copy),
+            egui::Event::Cut => forward_combo(app, host_id, egui::Key::Cut),
+            egui::Event::Paste(_) => forward_combo(app, host_id, egui::Key::Paste),
             egui::Event::Text(text) => {
                 for event in input_map::text_events(&text) {
                     app.live.send(host_id, SessionCommand::Keyboard(event));
@@ -933,6 +951,13 @@ fn forward_keyboard(app: &mut App, host_id: &str, ctx: &egui::Context) {
             }
             _ => {}
         }
+    }
+}
+
+/// 一次「Ctrl + 字母」的完整轻击（按下再松开），发给指定那一路。
+fn forward_combo(app: &mut App, host_id: &str, pseudo: egui::Key) {
+    for event in input_map::combo_events(pseudo) {
+        app.live.send(host_id, SessionCommand::Keyboard(event));
     }
 }
 

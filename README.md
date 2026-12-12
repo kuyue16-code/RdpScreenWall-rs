@@ -81,7 +81,7 @@ cargo build --release
 ### 测试
 
 ```powershell
-cargo test --release --workspace   # 200 项：core 38 / rdp 78 / ui 84
+cargo test --release --workspace   # 201 项：core 38 / rdp 78 / ui 85
 cargo clippy --workspace --all-targets --release -- -D warnings
 cargo fmt --all --check
 ```

@@ -65,6 +65,15 @@ pub fn key_events(key: Key, pressed: bool) -> Vec<KeyboardEvent> {
     }
 }
 
+/// 一个伪键（Copy / Cut / Paste）从按下到松开的完整一轮，顺序与手敲一致：
+/// Ctrl 按下 → 字母按下 → 字母松开 → Ctrl 松开。发给远端和代发都走这一条。
+pub fn combo_events(key: Key) -> Vec<KeyboardEvent> {
+    key_events(key, true)
+        .into_iter()
+        .chain(key_events(key, false))
+        .collect()
+}
+
 /// 一格滚轮对应的触控板位移（点）。
 const POINTS_PER_NOTCH: f32 = 24.0;
 
@@ -194,6 +203,7 @@ fn scan_code(key: Key) -> Option<(bool, u8)> {
 
 #[cfg(test)]
 mod tests {
+    use super::combo_events;
     use super::key_event;
     use super::key_events;
     use super::text_events;
@@ -476,5 +486,22 @@ mod tests {
     #[test]
     fn an_unmappable_key_produces_nothing() {
         assert!(key_events(Key::MediaPlayPause, true).is_empty());
+    }
+
+    #[test]
+    fn a_combo_taps_the_key_with_ctrl_held_and_releases_in_order() {
+        // Ctrl 按下 → V 按下 → V 松开 → Ctrl 松开：远端的粘贴动作认的就是这个顺序。
+        let combo = combo_events(Key::Paste);
+        let shape: Vec<(u8, bool)> = combo
+            .into_iter()
+            .map(|event| match event {
+                KeyboardEvent::Scancode { code, pressed, .. } => (code, pressed),
+                KeyboardEvent::Unicode { .. } => panic!("组合键不该出 Unicode"),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![(0x1D, true), (0x2F, true), (0x2F, false), (0x1D, false)]
+        );
     }
 }
