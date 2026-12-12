@@ -11,8 +11,10 @@ pub struct HostDialog {
     pub profile: RdpProfile,
     pub quick_fill: String,
     pub error: Option<String>,
-    /// 分辨率走「自定义」那两个输入框：列表里没有当前尺寸时打开即为真。
-    pub custom_resolution: bool,
+    /// 密码框当前是否明文显示（旁边那个「显示 / 隐藏」）。
+    pub show_password: bool,
+    /// 对话框左上角。标题栏被换成了自己的横幅，拖动要自己把位置记下来。
+    pub window_pos: Option<egui::Pos2>,
 }
 
 impl HostDialog {
@@ -22,17 +24,19 @@ impl HostDialog {
             profile: RdpProfile::default(),
             quick_fill: String::new(),
             error: None,
-            custom_resolution: false,
+            show_password: false,
+            window_pos: None,
         }
     }
 
     pub fn edit(profile: &RdpProfile) -> Self {
         HostDialog {
             original_id: Some(profile.id.clone()),
-            custom_resolution: preset_of(profile.desktop_width, profile.desktop_height).is_none(),
             profile: profile.clone(),
             quick_fill: String::new(),
             error: None,
+            show_password: false,
+            window_pos: None,
         }
     }
 }
@@ -57,8 +61,10 @@ const MAX_WIDTH: u32 = 7680;
 const MIN_HEIGHT: u32 = 480;
 const MAX_HEIGHT: u32 = 4320;
 
-/// 表单字段的统一宽度，免得每行右边参差。
-const FIELD: f32 = 250.0;
+/// 两栏各自的宽度：左栏填连接信息，右栏管显示设置。
+const COLUMN: f32 = 330.0;
+/// 两栏之间的空档。
+const GUTTER: f32 = 26.0;
 
 /// 这个尺寸是不是列表里的常用分辨率。
 fn preset_of(width: u32, height: u32) -> Option<(u32, u32)> {
@@ -67,13 +73,44 @@ fn preset_of(width: u32, height: u32) -> Option<(u32, u32)> {
         .find(|(w, h)| *w == width && *h == height)
 }
 
-/// 下拉框上显示的那行字。
-fn resolution_label(width: u32, height: u32, custom: bool) -> String {
-    if custom {
-        format!("自定义 {width} × {height}")
-    } else {
+/// 分辨率下拉上那行字：列表之外的尺寸自己会说明是自定义。
+fn resolution_label(width: u32, height: u32) -> String {
+    if preset_of(width, height).is_some() {
         format!("{width} × {height}")
+    } else {
+        format!("自定义 {width} × {height}")
     }
+}
+
+/// 显示模式的名字，分段选择器和底部那条汇总共用一份。
+fn display_mode_label(mode: DisplayMode) -> &'static str {
+    match mode {
+        DisplayMode::Dynamic => "动态分辨率",
+        DisplayMode::Fit => "拉伸",
+        DisplayMode::Scroll => "滚动条",
+    }
+}
+
+/// 颜色深度的名字。RDP 的三种都给了中文说法，别的值只报数字（保存时会被校验挡掉）。
+fn color_depth_label(depth: u32) -> String {
+    let name = match depth {
+        32 => "真彩色",
+        24 => "增强色",
+        16 => "高彩色",
+        _ => return format!("{depth} 位"),
+    };
+    format!("{depth} 位（{name}）")
+}
+
+/// 右栏底部那条汇总：三个选择并成一行，保存前不用再扫一遍表单。
+fn summary_text(mode: DisplayMode, width: u32, height: u32, depth: u32) -> String {
+    format!(
+        "{} · 小窗口 {}×{} · {} 位",
+        display_mode_label(mode),
+        width,
+        height,
+        depth
+    )
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
@@ -89,24 +126,40 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     let mut action = Action::None;
 
-    egui::Window::new(title)
+    // 顶部横幅自己画（图标 + 标题 + 关闭），所以关掉系统标题栏；窗口移动交给横幅。
+    let mut window = egui::Window::new(title)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
-            form(ui, &mut dialog, &mut action);
-        });
+        .movable(false)
+        .title_bar(false);
+    match dialog.window_pos {
+        Some(pos) => window = window.current_pos(pos),
+        None => window = window.anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]),
+    }
+    let response = window.show(ctx, |ui| {
+        form(ui, &mut dialog, &mut action, title);
+    });
+    // 记下这一帧的左上角，下一帧接着用：拖动就从手底下走，不会先跳一下。
+    if dialog.window_pos.is_none() {
+        if let Some(shown) = response {
+            dialog.window_pos = Some(shown.response.rect.min);
+        }
+    }
 
     match action {
-        Action::Save => {
-            // 校验失败：保留窗口并显示错误。
+        Action::Save | Action::SaveAndConnect => {
+            let connect = matches!(action, Action::SaveAndConnect);
+            // 校验失败：保留窗口并显示错误；成功时 commit 已经把窗口关掉了。
             if let Err(error) = commit(app, &mut dialog) {
                 dialog.error = Some(error);
                 app.host_dialog = Some(dialog);
+            } else if connect {
+                let id = dialog.profile.id.clone();
+                app.connect_host(&id);
             }
         }
-        // 取消 / 关闭窗口：直接丢弃对话框状态。
+        // 取消 / 关闭：直接丢弃对话框状态。
         Action::Cancel => {}
         Action::None => {
             if open {
@@ -119,212 +172,385 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 enum Action {
     None,
     Save,
+    SaveAndConnect,
     Cancel,
 }
 
-fn form(ui: &mut egui::Ui, dialog: &mut HostDialog, action: &mut Action) {
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new("快速填入")
-                .size(12.0)
-                .color(theme::TEXT_DIM),
-        );
-        let response = ui.add(
-            egui::TextEdit::singleline(&mut dialog.quick_fill)
-                .hint_text("名称 IP地址 用户名 密码")
-                .desired_width(FIELD - 56.0),
-        );
-        let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        if ui.button("填入").clicked() || enter {
-            apply_quick_fill(dialog);
-        }
+fn form(ui: &mut egui::Ui, dialog: &mut HostDialog, action: &mut Action, title: &str) {
+    header(ui, title, dialog, action);
+    divider(ui);
+    ui.add_space(14.0);
+
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| connection_column(ui, dialog));
+        ui.add_space(GUTTER);
+        ui.vertical(|ui| display_column(ui, dialog));
     });
 
+    divider(ui);
     ui.add_space(10.0);
-    theme::section(ui, "基本信息");
-    ui.add_space(4.0);
-    egui::Grid::new("host-basic")
-        .num_columns(2)
-        .spacing([12.0, 8.0])
-        .show(ui, |ui| {
-            ui.label("名称");
-            ui.add(egui::TextEdit::singleline(&mut dialog.profile.name).desired_width(FIELD));
-            ui.end_row();
-
-            ui.label("主机 / IP 地址");
-            ui.add(egui::TextEdit::singleline(&mut dialog.profile.host).desired_width(FIELD));
-            ui.end_row();
-
-            ui.label("端口");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::DragValue::new(&mut dialog.profile.port)
-                        .range(1..=65535)
-                        .speed(1),
-                );
-                ui.label(
-                    egui::RichText::new("远程桌面默认 3389")
-                        .size(11.0)
-                        .color(theme::TEXT_FAINT),
-                );
-            });
-            ui.end_row();
-        });
-
-    ui.add_space(10.0);
-    theme::section(ui, "登录");
-    ui.add_space(4.0);
-    egui::Grid::new("host-login")
-        .num_columns(2)
-        .spacing([12.0, 8.0])
-        .show(ui, |ui| {
-            ui.label("用户名");
-            ui.add(egui::TextEdit::singleline(&mut dialog.profile.username).desired_width(FIELD));
-            ui.end_row();
-
-            ui.label("密码");
-            ui.add(
-                egui::TextEdit::singleline(&mut dialog.profile.password)
-                    .password(true)
-                    .desired_width(FIELD),
-            );
-            ui.end_row();
-
-            ui.label("");
-            ui.label(
-                egui::RichText::new("用 Windows DPAPI（当前用户）加密后写入配置文件，不存明文。")
-                    .size(11.0)
-                    .color(theme::TEXT_FAINT),
-            );
-            ui.end_row();
-        });
-
-    ui.add_space(10.0);
-    theme::section(ui, "桌面");
-    ui.add_space(4.0);
-    egui::Grid::new("host-desktop")
-        .num_columns(2)
-        .spacing([12.0, 8.0])
-        .show(ui, |ui| {
-            ui.label("显示模式");
-            ui.horizontal(|ui| {
-                ui.selectable_value(
-                    &mut dialog.profile.display_mode,
-                    DisplayMode::Dynamic,
-                    "动态分辨率",
-                );
-                ui.selectable_value(&mut dialog.profile.display_mode, DisplayMode::Fit, "拉伸");
-                ui.selectable_value(
-                    &mut dialog.profile.display_mode,
-                    DisplayMode::Scroll,
-                    "滚动条",
-                );
-            });
-            ui.end_row();
-
-            ui.label("分辨率");
-            egui::ComboBox::from_id_salt("host-resolution")
-                .selected_text(resolution_label(
-                    dialog.profile.desktop_width,
-                    dialog.profile.desktop_height,
-                    dialog.custom_resolution,
-                ))
-                .show_ui(ui, |ui| {
-                    for (width, height) in RESOLUTIONS {
-                        let picked = !dialog.custom_resolution
-                            && dialog.profile.desktop_width == width
-                            && dialog.profile.desktop_height == height;
-                        if ui
-                            .selectable_label(picked, format!("{width} × {height}"))
-                            .clicked()
-                        {
-                            dialog.profile.desktop_width = width;
-                            dialog.profile.desktop_height = height;
-                            dialog.custom_resolution = false;
-                        }
-                    }
-                    ui.separator();
-                    if ui
-                        .selectable_label(dialog.custom_resolution, "自定义…")
-                        .clicked()
-                    {
-                        dialog.custom_resolution = true;
-                    }
-                });
-            ui.end_row();
-
-            if dialog.custom_resolution {
-                ui.label("");
-                ui.horizontal(|ui| {
-                    ui.label("宽");
-                    ui.add(
-                        egui::DragValue::new(&mut dialog.profile.desktop_width)
-                            .range(MIN_WIDTH..=MAX_WIDTH),
-                    );
-                    ui.label("高");
-                    ui.add(
-                        egui::DragValue::new(&mut dialog.profile.desktop_height)
-                            .range(MIN_HEIGHT..=MAX_HEIGHT),
-                    );
-                    ui.label(
-                        egui::RichText::new("像素")
-                            .size(11.0)
-                            .color(theme::TEXT_FAINT),
-                    );
-                });
-                ui.end_row();
-            }
-
-            if dialog.profile.display_mode == DisplayMode::Dynamic {
-                ui.label("");
-                ui.label(
-                    egui::RichText::new("动态分辨率下这是初始尺寸，放大查看时随窗口调整。")
-                        .size(11.0)
-                        .color(theme::TEXT_FAINT),
-                );
-                ui.end_row();
-            }
-
-            ui.label("颜色深度");
-            ui.horizontal(|ui| {
-                for depth in COLOR_DEPTHS {
-                    ui.selectable_value(
-                        &mut dialog.profile.color_depth,
-                        depth,
-                        format!("{depth} 位"),
-                    );
-                }
-            });
-            ui.end_row();
-        });
-
-    ui.add_space(10.0);
-    theme::section(ui, "其他");
-    ui.add_space(4.0);
-    ui.checkbox(&mut dialog.profile.show_connection_bar, "显示顶部连接栏");
-    ui.checkbox(&mut dialog.profile.start_focused, "启动时自动放大查看");
-
     if let Some(error) = &dialog.error {
-        ui.add_space(8.0);
         ui.label(egui::RichText::new(error).color(theme::DANGER));
+        ui.add_space(6.0);
     }
-    ui.add_space(12.0);
-    // 按钮靠右下角，保存在前：跟 mstsc 那套「确定 / 取消」的位置习惯一致。
+    // 右下角三个动作，主操作「保存并连接」贴最右：填完表单最常见的是立刻连上去。
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if ui
-            .add(egui::Button::new("取消").min_size(egui::vec2(76.0, 28.0)))
+            .add(
+                egui::Button::new(egui::RichText::new("保存并连接").strong().color(theme::BG))
+                    .min_size(egui::vec2(126.0, 32.0))
+                    .fill(theme::ACCENT),
+            )
+            .clicked()
+        {
+            *action = Action::SaveAndConnect;
+        }
+        if ui
+            .add(egui::Button::new("保存").min_size(egui::vec2(84.0, 32.0)))
+            .clicked()
+        {
+            *action = Action::Save;
+        }
+        if ui
+            .add(
+                egui::Button::new(egui::RichText::new("取消").color(theme::TEXT_DIM))
+                    .min_size(egui::vec2(84.0, 32.0)),
+            )
             .clicked()
         {
             *action = Action::Cancel;
         }
-        if ui
-            .add(
-                egui::Button::new(egui::RichText::new("保存").strong())
-                    .min_size(egui::vec2(76.0, 28.0)),
-            )
-            .clicked()
-        {
-            *action = Action::Save;
+    });
+}
+
+/// 顶部横幅：图标 + 标题 + 副标题 + 关闭。整块可以拖着窗口走（系统标题栏关掉了）。
+fn header(ui: &mut egui::Ui, title: &str, dialog: &mut HostDialog, action: &mut Action) {
+    let (rect, response) = ui.allocate_at_least(
+        egui::vec2(ui.available_width(), 58.0),
+        egui::Sense::click_and_drag(),
+    );
+    if response.dragged() {
+        let base = dialog.window_pos.unwrap_or(rect.min);
+        dialog.window_pos = Some(base + response.drag_delta());
+    }
+
+    // 图标自己画一只小显示器：egui 自带的字体没有这类符号，用字形会掉成豆腐块。
+    let stroke = egui::Stroke::new(1.6, theme::ACCENT);
+    let badge = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 2.0, rect.center().y - 21.0),
+        egui::vec2(42.0, 42.0),
+    );
+    let screen = egui::Rect::from_min_max(
+        egui::pos2(badge.left() + 10.0, badge.top() + 11.0),
+        egui::pos2(badge.right() - 10.0, badge.bottom() - 15.0),
+    );
+    let stand_y = badge.bottom() - 8.0;
+    ui.painter()
+        .rect_filled(badge, 12.0, theme::ACCENT.linear_multiply(0.16));
+    ui.painter()
+        .rect_stroke(screen, 3.0, stroke, egui::StrokeKind::Inside);
+    ui.painter().add(egui::Shape::line_segment(
+        [
+            egui::pos2(badge.center().x, screen.bottom()),
+            egui::pos2(badge.center().x, stand_y),
+        ],
+        stroke,
+    ));
+    ui.painter().add(egui::Shape::line_segment(
+        [
+            egui::pos2(badge.center().x - 6.0, stand_y),
+            egui::pos2(badge.center().x + 6.0, stand_y),
+        ],
+        stroke,
+    ));
+
+    // 关闭按钮：整块横幅是拖动区，只有这一小块算点击。
+    let close = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - 30.0, rect.center().y - 12.0),
+        egui::vec2(24.0, 24.0),
+    );
+    let hovered = ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| close.contains(pos));
+    let cross = close.shrink(7.5);
+    let line = egui::Stroke::new(
+        1.6,
+        if hovered {
+            theme::TEXT
+        } else {
+            theme::TEXT_DIM
+        },
+    );
+    if hovered {
+        ui.painter().rect_filled(close, 6.0, theme::SURFACE_2);
+    }
+    ui.painter().add(egui::Shape::line_segment(
+        [cross.left_top(), cross.right_bottom()],
+        line,
+    ));
+    ui.painter().add(egui::Shape::line_segment(
+        [cross.right_top(), cross.left_bottom()],
+        line,
+    ));
+    let close_id = ui.scope_id().with("host-close");
+    if ui.interact(close, close_id, egui::Sense::click()).clicked() {
+        *action = Action::Cancel;
+    }
+
+    let mut head = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    head.add_space(badge.right() + 14.0 - rect.left());
+    head.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(
+            egui::RichText::new(title)
+                .strong()
+                .size(19.0)
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new("填写远程主机的连接信息")
+                .size(12.0)
+                .color(theme::TEXT_DIM),
+        );
+    });
+}
+
+/// 一条横贯对话框的分隔线：横幅与内容、内容与底部按钮之间各一条。
+fn divider(ui: &mut egui::Ui) {
+    let rect = egui::Rect::from_min_size(
+        ui.available_rect_before_wrap().min,
+        egui::vec2(ui.available_width(), 1.0),
+    );
+    ui.painter().rect_filled(rect, 0.0, theme::BORDER_SOFT);
+    ui.advance_cursor_after_rect(rect);
+}
+
+/// 标签在上、控件在下的一条字段。
+fn field<T>(ui: &mut egui::Ui, label: &str, content: impl FnOnce(&mut egui::Ui) -> T) -> T {
+    ui.label(egui::RichText::new(label).size(12.0).color(theme::TEXT_DIM));
+    ui.add_space(4.0);
+    let out = content(ui);
+    ui.add_space(12.0);
+    out
+}
+
+/// 控件下面那行解释，比字段矮一级。
+fn helper(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(11.0)
+            .color(theme::TEXT_FAINT),
+    );
+    ui.add_space(12.0);
+}
+
+/// 左栏：连到哪台机器、用什么账号连。
+fn connection_column(ui: &mut egui::Ui, dialog: &mut HostDialog) {
+    ui.set_width(COLUMN);
+
+    field(ui, "快速填入", |ui| {
+        ui.horizontal(|ui| {
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut dialog.quick_fill)
+                    .hint_text("名称 IP地址 用户名 密码")
+                    .desired_width(COLUMN - 66.0),
+            );
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if ui.button("填入").clicked() || enter {
+                apply_quick_fill(dialog);
+            }
+        });
+    });
+
+    field(ui, "名称", |ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut dialog.profile.name)
+                .hint_text("例如：财务-VM01")
+                .desired_width(COLUMN),
+        );
+    });
+
+    field(ui, "主机 / IP 地址", |ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut dialog.profile.host)
+                .hint_text("例如：192.168.10.21 或 vm01.local")
+                .desired_width(COLUMN),
+        );
+    });
+
+    ui.horizontal_top(|ui| {
+        field(ui, "端口", |ui| {
+            ui.add(
+                egui::DragValue::new(&mut dialog.profile.port)
+                    .range(1..=65535)
+                    .speed(1),
+            );
+        });
+        ui.add_space(12.0);
+        field(ui, "用户名", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.profile.username)
+                    .hint_text("例如：Administrator")
+                    .desired_width(214.0),
+            );
+        });
+    });
+
+    // 默认打码，旁边给个「显示 / 隐藏」：抄密码时不用靠猜。
+    let hidden = !dialog.show_password;
+    let toggle = if hidden { "显示" } else { "隐藏" };
+    field(ui, "密码", |ui| {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.profile.password)
+                    .password(hidden)
+                    .hint_text("留空则连接时手动输入")
+                    .desired_width(COLUMN - 62.0),
+            );
+            if ui.small(toggle).clicked() {
+                dialog.show_password = hidden;
+            }
+        });
+    });
+
+    ui.label(
+        egui::RichText::new("密码使用 Windows DPAPI（当前用户）加密后保存在本机，不会以明文写盘。")
+            .size(11.0)
+            .color(theme::TEXT_FAINT),
+    );
+}
+
+/// 右栏：这一路的画面怎么显示。
+fn display_column(ui: &mut egui::Ui, dialog: &mut HostDialog) {
+    ui.set_width(COLUMN);
+    theme::section(ui, "显示设置");
+    ui.add_space(10.0);
+
+    field(ui, "屏幕大小模式", |ui| {
+        mode_picker(ui, dialog);
+    });
+    helper(
+        ui,
+        "动态分辨率：小窗口用下方分辨率，放大后自动适配窗口；拉伸：固定分辨率拉伸填满。",
+    );
+
+    field(ui, "小窗口分辨率", |ui| {
+        egui::ComboBox::from_id_salt("host-resolution")
+            .selected_text(resolution_label(
+                dialog.profile.desktop_width,
+                dialog.profile.desktop_height,
+            ))
+            .width(COLUMN)
+            .show_ui(ui, |ui| {
+                for (width, height) in RESOLUTIONS {
+                    let picked = dialog.profile.desktop_width == width
+                        && dialog.profile.desktop_height == height;
+                    if ui
+                        .selectable_label(picked, format!("{width} × {height}"))
+                        .clicked()
+                    {
+                        dialog.profile.desktop_width = width;
+                        dialog.profile.desktop_height = height;
+                    }
+                }
+            });
+    });
+
+    // 下拉只是快捷方式，宽和高一直可以直接改：改成列表外的数，上面那行自己会变成「自定义」。
+    field(ui, "自定义宽高", |ui| {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::DragValue::new(&mut dialog.profile.desktop_width)
+                    .range(MIN_WIDTH..=MAX_WIDTH)
+                    .speed(1),
+            );
+            ui.label(egui::RichText::new("×").color(theme::TEXT_FAINT));
+            ui.add(
+                egui::DragValue::new(&mut dialog.profile.desktop_height)
+                    .range(MIN_HEIGHT..=MAX_HEIGHT)
+                    .speed(1),
+            );
+            ui.label(
+                egui::RichText::new("像素")
+                    .size(11.0)
+                    .color(theme::TEXT_FAINT),
+            );
+        });
+    });
+
+    field(ui, "颜色深度", |ui| {
+        egui::ComboBox::from_id_salt("host-color-depth")
+            .selected_text(color_depth_label(dialog.profile.color_depth))
+            .width(COLUMN)
+            .show_ui(ui, |ui| {
+                for depth in COLOR_DEPTHS {
+                    ui.selectable_value(
+                        &mut dialog.profile.color_depth,
+                        depth,
+                        color_depth_label(depth),
+                    );
+                }
+            });
+    });
+
+    field(ui, "其他显示设置", |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.checkbox(&mut dialog.profile.show_connection_bar, "显示顶部连接栏");
+            ui.checkbox(&mut dialog.profile.start_focused, "启动时自动放大查看");
+        });
+    });
+
+    let band = egui::Frame::NONE
+        .fill(theme::SURFACE_2)
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::same(10));
+    band.show(ui, |ui| {
+        ui.label(
+            egui::RichText::new(summary_text(
+                dialog.profile.display_mode,
+                dialog.profile.desktop_width,
+                dialog.profile.desktop_height,
+                dialog.profile.color_depth,
+            ))
+            .size(11.0)
+            .color(theme::TEXT_DIM),
+        );
+    });
+}
+
+/// 三段等宽的模式选择器：选中那段填成主色，当前模式一眼看得出来。
+fn mode_picker(ui: &mut egui::Ui, dialog: &mut HostDialog) {
+    let modes = [
+        (DisplayMode::Dynamic, "动态分辨率"),
+        (DisplayMode::Fit, "拉伸"),
+        (DisplayMode::Scroll, "滚动条"),
+    ];
+    let gap = 4.0;
+    let item = (COLUMN - gap * (modes.len() as f32 - 1.0)) / modes.len() as f32;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (mode, text) in modes {
+            let picked = dialog.profile.display_mode == mode;
+            let button = egui::Button::new(egui::RichText::new(text).size(12.0).color(if picked {
+                theme::BG
+            } else {
+                theme::TEXT_DIM
+            }))
+            .min_size(egui::vec2(item, 30.0))
+            .fill(if picked {
+                theme::ACCENT
+            } else {
+                theme::SURFACE_2
+            });
+            if ui.add(button).clicked() {
+                dialog.profile.display_mode = mode;
+            }
         }
     });
 }
@@ -468,7 +694,6 @@ mod tests {
             preset_of(profile.desktop_width, profile.desktop_height),
             Some((profile.desktop_width, profile.desktop_height))
         );
-        assert!(!HostDialog::add().custom_resolution);
     }
 
     #[test]
@@ -490,25 +715,36 @@ mod tests {
     }
 
     #[test]
-    fn editing_an_off_preset_host_opens_as_custom() {
-        let off_list = RdpProfile {
-            desktop_width: 1440,
-            desktop_height: 900,
-            ..RdpProfile::default()
-        };
-        assert!(HostDialog::edit(&off_list).custom_resolution);
-
-        let on_list = RdpProfile {
-            desktop_width: 1280,
-            desktop_height: 720,
-            ..RdpProfile::default()
-        };
-        assert!(!HostDialog::edit(&on_list).custom_resolution);
+    fn the_combo_says_which_size_is_custom() {
+        assert_eq!(resolution_label(1920, 1080), "1920 × 1080");
+        assert_eq!(resolution_label(1440, 900), "自定义 1440 × 900");
     }
 
     #[test]
-    fn the_combo_says_which_one_is_custom() {
-        assert_eq!(resolution_label(1920, 1080, false), "1920 × 1080");
-        assert_eq!(resolution_label(1440, 900, true), "自定义 1440 × 900");
+    fn every_display_mode_has_a_name() {
+        assert_eq!(display_mode_label(DisplayMode::Dynamic), "动态分辨率");
+        assert_eq!(display_mode_label(DisplayMode::Fit), "拉伸");
+        assert_eq!(display_mode_label(DisplayMode::Scroll), "滚动条");
+    }
+
+    #[test]
+    fn every_color_depth_has_a_name() {
+        assert_eq!(color_depth_label(32), "32 位（真彩色）");
+        assert_eq!(color_depth_label(24), "24 位（增强色）");
+        assert_eq!(color_depth_label(16), "16 位（高彩色）");
+        // 校验会挡掉别的值，这里也不能 panic。
+        assert_eq!(color_depth_label(15), "15 位");
+    }
+
+    #[test]
+    fn the_summary_line_reads_the_three_choices() {
+        assert_eq!(
+            summary_text(DisplayMode::Dynamic, 1920, 1080, 32),
+            "动态分辨率 · 小窗口 1920×1080 · 32 位"
+        );
+        assert_eq!(
+            summary_text(DisplayMode::Scroll, 1440, 900, 16),
+            "滚动条 · 小窗口 1440×900 · 16 位"
+        );
     }
 }
