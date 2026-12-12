@@ -13,6 +13,55 @@ pub const RESIZE_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const RESIZE_TOLERANCE_PERCENT: u32 = 5;
 const RESIZE_TOLERANCE_FLOOR: u32 = 32;
 
+/// 标题栏那行指标画到什么程度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricsLevel {
+    /// 延迟 + 帧率 + 带宽。
+    Full,
+    /// 砍掉带宽，只留延迟和帧率。
+    Compact,
+    /// 整行不画，标题栏退回只显示尺寸。
+    Hidden,
+}
+
+/// 完整三个指标要占的右侧宽度（px）。
+const FULL_METRICS_WIDTH: f32 = 150.0;
+/// 窄格子只放两个指标时的宽度（px）。
+const COMPACT_METRICS_WIDTH: f32 = 96.0;
+/// 标题栏右侧原本只有尺寸那一串，隐藏指标时按它留位。
+const NO_METRICS_WIDTH: f32 = 64.0;
+
+/// 格子至少这么宽才画得下三个指标（再窄就要吃掉主机名那半边）。
+///
+/// 按默认窗口宽度算：4 列约 298px、5 列约 238px、7 列不到 190px，所以这组阈值是「4 列看全、
+/// 5–6 列看延迟和帧率、更挤就什么都不显示」，而不是随手挑的两个数。
+const FULL_METRICS_MIN_TILE: f32 = 280.0;
+/// 格子至少这么宽还值得画两个指标。
+const COMPACT_METRICS_MIN_TILE: f32 = 190.0;
+
+/// 现在放得下几个指标。格子宽度是按列数从窗口宽度算出来的，列数一开大格子就很窄。
+pub fn metrics_level(tile_width: f32) -> MetricsLevel {
+    if !tile_width.is_finite() {
+        return MetricsLevel::Hidden;
+    }
+    if tile_width >= FULL_METRICS_MIN_TILE {
+        MetricsLevel::Full
+    } else if tile_width >= COMPACT_METRICS_MIN_TILE {
+        MetricsLevel::Compact
+    } else {
+        MetricsLevel::Hidden
+    }
+}
+
+/// 指标那一块要在标题栏右侧占多宽。
+pub fn metrics_block_width(level: MetricsLevel) -> f32 {
+    match level {
+        MetricsLevel::Full => FULL_METRICS_WIDTH,
+        MetricsLevel::Compact => COMPACT_METRICS_WIDTH,
+        MetricsLevel::Hidden => NO_METRICS_WIDTH,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TileLayout {
     pub columns: u32,
@@ -324,5 +373,30 @@ mod tests {
             None,
             None
         ));
+    }
+
+    /// 列数开到 6 以上格子就只有 200px 出头，三个指标挤不下，先砍带宽。
+    #[test]
+    fn a_narrow_tile_drops_the_bandwidth_first() {
+        assert_eq!(metrics_level(520.0), MetricsLevel::Full);
+        assert_eq!(metrics_level(240.0), MetricsLevel::Compact);
+        assert_eq!(metrics_level(120.0), MetricsLevel::Hidden);
+    }
+
+    #[test]
+    fn an_unmeasurable_tile_width_shows_no_metrics() {
+        assert_eq!(metrics_level(f32::NAN), MetricsLevel::Hidden);
+        assert_eq!(metrics_level(0.0), MetricsLevel::Hidden);
+    }
+
+    /// 指标隐藏时右侧要退回原来的宽度，不然标题栏白白空出一截。
+    #[test]
+    fn the_header_reserves_room_for_whatever_it_shows() {
+        assert!(
+            metrics_block_width(MetricsLevel::Full) > metrics_block_width(MetricsLevel::Compact)
+        );
+        assert!(
+            metrics_block_width(MetricsLevel::Compact) > metrics_block_width(MetricsLevel::Hidden)
+        );
     }
 }

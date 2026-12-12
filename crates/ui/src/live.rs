@@ -6,15 +6,22 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use eframe::egui;
 use rdp_wall_core::model::RdpProfile;
 use rdp_wall_rdp::StatusReceiver;
 use rdp_wall_rdp::command::SessionCommand;
-use rdp_wall_rdp::engine::{Engine, FrameReceiver};
+use rdp_wall_rdp::engine::{Engine, FrameReceiver, StatsReceiver};
 use rdp_wall_rdp::frame::Frame;
 use rdp_wall_rdp::manager::{ConnectError, DisconnectOutcome};
 use rdp_wall_rdp::session::{SessionParams, SessionStatus, StatusUpdate};
+use rdp_wall_rdp::stats::SessionStats;
+
+use crate::layout::MetricsLevel;
+
+/// 指标一秒一跳，界面要按同样的节奏醒过来一次。
+const STATS_REPAINT_AFTER: Duration = Duration::from_millis(1_100);
 
 /// 状态栏里显示这一路会话状态的那句话。
 pub fn status_text(name: &str, status: &SessionStatus) -> String {
@@ -35,6 +42,61 @@ pub fn status_dot_color(status: Option<&SessionStatus>) -> egui::Color32 {
         Some(SessionStatus::Connected { .. }) => crate::theme::SUCCESS,
         Some(SessionStatus::Failed(_)) => crate::theme::DANGER,
         Some(SessionStatus::Closed) | None => crate::theme::TEXT_FAINT,
+    }
+}
+
+/// 这一路现在该给什么连接按钮；正在连接、或已经有画面在等的都不给。
+pub fn connect_label(status: Option<&SessionStatus>) -> Option<&'static str> {
+    match status {
+        None => Some("连接"),
+        Some(SessionStatus::Closed) | Some(SessionStatus::Failed(_)) => Some("重新连接"),
+        Some(SessionStatus::Connecting) | Some(SessionStatus::Connected { .. }) => None,
+    }
+}
+
+/// 标题栏那行指标。`Compact` 砍掉带宽，`Hidden` 返回空串（格子太窄）。
+pub fn metrics_text(stats: &SessionStats, level: MetricsLevel) -> String {
+    let latency = format_latency(stats.rtt_us);
+    let frames = format!("{}fps", stats.fps);
+    match level {
+        MetricsLevel::Full => format!(
+            "{latency} · {frames} · {}",
+            format_bitrate(stats.rx_bps + stats.tx_bps)
+        ),
+        MetricsLevel::Compact => format!("{latency} · {frames}"),
+        MetricsLevel::Hidden => String::new(),
+    }
+}
+
+/// 悬停时把上下行拆开：屏幕上那一个带宽是两者之和，不说明容易被看成只有下行。
+pub fn metrics_tooltip(stats: &SessionStats) -> String {
+    format!(
+        "下行 {} · 上行 {}",
+        format_bitrate(stats.rx_bps),
+        format_bitrate(stats.tx_bps)
+    )
+}
+
+/// 延迟文案。局域网常见的是 1–3ms，取整就全成了「1ms」，所以 10ms 以下保留一位小数。
+pub fn format_latency(rtt_us: Option<u32>) -> String {
+    match rtt_us {
+        None => "--".to_owned(),
+        Some(us) if us < 10_000 => format!("{:.1}ms", f64::from(us) / 1_000.0),
+        Some(us) => format!("{}ms", us / 1_000),
+    }
+}
+
+/// 带宽文案：按比特说（网络工具的惯例），不到 1Mb/s 退回 kb/s。
+pub fn format_bitrate(bytes_per_sec: u64) -> String {
+    const KILOBIT: f64 = 1_000.0;
+    const MEGABIT: f64 = 1_000_000.0;
+    let bits = bytes_per_sec as f64 * 8.0;
+    if bits >= MEGABIT {
+        format!("{:.1}Mb/s", bits / MEGABIT)
+    } else if bits >= KILOBIT {
+        format!("{:.0}kb/s", bits / KILOBIT)
+    } else {
+        format!("{bits:.0}b/s")
     }
 }
 
@@ -76,6 +138,9 @@ pub struct Live {
     engine: Engine,
     statuses: StatusReceiver,
     status_of: HashMap<String, SessionStatus>,
+    /// 指标通道。与状态分开：状态要参与连接记账和失败弹窗，每秒一条数字会污染它。
+    samples: StatsReceiver,
+    stats_of: HashMap<String, SessionStats>,
     receivers: HashMap<String, FrameReceiver>,
     pictures: HashMap<String, Picture>,
     /// 动态分辨率的节流状态：已经请求过的尺寸不再重复发。
@@ -86,10 +151,13 @@ impl Live {
     pub fn new() -> Self {
         let engine = Engine::new();
         let statuses = engine.subscribe_status();
+        let samples = engine.subscribe_stats();
         Self {
             engine,
             statuses,
             status_of: HashMap::new(),
+            samples,
+            stats_of: HashMap::new(),
             receivers: HashMap::new(),
             pictures: HashMap::new(),
             resizes: HashMap::new(),
@@ -116,6 +184,7 @@ impl Live {
         let receiver = self.engine.frames(&profile.id);
         self.receivers.entry(profile.id.clone()).or_insert(receiver);
         self.resizes.remove(&profile.id);
+        self.stats_of.remove(&profile.id);
         self.engine.connect(params)
     }
 
@@ -130,6 +199,11 @@ impl Live {
     /// 这一路的当前画面纹理；没有画面（未连接或已结束）时为 `None`。
     pub fn picture(&self, host_id: &str) -> Option<&egui::TextureHandle> {
         self.pictures.get(host_id).map(|picture| &picture.texture)
+    }
+
+    /// 这一路最近一秒的指标；没有会话在跑时为 `None`。
+    pub fn stats(&self, host_id: &str) -> Option<&SessionStats> {
+        self.stats_of.get(host_id)
     }
 
     /// 转发一条输入指令；会话不在时返回 `false`，调用方直接丢弃这次事件。
@@ -184,9 +258,10 @@ impl Live {
         }
     }
 
-    /// 每帧调用：取走状态变化与新画面，返回本帧取到的状态变化（界面用它写状态栏、弹失败详情）。
+    /// 每帧调用：取走状态变化、指标采样与新画面，返回本帧取到的状态变化（界面用它写状态栏、弹失败详情）。
     ///
-    /// 只搬「最新一帧」：会话任务只保留最后一帧，界面卡住时旧帧本来就已经被覆盖，追帧没有意义。
+    /// 只搬「最新一帧」：会话任务只保留最后一帧，界面卡住时旧帧本来就已经被覆盖，追帧没有意义。指标
+    /// 也是一台只留最近一秒。
     pub fn pump(&mut self, ctx: &egui::Context) -> Vec<StatusUpdate> {
         let updates = self.statuses.drain();
         for update in &updates {
@@ -197,6 +272,8 @@ impl Live {
             ) {
                 self.pictures.remove(&update.host_id);
                 self.resizes.remove(&update.host_id);
+                // 指标同理：连接都没了还在跳「12ms · 24fps」，那是骗人的。
+                self.stats_of.remove(&update.host_id);
             }
             // 服务端报回新尺寸，说明上一次请求已经落地，可以接受下一次了。
             if matches!(update.status, SessionStatus::Connected { .. }) {
@@ -206,6 +283,10 @@ impl Live {
             }
             self.status_of
                 .insert(update.host_id.clone(), update.status.clone());
+        }
+
+        for update in self.samples.drain() {
+            self.stats_of.insert(update.host_id, update.stats);
         }
 
         let mut painted = false;
@@ -223,6 +304,9 @@ impl Live {
         }
         if painted {
             ctx.request_repaint();
+        } else if !self.stats_of.is_empty() {
+            // 指标每秒一跳，而空闲的连接一帧都不会送来：不自己安排一次醒来，那几个数就冻在屏幕上了。
+            ctx.request_repaint_after(STATS_REPAINT_AFTER);
         }
         updates
     }
@@ -275,9 +359,12 @@ fn color_image(frame: &Frame) -> egui::ColorImage {
 mod tests {
     use super::status_dot_color;
     use super::status_text;
+    use super::{connect_label, format_bitrate, format_latency, metrics_text, metrics_tooltip};
+    use crate::layout::MetricsLevel;
     use crate::theme;
     use rdp_wall_rdp::SessionStatus;
     use rdp_wall_rdp::error::{SessionError, describe};
+    use rdp_wall_rdp::stats::SessionStats;
 
     #[test]
     fn an_unknown_status_shows_the_neutral_dot() {
@@ -344,6 +431,103 @@ mod tests {
         assert_eq!(
             status_text("win10-1", &SessionStatus::Failed(detail.clone())),
             format!("「win10-1」连接失败：{}", detail.message)
+        );
+    }
+
+    fn stats(rtt_us: Option<u32>, fps: u16, rx_bps: u64, tx_bps: u64) -> SessionStats {
+        SessionStats {
+            rtt_us,
+            fps,
+            rx_bps,
+            tx_bps,
+        }
+    }
+
+    #[test]
+    fn a_host_without_a_session_offers_to_connect() {
+        assert_eq!(connect_label(None), Some("连接"));
+    }
+
+    #[test]
+    fn a_finished_or_failed_session_offers_to_connect_again() {
+        assert_eq!(
+            connect_label(Some(&SessionStatus::Closed)),
+            Some("重新连接")
+        );
+        let detail = describe(&SessionError::Protocol {
+            reason: "connection reset".to_owned(),
+        });
+        assert_eq!(
+            connect_label(Some(&SessionStatus::Failed(detail))),
+            Some("重新连接")
+        );
+    }
+
+    /// 会话还在跑的时候再点连接只是被引擎挡回来，按钮摆在那儿反而像是没连上。
+    #[test]
+    fn a_running_session_has_no_connect_button() {
+        assert_eq!(connect_label(Some(&SessionStatus::Connecting)), None);
+        assert_eq!(
+            connect_label(Some(&SessionStatus::Connected {
+                width: 1,
+                height: 1
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn a_short_latency_keeps_one_decimal() {
+        assert_eq!(format_latency(Some(2_400)), "2.4ms");
+        assert_eq!(format_latency(Some(45_300)), "45ms");
+    }
+
+    /// 「0ms」看着像是本机，实际上只是内核还没建立样本。
+    #[test]
+    fn an_unmeasured_latency_shows_a_placeholder() {
+        assert_eq!(format_latency(None), "--");
+    }
+
+    #[test]
+    fn bandwidth_switches_unit_at_a_megabit() {
+        assert_eq!(format_bitrate(437_500), "3.5Mb/s");
+        assert_eq!(format_bitrate(2_000), "16kb/s");
+        assert_eq!(format_bitrate(100), "800b/s");
+    }
+
+    #[test]
+    fn full_metrics_show_all_three_numbers() {
+        assert_eq!(
+            metrics_text(
+                &stats(Some(12_400), 24, 300_000, 137_500),
+                MetricsLevel::Full
+            ),
+            "12ms · 24fps · 3.5Mb/s"
+        );
+    }
+
+    #[test]
+    fn compact_metrics_drop_the_bandwidth() {
+        assert_eq!(
+            metrics_text(&stats(Some(2_400), 30, 300_000, 0), MetricsLevel::Compact),
+            "2.4ms · 30fps"
+        );
+    }
+
+    #[test]
+    fn hidden_metrics_are_not_drawn_at_all() {
+        assert_eq!(
+            metrics_text(&stats(Some(2_400), 30, 0, 0), MetricsLevel::Hidden),
+            ""
+        );
+    }
+
+    /// 屏幕上只有一个带宽数，它是两个方向之和；不拆开说，人会把 3.5Mb/s 全看成下行。
+    #[test]
+    fn the_tooltip_splits_the_two_directions() {
+        assert_eq!(
+            metrics_tooltip(&stats(None, 0, 375_000, 125_000)),
+            "下行 3.0Mb/s · 上行 1.0Mb/s"
         );
     }
 }

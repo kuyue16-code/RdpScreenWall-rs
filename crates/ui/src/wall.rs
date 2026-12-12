@@ -3,6 +3,7 @@ use rdp_wall_core::model::DisplayMode;
 use rdp_wall_rdp::SessionStatus;
 use rdp_wall_rdp::command::SessionCommand;
 use rdp_wall_rdp::input::{DesktopSize, PointerButton, PointerEvent, Viewport};
+use rdp_wall_rdp::stats::SessionStats;
 
 use crate::app::App;
 use crate::input_map;
@@ -60,13 +61,6 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                         .size(11.0)
                         .color(theme::TEXT_FAINT),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{}  ·  {}", tile.endpoint, tile.resolution))
-                            .size(12.0)
-                            .color(theme::TEXT_FAINT),
-                    );
-                });
             });
 
             let line = egui::Rect::from_min_size(
@@ -77,12 +71,33 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
             ui.advance_cursor_after_rect(line);
             ui.add_space(10.0);
 
-            ui.label(
-                egui::RichText::new(&tile.name)
-                    .strong()
-                    .size(18.0)
-                    .color(theme::TEXT),
-            );
+            // 主机名与「地址 · 尺寸 · 延迟/帧率/带宽」同一行：放大看的就是这一台，信息别拆到两条栏上。
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(&tile.name)
+                        .strong()
+                        .size(18.0)
+                        .color(theme::TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut details = format!("{}  ·  {}", tile.endpoint, tile.resolution);
+                    if let Some(stats) = tile.stats {
+                        details.push_str(&format!(
+                            "  ·  {}",
+                            live::metrics_text(&stats, layout::MetricsLevel::Full)
+                        ));
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(details)
+                                .size(12.0)
+                                .color(theme::TEXT_FAINT),
+                        )
+                        .selectable(false)
+                        .truncate(),
+                    );
+                });
+            });
             ui.add_space(10.0);
 
             let available = ui.available_size_before_wrap();
@@ -252,6 +267,10 @@ struct Tile {
     /// 远程画面尺寸，鼠标坐标换算要用。
     desktop: Option<(u16, u16)>,
     display_mode: DisplayMode,
+    /// 最近一秒的延迟 / 帧率 / 带宽；会话没在跑时没有。
+    stats: Option<SessionStats>,
+    /// 格子里那个连接按钮的文案；不需要按钮时为 `None`。
+    connect: Option<&'static str>,
 }
 
 fn collect_tiles(app: &App) -> Vec<Tile> {
@@ -280,6 +299,8 @@ fn collect_tiles(app: &App) -> Vec<Tile> {
                 hint: hint_for(status).to_owned(),
                 desktop,
                 display_mode: profile.display_mode,
+                stats: app.live.stats(&profile.id).copied(),
+                connect: live::connect_label(status),
                 picture,
             }
         })
@@ -381,12 +402,22 @@ fn tile_widget(ui: &mut egui::Ui, app: &mut App, tile: &Tile, layout: &TileLayou
             tile.dot,
         );
 
+        // 指标那一行按格子宽度分档：列数开大了三个数挤不下，先砍带宽，再窄就整行不画。
+        let level = match tile.stats {
+            Some(_) => layout::metrics_level(rect.width()),
+            None => layout::MetricsLevel::Hidden,
+        };
+        let metrics = tile
+            .stats
+            .map(|stats| live::metrics_text(&stats, level))
+            .unwrap_or_default();
+        let right_width = layout::metrics_block_width(level);
+
         let text_left = header.left() + 24.0;
-        let resolution_width = 64.0;
         let text_rect = egui::Rect::from_min_max(
             egui::pos2(text_left, header.top() + 3.0),
             egui::pos2(
-                (header.right() - resolution_width).max(text_left),
+                (header.right() - right_width).max(text_left),
                 header.bottom() - 3.0,
             ),
         );
@@ -420,15 +451,18 @@ fn tile_widget(ui: &mut egui::Ui, app: &mut App, tile: &Tile, layout: &TileLayou
         );
 
         let resolution_rect = egui::Rect::from_min_max(
-            egui::pos2(header.right() - resolution_width, header.top() + 3.0),
+            egui::pos2(header.right() - right_width, header.top() + 3.0),
             egui::pos2(header.right() - 6.0, header.bottom() - 3.0),
         );
-        let mut resolution_ui = ui.new_child(
+        let mut right_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(resolution_rect)
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                .layout(egui::Layout::top_down(egui::Align::Max)),
         );
-        resolution_ui.add(
+        right_ui.spacing_mut().item_spacing.y = 1.0;
+        // 标题栏内侧高 34px：一行尺寸居中的余量，和「尺寸 + 指标」两行的余量不是一个数。
+        right_ui.add_space(if metrics.is_empty() { 10.0 } else { 3.0 });
+        right_ui.add(
             egui::Label::new(
                 egui::RichText::new(&tile.resolution)
                     .size(11.0)
@@ -437,6 +471,21 @@ fn tile_widget(ui: &mut egui::Ui, app: &mut App, tile: &Tile, layout: &TileLayou
             .selectable(false)
             .truncate(),
         );
+        if !metrics.is_empty() {
+            let response = right_ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&metrics)
+                        .size(11.0)
+                        .color(theme::TEXT_DIM),
+                )
+                .selectable(false)
+                .truncate(),
+            );
+            // 屏幕上只有一个带宽数，它是上下行之和；悬停才分得开。
+            if let Some(stats) = tile.stats {
+                response.on_hover_text(live::metrics_tooltip(&stats));
+            }
+        }
 
         // 画面区：有帧就按比例画满，没帧才显示状态文字。
         if draw_surface(ui, body, tile).is_none() {
@@ -445,7 +494,9 @@ fn tile_widget(ui: &mut egui::Ui, app: &mut App, tile: &Tile, layout: &TileLayou
                     .max_rect(body.shrink(4.0))
                     .layout(egui::Layout::top_down(egui::Align::Center)),
             );
-            body_ui.add_space((body.height() / 2.0 - 10.0).max(0.0));
+            // 只有状态文字时那一组约 15px 高，多了个按钮就是 45px 上下：居中位置差得多。
+            let group = if tile.connect.is_some() { 45.0 } else { 15.0 };
+            body_ui.add_space((body.height() / 2.0 - group / 2.0).max(0.0));
             body_ui.add(
                 egui::Label::new(
                     egui::RichText::new(&tile.hint)
@@ -454,6 +505,13 @@ fn tile_widget(ui: &mut egui::Ui, app: &mut App, tile: &Tile, layout: &TileLayou
                 )
                 .selectable(false),
             );
+            if let Some(label) = tile.connect {
+                body_ui.add_space(6.0);
+                // 按钮自己吃掉点击：点它只会发起连接，不会顺带选中或放大这一格。
+                if body_ui.button(label).clicked() {
+                    app.connect_host(&tile.id);
+                }
+            }
         }
     }
 
