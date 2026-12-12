@@ -15,6 +15,11 @@ pub const SUCCESS: Color32 = Color32::from_rgb(52, 211, 153);
 pub const WARNING: Color32 = Color32::from_rgb(251, 191, 36);
 pub const DANGER: Color32 = Color32::from_rgb(248, 113, 113);
 
+/// 对话框里的小节标题（设置窗口与添加 / 编辑主机共用同一套层级感）。
+pub fn section(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).strong().color(TEXT));
+}
+
 pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
     visuals.panel_fill = BG;

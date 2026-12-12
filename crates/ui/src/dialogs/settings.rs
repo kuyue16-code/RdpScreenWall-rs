@@ -29,7 +29,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            section(ui, "屏幕墙");
+            theme::section(ui, "屏幕墙");
             ui.horizontal(|ui| {
                 ui.label("每行数量");
                 if ui
@@ -68,7 +68,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
 
             ui.add_space(6.0);
-            section(ui, "连接");
+            theme::section(ui, "连接");
             ui.checkbox(
                 &mut app.data.settings.auto_connect_on_startup,
                 "启动时自动连接全部主机",
@@ -84,7 +84,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             );
 
             ui.add_space(6.0);
-            section(ui, "配置");
+            theme::section(ui, "配置");
             ui.label(
                 egui::RichText::new(app.store.directory().display().to_string())
                     .size(11.0)
@@ -117,8 +117,4 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if !open || close_requested {
         app.settings_open = false;
     }
-}
-
-fn section(ui: &mut egui::Ui, title: &str) {
-    ui.label(egui::RichText::new(title).strong().color(theme::TEXT));
 }
