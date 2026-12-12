@@ -49,6 +49,9 @@ pub struct App {
     pub keys_on_remote: bool,
     /// 拖拽文件落格后的「代发 Ctrl+V」：（目标主机，到点时刻）。到点由 `fire_due_drop_paste` 处理。
     pub drop_paste: Option<(String, std::time::Instant)>,
+    /// Ctrl+C/X/V 这一击是否已在「按下」时补过：随后的字母抬起只销账，不再补第二击
+    /// （见 `wall::forward_keyboard`）。
+    pub combo_in_flight: Option<egui::Key>,
 }
 
 impl App {
@@ -74,6 +77,7 @@ impl App {
             settings_open: false,
             keys_on_remote: false,
             drop_paste: None,
+            combo_in_flight: None,
         };
         if app.data.settings.auto_connect_on_startup {
             app.connect_all();

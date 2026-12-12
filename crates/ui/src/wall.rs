@@ -977,31 +977,42 @@ fn pointer_button(button: egui::PointerButton) -> Option<PointerButton> {
 
 /// 键盘事件只有在画面拿到键盘焦点后才转发，免得本地界面还在输东西就发到远端。
 ///
-/// Ctrl+C / X / V 是特例，也是真机踩出来的坑：egui-winit 在**按下**那一刻就把这三个组合
-/// 键吞掉（`clipboard_shortcuts`，剪贴板里只有文件时连 `Event::Paste` 都不发），能送进
-/// 应用的只有字母的**松开**事件——而 ironrdp 的输入状态机会把没有配对的松开当「状态未变」
-/// 丢弃，远端于是只按下了 Ctrl。统一改在「字母抬起」这一下补全一击：此刻 Ctrl 还物理按
-/// 在远端手里，发一次字母按下 + 抬起，远端就在这一下完成复制 / 剪切 / 粘贴。
-/// 空、文本、文件三种剪贴板内容因此走的是同一条路。
+/// Ctrl+C / X / V 是特例，也是真机连环踩出来的坑：egui-winit 在**按下**那一刻就把组合键
+/// 吞掉；`Event::Copy/Cut` 总会来，`Event::Paste` 只在剪贴板有文本时才来——纯文件的
+/// 剪贴板什么事件都没有（0.9.1 挂在伪事件上的补发因此落空）。抬起事件不受拦截影响。
+/// 所以一击要发两次机会都要认，并且只发一次：
+/// - 按下时伪事件来了 → 立刻补「字母按下 + 抬起」（Ctrl 还物理按在远端手里）；这一击
+///   记在 `App::combo_in_flight`，随后的字母抬起只销账不再补——粘贴回到按下即响应；
+/// - 什么都没来（文件剪贴板的 Ctrl+V）→ 字母抬起这一下补全一击。
 fn forward_keyboard(app: &mut App, host_id: &str, ctx: &egui::Context) {
     let events: Vec<egui::Event> = ctx.input(|input| input.events.clone());
     for event in events {
         match event {
+            egui::Event::Copy => tap_clipboard_letter(app, host_id, egui::Key::C),
+            egui::Event::Cut => tap_clipboard_letter(app, host_id, egui::Key::X),
+            egui::Event::Paste(_) => tap_clipboard_letter(app, host_id, egui::Key::V),
             egui::Event::Key {
                 key,
                 pressed: false,
                 modifiers,
                 ..
             } if modifiers.command && matches!(key, egui::Key::C | egui::Key::V | egui::Key::X) => {
-                if let Some(tap) = clipboard_letter_tap(key) {
-                    for event in tap {
-                        app.live.send(host_id, SessionCommand::Keyboard(event));
+                match release_action(app.combo_in_flight, key) {
+                    ReleaseAction::Spent => app.combo_in_flight = None,
+                    ReleaseAction::Tap => {
+                        if let Some(tap) = clipboard_letter_tap(key) {
+                            for event in tap {
+                                app.live.send(host_id, SessionCommand::Keyboard(event));
+                            }
+                        }
                     }
                 }
             }
-            // 这三个伪事件不带按键信息，发送归上面的松开分支；这里只是别让它们漏到别处。
-            egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => {}
             egui::Event::Key { key, pressed, .. } => {
+                // 新一轮普通按键：把可能残留的「已补过」标记清掉。
+                if app.combo_in_flight == Some(key) {
+                    app.combo_in_flight = None;
+                }
                 for event in input_map::key_events(key, pressed) {
                     app.live.send(host_id, SessionCommand::Keyboard(event));
                 }
@@ -1012,6 +1023,33 @@ fn forward_keyboard(app: &mut App, host_id: &str, ctx: &egui::Context) {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// `forward_keyboard` 里「字母松开」分支的两种去向（拆出来才能单测）。
+#[derive(Debug, PartialEq, Eq)]
+enum ReleaseAction {
+    /// 按下时已经补过一击：这次抬起只销账。
+    Spent,
+    /// 按下时什么事件都没来（纯文件剪贴板）：抬起这一下补全一击。
+    Tap,
+}
+
+fn release_action(in_flight: Option<egui::Key>, key: egui::Key) -> ReleaseAction {
+    if in_flight == Some(key) {
+        ReleaseAction::Spent
+    } else {
+        ReleaseAction::Tap
+    }
+}
+
+/// 伪事件（按下时刻）就补一击，并把这一击记在案，防止随后的抬起再补一次。
+fn tap_clipboard_letter(app: &mut App, host_id: &str, letter: egui::Key) {
+    app.combo_in_flight = Some(letter);
+    if let Some(tap) = clipboard_letter_tap(letter) {
+        for event in tap {
+            app.live.send(host_id, SessionCommand::Keyboard(event));
         }
     }
 }
@@ -1143,6 +1181,21 @@ mod tests {
                 vertical: true,
                 notches: 1,
             }]
+        );
+    }
+
+    /// 文本 / 图片剪贴板：按下时伪事件已补过一击，抬起只销账；纯文件剪贴板：按下什么都没
+    /// 来，抬起补一击。挂起的必须是这把键本身——先 Ctrl+C 再 Ctrl+V（文件）时不能被旧账吞掉。
+    #[test]
+    fn a_tapped_combo_is_settled_on_release_and_not_tapped_twice() {
+        assert_eq!(
+            release_action(Some(egui::Key::V), egui::Key::V),
+            ReleaseAction::Spent
+        );
+        assert_eq!(release_action(None, egui::Key::V), ReleaseAction::Tap);
+        assert_eq!(
+            release_action(Some(egui::Key::C), egui::Key::V),
+            ReleaseAction::Tap
         );
     }
 }
