@@ -405,52 +405,61 @@ fn connection_column(ui: &mut egui::Ui, dialog: &mut HostDialog) {
         );
     });
 
-    // 主机和端口本来就是一件事，放一行；用户名和密码同理。
+    // 主机和端口本来就是一件事，放一行；用户名和密码同理。每格都要自己套一个竖排，
+    // 否则 field() 的「标签在上」会被外层横排成「标签在左」。
     ui.horizontal_top(|ui| {
-        field(ui, "主机 / IP 地址", |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut dialog.profile.host)
-                    .hint_text("例如：192.168.10.21 或 vm01.local")
-                    .margin(input_margin())
-                    .desired_width(286.0),
-            );
+        ui.vertical(|ui| {
+            field(ui, "主机 / IP 地址", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut dialog.profile.host)
+                        .hint_text("例如：192.168.10.21 或 vm01.local")
+                        .margin(input_margin())
+                        .desired_width(286.0),
+                );
+            });
         });
         ui.add_space(14.0);
-        field(ui, "端口", |ui| {
-            ui.add_sized(
-                [92.0, 34.0],
-                egui::DragValue::new(&mut dialog.profile.port)
-                    .range(1..=65535)
-                    .speed(1),
-            );
+        ui.vertical(|ui| {
+            field(ui, "端口", |ui| {
+                ui.add_sized(
+                    [92.0, 34.0],
+                    egui::DragValue::new(&mut dialog.profile.port)
+                        .range(1..=65535)
+                        .speed(1),
+                );
+            });
         });
     });
 
     ui.horizontal_top(|ui| {
-        field(ui, "用户名", |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut dialog.profile.username)
-                    .hint_text("例如：Administrator")
-                    .margin(input_margin())
-                    .desired_width(190.0),
-            );
+        ui.vertical(|ui| {
+            field(ui, "用户名", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut dialog.profile.username)
+                        .hint_text("例如：Administrator")
+                        .margin(input_margin())
+                        .desired_width(190.0),
+                );
+            });
         });
         ui.add_space(14.0);
         // 默认打码，旁边给个「显示 / 隐藏」：抄密码时不用靠猜。
         let hidden = !dialog.show_password;
         let toggle = if hidden { "显示" } else { "隐藏" };
-        field(ui, "密码", |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut dialog.profile.password)
-                        .password(hidden)
-                        .hint_text("留空则手动输入")
-                        .margin(input_margin())
-                        .desired_width(112.0),
-                );
-                if ui.small(toggle).clicked() {
-                    dialog.show_password = hidden;
-                }
+        ui.vertical(|ui| {
+            field(ui, "密码", |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.profile.password)
+                            .password(hidden)
+                            .hint_text("留空则手动输入")
+                            .margin(input_margin())
+                            .desired_width(112.0),
+                    );
+                    if ui.small(toggle).clicked() {
+                        dialog.show_password = hidden;
+                    }
+                });
             });
         });
     });
