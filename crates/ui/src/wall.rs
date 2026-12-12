@@ -1,3 +1,6 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
 use eframe::egui;
 use rdp_wall_core::model::DisplayMode;
 use rdp_wall_rdp::SessionStatus;
@@ -50,27 +53,51 @@ const GRID_RULES: PointerRules = PointerRules {
 /// 绘制屏幕墙：工具栏 + 可滚动的格子网格（每格一路远程画面）。
 ///
 /// 选中一格之后，鼠标停在这格的画面上就能直接操作远端，不必先放大。
+/// 从桌面把文件拖进来，落点所在的那一格就是接收方：文件复制进本地剪贴板并代发 Ctrl+V。
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let operating = operating_target(app, ui.ctx());
+    let drops = take_dropped_files(ui.ctx());
     egui::CentralPanel::default()
         .frame(egui::Frame::central_panel(ui.style()).fill(theme::BG))
         .show(ui, |ui| {
             toolbar(ui, app);
-            grid(ui, app, operating.as_deref());
+            // 外部拖拽期间系统不一定把光标位置送进 egui：量不到位置就退回「选中的那一台」。
+            let drop_pos = ui
+                .ctx()
+                .input(|input| input.pointer.hover_pos())
+                .filter(|_| !drops.is_empty());
+            let mut target = grid(ui, app, operating.as_deref(), drop_pos);
+            if target.is_none() && !drops.is_empty() && drop_pos.is_none() {
+                target = app.selected.clone();
+            }
+            if !drops.is_empty() {
+                let modals = modals_open(app, ui.ctx());
+                match target {
+                    Some(host) => hand_off_files(app, &host, drops, ui.ctx(), !modals),
+                    None => {
+                        app.status =
+                            "文件没落在任何格子上：拖到某一路画面上，或先选中主机再拖进来。".into();
+                    }
+                }
+            }
         });
+}
+
+/// 对话框 / 弹窗是否盖在屏幕墙上：这些点击与拖拽可能本来就是冲弹窗去的。
+fn modals_open(app: &App, ctx: &egui::Context) -> bool {
+    app.host_dialog.is_some()
+        || app.confirm_delete.is_some()
+        || app.bulk_dialog.is_some()
+        || app.failure.is_some()
+        || app.settings_open
+        || egui::Popup::is_any_open(ctx)
 }
 
 /// 屏幕墙里「鼠标即操作」是哪一台：上一帧选中的那格。
 ///
 /// 对话框或格子菜单开着时返回 `None`：那些点击属于弹窗，顺手发到远端桌面上会点错东西。
 fn operating_target(app: &App, ctx: &egui::Context) -> Option<String> {
-    if app.host_dialog.is_some()
-        || app.confirm_delete.is_some()
-        || app.bulk_dialog.is_some()
-        || app.failure.is_some()
-        || app.settings_open
-        || egui::Popup::is_any_open(ctx)
-    {
+    if modals_open(app, ctx) {
         return None;
     }
     app.selected.clone()
@@ -94,11 +121,76 @@ fn pointer_inside(ctx: &egui::Context, rect: egui::Rect) -> bool {
         .is_some_and(|pos| rect.contains(pos))
 }
 
+/// 拖拽交接之后到代发 Ctrl+V 之间的等待。通告要过剪贴板消息泵（100ms 节拍）再走一个网络
+/// 来回才被远端 rdpclip 缓存；按得太早，远端粘到的还是上一份剪贴板。
+pub const DROP_PASTE_DELAY: Duration = Duration::from_millis(600);
+
+/// 把这一帧被拖进窗口的文件取走（winit 每个文件一条事件，路径是绝对路径）。
+///
+/// 无论用不用都得取：留在事件队列里 egui 每帧都判定「有新东西」，界面会满帧空转。
+fn take_dropped_files(ctx: &egui::Context) -> Vec<PathBuf> {
+    ctx.input_mut(|input| {
+        std::mem::take(&mut input.raw.dropped_files)
+            .iter()
+            .map(|file| file.path().to_path_buf())
+            .collect()
+    })
+}
+
+/// 拖到格子上 = 复制文件到那一台：写进本地剪贴板（CF_HDROP），会话在下一个泵节拍向远端
+/// 通告文件组；`auto_paste` 为真时再等 [`DROP_PASTE_DELAY`] 代发一个 Ctrl+V。
+/// 弹窗开着时不代发——那一下按键可能本该落在弹窗里。
+fn hand_off_files(
+    app: &mut App,
+    host_id: &str,
+    paths: Vec<PathBuf>,
+    ctx: &egui::Context,
+    auto_paste: bool,
+) {
+    // v1 只转发普通文件：文件夹要额外的子流协议，混进来时明确告诉用户被跳过了。
+    let files: Vec<PathBuf> = paths.into_iter().filter(|path| path.is_file()).collect();
+    if files.is_empty() {
+        app.status = "拖进来的没有普通文件：v1 只转发文件，文件夹暂不复制。".into();
+        return;
+    }
+    let name = app.display_name_of(host_id);
+    match rdp_wall_rdp::publish_files_to_clipboard(&files) {
+        Ok(()) => {
+            let connected = matches!(
+                app.live.status(host_id),
+                Some(SessionStatus::Connected { .. })
+            );
+            if auto_paste && connected {
+                // 连拖两台时以最后一次为准：剪贴板里也已经是最后这一批了。
+                app.drop_paste = Some((host_id.to_owned(), Instant::now() + DROP_PASTE_DELAY));
+                ctx.request_repaint_after(DROP_PASTE_DELAY);
+                app.status = format!("{} 个文件已复制，正粘贴到「{name}」", files.len());
+            } else if connected {
+                app.status = format!(
+                    "{} 个文件已复制；「{name}」画面里按 Ctrl+V 即可粘贴",
+                    files.len()
+                );
+            } else {
+                app.status = format!(
+                    "{} 个文件已复制到本地剪贴板；「{name}」连接后可在远端粘贴",
+                    files.len()
+                );
+            }
+        }
+        Err(error) => {
+            app.status = format!("写入剪贴板失败：{error}；可在本机 Ctrl+C 后再试");
+        }
+    }
+}
+
 /// 放大视图：顶部「返回屏幕墙」条 + 主机标题 + 这一路的远程画面。
 ///
 /// 只画 [`App::focus`] 里记录的那一台主机，屏幕墙在放大期间完全不绘制，因此不可能同时出现两台
 /// 主机的画面。鼠标事件按画面所在区域转发，键盘只在画面拿到焦点后才转发（点一下画面即接管键盘）。
 pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
+    // 放大视图里整个中央区域就是这一台主机的：拖进来的文件不必挑落点。
+    // 必须放在早退之前——取了不用也行，留着 egui 会满帧要求重绘。
+    let drops = take_dropped_files(ui.ctx());
     let Some(id) = app.focus.current().map(str::to_owned) else {
         return;
     };
@@ -143,7 +235,11 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                     if let Some(stats) = tile.stats {
                         details.push_str(&format!(
                             "  ·  {}",
-                            live::metrics_text(&stats, layout::MetricsLevel::Full)
+                            live::metrics_text(
+                                &stats,
+                                layout::MetricsLevel::Full,
+                                live::BitrateUnit::from_setting(&app.data.settings.bandwidth_unit),
+                            )
                         ));
                     }
                     ui.add(
@@ -196,6 +292,10 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
             let inside = picture.is_some_and(|rect| pointer_inside(ui.ctx(), rect));
             note_pointer_picture(app, inside.then_some(tile.id.as_str()));
             request_dynamic_resize(app, &tile, area);
+            if !drops.is_empty() {
+                let modals = modals_open(app, ui.ctx());
+                hand_off_files(app, &tile.id, drops, ui.ctx(), !modals);
+            }
         });
 }
 
@@ -382,7 +482,26 @@ fn hint_for(status: Option<&SessionStatus>) -> &'static str {
     }
 }
 
-fn grid(ui: &mut egui::Ui, app: &mut App, operating: Option<&str>) {
+/// 标题栏右侧那一块（尺寸 + 指标）该占多宽：按两者中较长串的真实排版宽度量，加左右
+/// 余量；左半边至少给圆点和主机名留 96px，再挤就让 truncate 去收尾。
+fn measured_right_width(ui: &egui::Ui, metrics: &str, resolution: &str, tile_width: f32) -> f32 {
+    let font_id = egui::FontId::monospace(theme::size::CAPTION);
+    let painter = ui.painter();
+    let width = |text: &str| {
+        painter
+            .layout_no_wrap(text.to_owned(), font_id.clone(), egui::Color32::WHITE)
+            .size()
+            .x
+    };
+    (width(resolution).max(width(metrics)) + 12.0).min((tile_width - 96.0).max(56.0))
+}
+
+fn grid(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    operating: Option<&str>,
+    drop_pos: Option<egui::Pos2>,
+) -> Option<String> {
     let tiles = collect_tiles(app);
     let available = ui.available_size_before_wrap();
     // 纵向滚动条会占掉一点宽度，先预留出来，避免最后一列被裁掉。
@@ -398,6 +517,7 @@ fn grid(ui: &mut egui::Ui, app: &mut App, operating: Option<&str>) {
     );
 
     let mut pointer_on_picture = false;
+    let mut drop_hit: Option<String> = None;
     egui::ScrollArea::vertical()
         .id_salt("wall-grid")
         .auto_shrink([false, false])
@@ -416,7 +536,15 @@ fn grid(ui: &mut egui::Ui, app: &mut App, operating: Option<&str>) {
                 for row in tiles.chunks(layout.columns as usize) {
                     ui.horizontal(|ui| {
                         for tile in row {
-                            pointer_on_picture |= tile_widget(ui, app, tile, &layout, operating);
+                            pointer_on_picture |= tile_widget(
+                                ui,
+                                app,
+                                tile,
+                                &layout,
+                                operating,
+                                drop_pos,
+                                &mut drop_hit,
+                            );
                         }
                     });
                 }
@@ -425,20 +553,29 @@ fn grid(ui: &mut egui::Ui, app: &mut App, operating: Option<&str>) {
     // 只有 operating 那一格会返回 true，所以这里直接沿用它的 ID。
     let on_picture = if pointer_on_picture { operating } else { None };
     note_pointer_picture(app, on_picture);
+    drop_hit
 }
 
 /// 画一格远程画面。返回值：鼠标当前是否正停在这格「可操作」的画面上。
+///
+/// `drop_pos` 是拖拽交接要命中的光标位置；命中哪一格就把那一格记进 `drop_hit`。
 fn tile_widget(
     ui: &mut egui::Ui,
     app: &mut App,
     tile: &Tile,
     layout: &TileLayout,
     operating: Option<&str>,
+    drop_pos: Option<egui::Pos2>,
+    drop_hit: &mut Option<String>,
 ) -> bool {
     let size = egui::vec2(layout.tile_width, layout.tile_height);
     // Sense::CLICK（不带 FOCUSABLE）：格子收点击但不抢键盘焦点，
     // 不然选中一格后 Enter / F2 这些快捷键会被 egui 的焦点规则吞掉。
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::CLICK);
+    // 拖拽落点按整格算（标题栏也算），差一格就提示重拖太苛刻。
+    if drop_hit.is_none() && drop_pos.is_some_and(|pos| rect.contains(pos)) {
+        *drop_hit = Some(tile.id.clone());
+    }
     let selected = app.selected.as_deref() == Some(tile.id.as_str());
     let operated = operating == Some(tile.id.as_str());
     let mut picture: Option<egui::Rect> = None;
@@ -482,15 +619,18 @@ fn tile_widget(
         );
 
         // 指标那一行按格子宽度分档：列数开大了三个数挤不下，先砍带宽，再窄就整行不画。
+        let unit = live::BitrateUnit::from_setting(&app.data.settings.bandwidth_unit);
         let level = match tile.stats {
             Some(_) => layout::metrics_level(rect.width()),
             None => layout::MetricsLevel::Hidden,
         };
         let metrics = tile
             .stats
-            .map(|stats| live::metrics_text(&stats, level))
+            .map(|stats| live::metrics_text(&stats, level, unit))
             .unwrap_or_default();
-        let right_width = layout::metrics_block_width(level);
+        // 右侧留位按真实文本量出来的。旧的固定 150px 在 Mbps 下够用，延迟到五位数
+        // 或者切到 MB/s 之后就要被截——「网速显示不完整」的根因。
+        let right_width = measured_right_width(ui, &metrics, &tile.resolution, rect.width());
 
         let text_left = header.left() + 24.0;
         let text_rect = egui::Rect::from_min_max(
@@ -566,7 +706,7 @@ fn tile_widget(
             );
             // 屏幕上只有一个带宽数，它是上下行之和；悬停才分得开。
             if let Some(stats) = tile.stats {
-                response.on_hover_text(live::metrics_tooltip(&stats));
+                response.on_hover_text(live::metrics_tooltip(&stats, unit));
             }
         }
 

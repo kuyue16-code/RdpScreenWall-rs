@@ -47,6 +47,8 @@ pub struct App {
     /// 快捷键在绘制前判定，读到的是上一帧的状态——足够准，且避免了「谁有焦点」
     /// 这种跨模块查询。
     pub keys_on_remote: bool,
+    /// 拖拽文件落格后的「代发 Ctrl+V」：（目标主机，到点时刻）。到点由 `fire_due_drop_paste` 处理。
+    pub drop_paste: Option<(String, std::time::Instant)>,
 }
 
 impl App {
@@ -71,6 +73,7 @@ impl App {
             pointer_on: None,
             settings_open: false,
             keys_on_remote: false,
+            drop_paste: None,
         };
         if app.data.settings.auto_connect_on_startup {
             app.connect_all();
@@ -89,7 +92,7 @@ impl App {
     }
 
     /// 主机显示名；找不到时退回 ID。
-    fn display_name_of(&self, id: &str) -> String {
+    pub(crate) fn display_name_of(&self, id: &str) -> String {
         self.data
             .profiles
             .iter()
@@ -225,6 +228,31 @@ impl App {
             self.status = live::status_text(&name, &update.status);
             if let SessionStatus::Failed(detail) = update.status {
                 self.failure = Some(Failure { name, detail });
+            }
+        }
+    }
+
+    /// 拖拽文件的「代发 Ctrl+V」到点：把 <kbd>Ctrl</kbd>+<kbd>V</kbd> 展开成扫描码发给那一路。
+    ///
+    /// 为什么要等（见 `wall::DROP_PASTE_DELAY`）：文件组通告要过会话的剪贴板消息泵再走
+    /// 一个网络来回，按早了远端缓存里还是旧内容，等于白按一次。
+    fn fire_due_drop_paste(&mut self, ctx: &egui::Context) {
+        let Some((host, due)) = self.drop_paste.take() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if now < due {
+            // 没到点：放回计划，并保证到点这一帧会被画出来。
+            self.drop_paste = Some((host, due));
+            ctx.request_repaint_after(due - now);
+            return;
+        }
+        for pressed in [true, false] {
+            for event in crate::input_map::key_events(egui::Key::Paste, pressed) {
+                self.live.send(
+                    &host,
+                    rdp_wall_rdp::command::SessionCommand::Keyboard(event),
+                );
             }
         }
     }
@@ -411,6 +439,7 @@ impl eframe::App for App {
         // `keys_on_remote` 每帧重算：先清掉，放大视图的绘制里若画面正拿着焦点会写回 true。
         self.keys_on_remote = false;
         self.pump_sessions(ui.ctx());
+        self.fire_due_drop_paste(ui.ctx());
         self.drop_stale_focus();
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.label(&self.status);

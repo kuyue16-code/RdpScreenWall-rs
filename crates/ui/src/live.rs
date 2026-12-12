@@ -55,13 +55,13 @@ pub fn connect_label(status: Option<&SessionStatus>) -> Option<&'static str> {
 }
 
 /// 标题栏那行指标。`Compact` 砍掉带宽，`Hidden` 返回空串（格子太窄）。
-pub fn metrics_text(stats: &SessionStats, level: MetricsLevel) -> String {
+pub fn metrics_text(stats: &SessionStats, level: MetricsLevel, unit: BitrateUnit) -> String {
     let latency = format_latency(stats.rtt_us);
     let frames = format!("{}fps", stats.fps);
     match level {
         MetricsLevel::Full => format!(
             "{latency} · {frames} · {}",
-            format_bitrate(stats.rx_bps + stats.tx_bps)
+            format_bitrate(stats.rx_bps + stats.tx_bps, unit)
         ),
         MetricsLevel::Compact => format!("{latency} · {frames}"),
         MetricsLevel::Hidden => String::new(),
@@ -69,11 +69,11 @@ pub fn metrics_text(stats: &SessionStats, level: MetricsLevel) -> String {
 }
 
 /// 悬停时把上下行拆开：屏幕上那一个带宽是两者之和，不说明容易被看成只有下行。
-pub fn metrics_tooltip(stats: &SessionStats) -> String {
+pub fn metrics_tooltip(stats: &SessionStats, unit: BitrateUnit) -> String {
     format!(
         "下行 {} · 上行 {}",
-        format_bitrate(stats.rx_bps),
-        format_bitrate(stats.tx_bps)
+        format_bitrate(stats.rx_bps, unit),
+        format_bitrate(stats.tx_bps, unit)
     )
 }
 
@@ -86,17 +86,54 @@ pub fn format_latency(rtt_us: Option<u32>) -> String {
     }
 }
 
-/// 带宽文案：按比特说（网络工具的惯例），不到 1Mb/s 退回 kb/s。
-pub fn format_bitrate(bytes_per_sec: u64) -> String {
-    const KILOBIT: f64 = 1_000.0;
-    const MEGABIT: f64 = 1_000_000.0;
-    let bits = bytes_per_sec as f64 * 8.0;
-    if bits >= MEGABIT {
-        format!("{:.1}Mb/s", bits / MEGABIT)
-    } else if bits >= KILOBIT {
-        format!("{:.0}kb/s", bits / KILOBIT)
-    } else {
-        format!("{bits:.0}b/s")
+/// 带宽显示单位（设置在「屏幕墙 → 带宽单位」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitrateUnit {
+    /// 兆比特每秒：网络工具的惯例，默认。
+    Megabits,
+    /// 兆字节每秒：和文件传输速度同一把尺子。
+    Megabytes,
+}
+
+impl BitrateUnit {
+    /// 配置文件里的字符串 → 单位；认不了的按默认 Mbps（`AppSettings::normalize` 同样兜底）。
+    pub fn from_setting(raw: &str) -> Self {
+        if raw == rdp_wall_core::model::BANDWIDTH_UNIT_MB_PER_SEC {
+            Self::Megabytes
+        } else {
+            Self::Megabits
+        }
+    }
+}
+
+/// 带宽文案。Mbps 按比特说（网络惯例），不到 1Mb/s 退回 kb/s；MB/s 按字节说，
+/// 不到 1MB/s 退回 KB/s——两种单位各自的「小数值退回小单位」规则一致，读的人不用换算。
+pub fn format_bitrate(bytes_per_sec: u64, unit: BitrateUnit) -> String {
+    match unit {
+        BitrateUnit::Megabits => {
+            const KILOBIT: f64 = 1_000.0;
+            const MEGABIT: f64 = 1_000_000.0;
+            let bits = bytes_per_sec as f64 * 8.0;
+            if bits >= MEGABIT {
+                format!("{:.1}Mb/s", bits / MEGABIT)
+            } else if bits >= KILOBIT {
+                format!("{:.0}kb/s", bits / KILOBIT)
+            } else {
+                format!("{bits:.0}b/s")
+            }
+        }
+        BitrateUnit::Megabytes => {
+            const KILOBYTE: f64 = 1_000.0;
+            const MEGABYTE: f64 = 1_000_000.0;
+            let bytes = bytes_per_sec as f64;
+            if bytes >= MEGABYTE {
+                format!("{:.1}MB/s", bytes / MEGABYTE)
+            } else if bytes >= KILOBYTE {
+                format!("{:.0}KB/s", bytes / KILOBYTE)
+            } else {
+                format!("{bytes:.0}B/s")
+            }
+        }
     }
 }
 
@@ -359,7 +396,9 @@ fn color_image(frame: &Frame) -> egui::ColorImage {
 mod tests {
     use super::status_dot_color;
     use super::status_text;
-    use super::{connect_label, format_bitrate, format_latency, metrics_text, metrics_tooltip};
+    use super::{
+        BitrateUnit, connect_label, format_bitrate, format_latency, metrics_text, metrics_tooltip,
+    };
     use crate::layout::MetricsLevel;
     use crate::theme;
     use rdp_wall_rdp::SessionStatus;
@@ -490,9 +529,27 @@ mod tests {
 
     #[test]
     fn bandwidth_switches_unit_at_a_megabit() {
-        assert_eq!(format_bitrate(437_500), "3.5Mb/s");
-        assert_eq!(format_bitrate(2_000), "16kb/s");
-        assert_eq!(format_bitrate(100), "800b/s");
+        assert_eq!(format_bitrate(437_500, BitrateUnit::Megabits), "3.5Mb/s");
+        assert_eq!(format_bitrate(2_000, BitrateUnit::Megabits), "16kb/s");
+        assert_eq!(format_bitrate(100, BitrateUnit::Megabits), "800b/s");
+    }
+
+    /// MB/s 档按字节计：和文件管理器里的传输速度对得上，不用再心算 ×8；
+    /// 阶梯与 Mbps 档同构——不到 1 个整单位就退回小单位。
+    #[test]
+    fn megabyte_unit_divides_by_eight_and_keeps_the_same_ladder() {
+        // 同一份流量：Mbps 档 3.5Mb/s（=437_500 B/s），MB/s 档还没到 1MB，退回 KB/s。
+        assert_eq!(format_bitrate(437_600, BitrateUnit::Megabytes), "438KB/s");
+        assert_eq!(format_bitrate(2_500_000, BitrateUnit::Megabytes), "2.5MB/s");
+        assert_eq!(format_bitrate(2_000, BitrateUnit::Megabytes), "2KB/s");
+        assert_eq!(format_bitrate(100, BitrateUnit::Megabytes), "100B/s");
+    }
+
+    #[test]
+    fn unit_setting_falls_back_to_megabits() {
+        assert_eq!(BitrateUnit::from_setting("Mbps"), BitrateUnit::Megabits);
+        assert_eq!(BitrateUnit::from_setting("MB/s"), BitrateUnit::Megabytes);
+        assert_eq!(BitrateUnit::from_setting("乱写的"), BitrateUnit::Megabits);
     }
 
     #[test]
@@ -500,16 +557,29 @@ mod tests {
         assert_eq!(
             metrics_text(
                 &stats(Some(12_400), 24, 300_000, 137_500),
-                MetricsLevel::Full
+                MetricsLevel::Full,
+                BitrateUnit::Megabits
             ),
             "12ms · 24fps · 3.5Mb/s"
+        );
+        assert_eq!(
+            metrics_text(
+                &stats(Some(12_400), 24, 300_000, 137_500),
+                MetricsLevel::Full,
+                BitrateUnit::Megabytes
+            ),
+            "12ms · 24fps · 438KB/s"
         );
     }
 
     #[test]
     fn compact_metrics_drop_the_bandwidth() {
         assert_eq!(
-            metrics_text(&stats(Some(2_400), 30, 300_000, 0), MetricsLevel::Compact),
+            metrics_text(
+                &stats(Some(2_400), 30, 300_000, 0),
+                MetricsLevel::Compact,
+                BitrateUnit::Megabits
+            ),
             "2.4ms · 30fps"
         );
     }
@@ -517,7 +587,11 @@ mod tests {
     #[test]
     fn hidden_metrics_are_not_drawn_at_all() {
         assert_eq!(
-            metrics_text(&stats(Some(2_400), 30, 0, 0), MetricsLevel::Hidden),
+            metrics_text(
+                &stats(Some(2_400), 30, 0, 0),
+                MetricsLevel::Hidden,
+                BitrateUnit::Megabits
+            ),
             ""
         );
     }
@@ -526,8 +600,12 @@ mod tests {
     #[test]
     fn the_tooltip_splits_the_two_directions() {
         assert_eq!(
-            metrics_tooltip(&stats(None, 0, 375_000, 125_000)),
+            metrics_tooltip(&stats(None, 0, 375_000, 125_000), BitrateUnit::Megabits),
             "下行 3.0Mb/s · 上行 1.0Mb/s"
+        );
+        assert_eq!(
+            metrics_tooltip(&stats(None, 0, 375_000, 125_000), BitrateUnit::Megabytes),
+            "下行 375KB/s · 上行 125KB/s"
         );
     }
 }

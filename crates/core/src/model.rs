@@ -51,6 +51,13 @@ fn default_true() -> bool {
 fn default_sidebar_width() -> u32 {
     292
 }
+fn default_bandwidth_unit() -> String {
+    BANDWIDTH_UNIT_MBPS.to_string()
+}
+/// 可选带宽单位：Mbps（网络工具的惯例，默认）。
+pub const BANDWIDTH_UNIT_MBPS: &str = "Mbps";
+/// 可选带宽单位：MB/s（和文件传输速度同一把尺子）。
+pub const BANDWIDTH_UNIT_MB_PER_SEC: &str = "MB/s";
 
 /// 把显式 `null` 当作「字段缺失」处理（回退到 `T::default()`）。
 ///
@@ -84,6 +91,7 @@ null_tolerant_with_default!(de_null_window_width, u32, default_window_width);
 null_tolerant_with_default!(de_null_window_height, u32, default_window_height);
 null_tolerant_with_default!(de_null_true, bool, default_true);
 null_tolerant_with_default!(de_null_sidebar_width, u32, default_sidebar_width);
+null_tolerant_with_default!(de_null_bandwidth_unit, String, default_bandwidth_unit);
 
 /// `DisplayMode`：缺失 / `null` → `Dynamic`；未知字符串 → `Fit`（与 C# Normalize 一致）。
 fn de_display_mode<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DisplayMode, D::Error> {
@@ -261,6 +269,12 @@ pub struct AppSettings {
     pub auto_reconnect: bool,
     #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub bitmap_cache: bool,
+    /// 屏幕墙上带宽指标的显示单位："Mbps"（默认）或 "MB/s"。
+    #[serde(
+        default = "default_bandwidth_unit",
+        deserialize_with = "de_null_bandwidth_unit"
+    )]
+    pub bandwidth_unit: String,
 }
 
 impl Default for AppSettings {
@@ -278,6 +292,7 @@ impl Default for AppSettings {
             low_bandwidth_mode: true,
             auto_reconnect: false,
             bitmap_cache: true,
+            bandwidth_unit: default_bandwidth_unit(),
         }
     }
 }
@@ -287,6 +302,11 @@ impl AppSettings {
         self.columns = self.columns.clamp(1, 20);
         if self.aspect_ratio != "16:9" && self.aspect_ratio != "4:3" {
             self.aspect_ratio = default_aspect_ratio();
+        }
+        if self.bandwidth_unit != BANDWIDTH_UNIT_MBPS
+            && self.bandwidth_unit != BANDWIDTH_UNIT_MB_PER_SEC
+        {
+            self.bandwidth_unit = default_bandwidth_unit();
         }
         if self.window_width < 1000 {
             self.window_width = default_window_width();
@@ -384,6 +404,23 @@ mod tests {
     }
 
     #[test]
+    fn bandwidth_unit_normalizes_to_known_choices() {
+        // 未知单位（手改配置、旧版本写花的样子）回默认 Mbps；两个合法值原样保留。
+        let mut s = AppSettings {
+            bandwidth_unit: "Kbps".into(),
+            ..AppSettings::default()
+        };
+        s.normalize();
+        assert_eq!(s.bandwidth_unit, BANDWIDTH_UNIT_MBPS);
+        s.bandwidth_unit = BANDWIDTH_UNIT_MB_PER_SEC.into();
+        s.normalize();
+        assert_eq!(s.bandwidth_unit, BANDWIDTH_UNIT_MB_PER_SEC);
+        s.bandwidth_unit = BANDWIDTH_UNIT_MBPS.into();
+        s.normalize();
+        assert_eq!(s.bandwidth_unit, BANDWIDTH_UNIT_MBPS);
+    }
+
+    #[test]
     fn json_uses_pascal_case_keys() {
         let data = AppData {
             profiles: vec![profile()],
@@ -395,7 +432,7 @@ mod tests {
         assert!(text.contains("\"EncryptedPassword\""));
         assert!(text.contains("\"SidebarWidth\""));
 
-        // 逐键断言全部 24 个持久化键名（用解析后的 JSON 键集合，避免被子串误匹配）。
+        // 逐键断言全部 25 个持久化键名（用解析后的 JSON 键集合，避免被子串误匹配）。
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         let keys = |v: &serde_json::Value| -> Vec<String> {
             let mut ks: Vec<String> = v
@@ -431,6 +468,7 @@ mod tests {
             "AspectRatio",
             "AutoConnectOnStartup",
             "AutoReconnect",
+            "BandwidthUnit",
             "BitmapCache",
             "Columns",
             "LowBandwidthMode",
@@ -452,6 +490,7 @@ mod tests {
         assert!(data.settings.low_bandwidth_mode);
         assert!(!data.settings.auto_reconnect);
         assert!(data.settings.bitmap_cache);
+        assert_eq!(data.settings.bandwidth_unit, "Mbps");
     }
 
     #[test]

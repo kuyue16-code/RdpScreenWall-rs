@@ -49,6 +49,7 @@ C# 版把远程桌面托管在 `mstscax` ActiveX 里，显示质量长期受宿�
 | 连接：TCP → TLS 1.2/1.3 →（NLA / CredSSP：NTLM） | ✅ 真机验证 |
 | 画面渲染、键鼠输入、滚轮、指针坐标换算 | ✅ 真机验证 |
 | 剪贴板重定向（MS-RDPECLIP，文本 / 图片） | ✅ 通道已协商 |
+| 文件剪贴板转发 v1（本桌 Ctrl+C 文件 → 远端 Ctrl+V；文件拖到某格直接送达） | 🚧 已实现，端到端待真机 |
 | 动态分辨率（MS-RDPEDISP） | ✅ 带三重节流 |
 | 配置读写与 C# 版兼容、DPAPI 密码加密 | ✅ |
 | 多路并发与性能（10 台） | 🚧 子项目 3 |
@@ -80,7 +81,7 @@ cargo build --release
 ### 测试
 
 ```powershell
-cargo test --release --workspace   # 183 项：core 37 / rdp 70 / ui 76
+cargo test --release --workspace   # 200 项：core 38 / rdp 78 / ui 84
 cargo clippy --workspace --all-targets --release -- -D warnings
 cargo fmt --all --check
 ```

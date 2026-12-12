@@ -10,6 +10,7 @@ pub mod stats;
 
 mod clipboard;
 
+pub use clipboard::fileclip::publish_files_to_clipboard;
 pub use engine::{Engine, FrameReceiver, StatsReceiver, StatusReceiver, UpdateReceiver};
 pub use session::{SessionParams, SessionStatus, StatusUpdate};
 pub use stats::{SessionStats, StatsUpdate};

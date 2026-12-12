@@ -4,6 +4,7 @@
 //! 但会话引擎还没接入它们，摆在这里会是个骗人的开关，等多路渲染一并接入时再放进来。
 
 use eframe::egui;
+use rdp_wall_core::model::{BANDWIDTH_UNIT_MB_PER_SEC, BANDWIDTH_UNIT_MBPS};
 
 use crate::app::App;
 use crate::sidebar;
@@ -13,6 +14,8 @@ use crate::theme;
 const MIN_COLUMNS: u32 = 1;
 const MAX_COLUMNS: u32 = 20;
 const RATIOS: [&str; 2] = ["16:9", "4:3"];
+/// 网速单位可选值，与 `AppSettings::normalize` 认的那两个一致。
+const BANDWIDTH_UNITS: [&str; 2] = [BANDWIDTH_UNIT_MBPS, BANDWIDTH_UNIT_MB_PER_SEC];
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
     if !app.settings_open {
@@ -70,6 +73,23 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("网速单位");
+                for unit in BANDWIDTH_UNITS {
+                    if ui
+                        .selectable_label(app.data.settings.bandwidth_unit == unit, unit)
+                        .clicked()
+                    {
+                        app.data.settings.bandwidth_unit = unit.to_owned();
+                        changed = true;
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new("Mbps 是网络惯例（比特）；MB/s 和文件传输速度同一把尺子（字节）。")
+                    .size(theme::size::CAPTION)
+                    .color(theme::TEXT_FAINT),
+            );
 
             ui.add_space(6.0);
             theme::section(ui, "连接");
@@ -115,6 +135,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             );
             ui.label(
                 egui::RichText::new("Ctrl+V 剪贴板批量导入 · Ctrl+F 搜索框 · F11 放大 / 返回 · Esc 返回")
+                    .size(theme::size::CAPTION)
+                    .color(theme::TEXT_DIM),
+            );
+            ui.label(
+                egui::RichText::new("文件：本桌 Ctrl+C 文件 → 到远端按 Ctrl+V；或把文件直接拖到某一格画面上")
                     .size(theme::size::CAPTION)
                     .color(theme::TEXT_DIM),
             );

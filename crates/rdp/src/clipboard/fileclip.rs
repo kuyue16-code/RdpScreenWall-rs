@@ -33,8 +33,13 @@ use ironrdp::cliprdr::pdu::{
 };
 use ironrdp::core::impl_as_any;
 use tracing::{debug, warn};
+use windows::Win32::Foundation::{GlobalFree, HANDLE};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
@@ -84,23 +89,35 @@ impl FileClip {
         }
         // SAFETY: user32 纯查询，无所有权语义；返回 0 表示剪贴板正被别的进程占用，下一拍再看。
         let sequence = unsafe { GetClipboardSequenceNumber() };
-        if sequence == 0 || self.last_sequence.swap(sequence, Ordering::Relaxed) == sequence {
+        if sequence == 0 || self.last_sequence.load(Ordering::Relaxed) == sequence {
             return;
         }
 
-        let Some(paths) = read_drop_list() else {
-            return;
-        };
-        if paths.is_empty() {
-            return;
-        }
-        let files = copy_candidates(paths);
-        if files.is_empty() {
-            // 文本复制也走到这里（没有可转发的文件）：native 通路已经把文本格式报过了。
-            return;
+        let drop_list = read_drop_list();
+        let candidates = drop_list
+            .as_deref()
+            .map(|paths| copy_candidates(paths.to_vec()))
+            .unwrap_or_default();
+        match poll_action(
+            self.last_sequence.load(Ordering::Relaxed),
+            sequence,
+            drop_list.as_deref(),
+            candidates.len(),
+        ) {
+            // 序列号读不出来或没变化：无事可做。
+            PollAction::Nothing => return,
+            // 剪贴板被别的进程锁住：不推进序列号，下一拍重试。旧实现在这里先记下序列号
+            // 再读，读失败就把这次复制永远吞掉了——「本地 Ctrl+C 文件远端收不到」的根因。
+            PollAction::Retry => return,
+            // 读到了但没有任何可转发的文件（多半是纯文本复制）：记下即可。
+            PollAction::MarkSeen => {
+                self.last_sequence.store(sequence, Ordering::Relaxed);
+                return;
+            }
+            PollAction::Announce => self.last_sequence.store(sequence, Ordering::Relaxed),
         }
 
-        let (paths, descriptors): (Vec<PathBuf>, Vec<FileDescriptor>) = files
+        let (paths, descriptors): (Vec<PathBuf>, Vec<FileDescriptor>) = candidates
             .into_iter()
             .map(|file| (file.path, file.descriptor))
             .unzip();
@@ -157,6 +174,37 @@ impl FileClip {
         self.paths
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// [`poll_action`] 的结论：这一拍该干什么。
+#[derive(Debug, PartialEq, Eq)]
+enum PollAction {
+    /// 序列号读不出来或没有变化：什么都不做。
+    Nothing,
+    /// 剪贴板被别的进程锁住：序列号不推进，下一拍重试。
+    Retry,
+    /// 读到了清单但没有任何可转发的文件：推进序列号，不通告。
+    MarkSeen,
+    /// 有可转发的文件：推进序列号并向远端通告文件组。
+    Announce,
+}
+
+/// `FileClip::poll` 每一拍的判定，拆出来才能单测——「复制丢了」的根因就是
+/// 读失败也把序列号推进了，之后再没有变化可等。
+fn poll_action(
+    last_sequence: u32,
+    sequence: u32,
+    drop_list: Option<&[PathBuf]>,
+    candidates: usize,
+) -> PollAction {
+    if sequence == 0 || last_sequence == sequence {
+        return PollAction::Nothing;
+    }
+    match drop_list {
+        None => PollAction::Retry,
+        Some(_) if candidates == 0 => PollAction::MarkSeen,
+        Some(_) => PollAction::Announce,
     }
 }
 
@@ -258,6 +306,70 @@ const _: fn() = || {
     assert_send::<FileClipFactory>();
     assert_send::<FilePasteBackend>();
 };
+
+/// 把一批文件放进本地剪贴板（CF_HDROP）：屏幕拖拽落格后由界面调用，之后的通告与供数
+/// 完全走 [`FileClip::poll`] 的既有通路，再补一个 Ctrl+V 就等价于「本地复制 → 远端粘贴」。
+/// 写成功后内存归系统所有；下一次 Ctrl+C 自然覆盖它。
+///
+/// 不在单测里跑真剪贴板：那会动到用户机器上正在用的剪贴板内容。
+pub fn publish_files_to_clipboard(paths: &[PathBuf]) -> io::Result<()> {
+    if paths.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "文件清单为空"));
+    }
+    let payload = hdrop_payload(paths);
+    // SAFETY: Open/Empty/Set/Close 成对；Set 成功前内存归我们（失败路径 GlobalFree），
+    // 成功后所有权移交系统，绝不能再碰。写入发生在 GlobalLock 与 GlobalUnlock 之间。
+    unsafe {
+        OpenClipboard(None).map_err(clipboard_error)?;
+        let result = (|| -> io::Result<()> {
+            EmptyClipboard().map_err(clipboard_error)?;
+            let memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, payload.len())
+                .map_err(clipboard_error)?;
+            let locked = GlobalLock(memory);
+            if locked.is_null() {
+                let _ = GlobalFree(Some(memory));
+                return Err(io::Error::last_os_error());
+            }
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), locked.cast::<u8>(), payload.len());
+            GlobalUnlock(memory).map_err(clipboard_error)?;
+            match SetClipboardData(CF_HDROP, Some(HANDLE(memory.0))) {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    let _ = GlobalFree(Some(memory));
+                    Err(clipboard_error(error))
+                }
+            }
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// HDROP 的内存镜像：20 字节 DROPFILES 头 + 每条路径以 \0 结尾的 UTF-16 + 列表终止 \0。
+/// 手写布局而不是绑定的结构体：这段格式的权威是 Win32 文档，与 crates 版本无关。
+fn hdrop_payload(paths: &[PathBuf]) -> Vec<u8> {
+    let mut payload = [
+        20u32.to_le_bytes(), // dwOffset：文件表从第 20 字节开始
+        0i32.to_le_bytes(),  // pt.x
+        0i32.to_le_bytes(),  // pt.y
+        0i32.to_le_bytes(),  // fNC：屏幕坐标无关
+        1i32.to_le_bytes(),  // fWide：UTF-16 清单
+    ]
+    .concat();
+    for path in paths {
+        for unit in path.to_string_lossy().encode_utf16() {
+            payload.extend_from_slice(&unit.to_le_bytes());
+        }
+        payload.extend_from_slice(&0u16.to_le_bytes());
+    }
+    payload.extend_from_slice(&0u16.to_le_bytes()); // 多一个 \0 收尾整个列表
+    payload
+}
+
+/// Win32 错误 → io::Error：文案原样带出，界面上要能看懂是哪一步坏了。
+fn clipboard_error(error: windows::core::Error) -> io::Error {
+    io::Error::other(error.to_string())
+}
 
 /// 读剪贴板上的 CF_HDROP 文件路径清单。剪贴板被别人锁住时返回 `None`，下一拍重试。
 fn read_drop_list() -> Option<Vec<PathBuf>> {
@@ -516,5 +628,46 @@ mod tests {
         assert!(name_within_wire_limit(&"x".repeat(MAX_NAME_CHARS)));
         assert!(!name_within_wire_limit(&"x".repeat(MAX_NAME_CHARS + 1)));
         assert!(!name_within_wire_limit(""));
+    }
+
+    /// v0.8.0 的 bug：剪贴板打不开也把序列号推进了，之后再也等不到「变化」。
+    /// 现在读失败只重试，读到才记账——复制不会被静默吞掉。
+    #[test]
+    fn a_locked_clipboard_retries_instead_of_swallowing_the_copy() {
+        // 剪贴板被锁（drop_list 为 None）：不推进，下一拍重试。
+        assert_eq!(poll_action(41, 42, None, 0), PollAction::Retry);
+        // 重试成功后有文件：通告。
+        let files = [PathBuf::from("a.txt")];
+        assert_eq!(
+            poll_action(41, 42, Some(&files), 1),
+            PollAction::Announce,
+            "读到文件要通告"
+        );
+        // 纯文本复制（清单为空 / 文件全被过滤）：记下这一版，不通告。
+        assert_eq!(poll_action(41, 42, Some(&[]), 0), PollAction::MarkSeen);
+        assert_eq!(poll_action(41, 42, Some(&files), 0), PollAction::MarkSeen);
+        // 没有变化、或序列号读不出来：什么都不做。
+        assert_eq!(poll_action(42, 42, Some(&files), 1), PollAction::Nothing);
+        assert_eq!(poll_action(42, 0, None, 0), PollAction::Nothing);
+    }
+
+    #[test]
+    fn hdrop_payload_is_a_utf16_list_behind_a_20_byte_header() {
+        let paths = vec![PathBuf::from("a.txt"), PathBuf::from("报告.txt")];
+        let payload = hdrop_payload(&paths);
+        assert_eq!(&payload[0..4], &20u32.to_le_bytes(), "dwOffset");
+        assert_eq!(&payload[4..16], &[0u8; 12], "pt 与 fNC 都是 0");
+        assert_eq!(&payload[16..20], &1i32.to_le_bytes(), "fWide=1");
+        let units: Vec<u16> = payload[20..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let text = String::from_utf16(&units).expect("合法 UTF-16");
+        let mut parts = text.split('\0');
+        assert_eq!(parts.next(), Some("a.txt"));
+        assert_eq!(parts.next(), Some("报告.txt"));
+        assert_eq!(parts.next(), Some(""), "列表以多一个 \\0 收尾");
+        // 48 = 20 字节头 + (5 + 6 + 2) 个码元 × 2 字节；多一格就说明写重复了。
+        assert_eq!(payload.len(), 48, "整块内存不多不少");
     }
 }
