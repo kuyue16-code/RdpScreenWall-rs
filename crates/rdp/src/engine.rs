@@ -20,22 +20,29 @@ use crate::error::{SessionError, describe};
 use crate::frame::Frame;
 use crate::manager::{ConnectError, DisconnectOutcome, SessionManager};
 use crate::session::{self, SessionParams, SessionStatus, StatusUpdate};
+use crate::stats::StatsUpdate;
 
 pub type FrameReceiver = watch::Receiver<Option<Arc<Frame>>>;
 
-/// 状态通道的接收端。
+/// 广播通道的接收端：状态一条，指标一条。
 ///
 /// 界面每帧只想「把积压的取干」，而且不希望为此认识 tokio 的类型，所以把取空动作收在这里。
-pub struct StatusReceiver {
-    receiver: broadcast::Receiver<StatusUpdate>,
+pub struct UpdateReceiver<T> {
+    receiver: broadcast::Receiver<T>,
 }
 
-impl StatusReceiver {
-    /// 取走当前积压的全部状态变化；没有新状态时返回空列表。
+/// 状态变化的接收端。
+pub type StatusReceiver = UpdateReceiver<StatusUpdate>;
+
+/// 指标采样的接收端。
+pub type StatsReceiver = UpdateReceiver<StatsUpdate>;
+
+impl<T: Clone> UpdateReceiver<T> {
+    /// 取走当前积压的全部通知；没有新通知时返回空列表。
     ///
-    /// 落后（积压超过通道容量）时中间的状态已经被丢掉，接着收后面的就行——状态是幂等的，
-    /// 少看一次「连接中」不影响界面最后显示成什么。
-    pub fn drain(&mut self) -> Vec<StatusUpdate> {
+    /// 落后（积压超过通道容量）时中间的通知已经被丢掉，接着收后面的就行——状态和指标都是「最新一条
+    /// 说话」，少看一次「连接中」或少看一秒的数，不影响界面最后显示成什么。
+    pub fn drain(&mut self) -> Vec<T> {
         let mut updates = Vec::new();
         loop {
             match self.receiver.try_recv() {
@@ -53,6 +60,9 @@ impl StatusReceiver {
 /// 状态广播的容量：界面卡顿一时没取走，宁可丢最旧的状态也不让发送端失败。
 const STATUS_CHANNEL_CAPACITY: usize = 256;
 
+/// 指标广播的容量：一秒一台一条，20 台也有 10 秒余量。
+const STATS_CHANNEL_CAPACITY: usize = 256;
+
 #[derive(Default)]
 struct Registry {
     manager: SessionManager,
@@ -68,6 +78,7 @@ struct Registry {
 struct Supervisor {
     registry: Arc<Mutex<Registry>>,
     status_tx: broadcast::Sender<StatusUpdate>,
+    stats_tx: broadcast::Sender<StatsUpdate>,
 }
 
 impl Supervisor {
@@ -109,6 +120,7 @@ impl Supervisor {
                         command_rx,
                         frames_tx,
                         supervisor.status_tx.clone(),
+                        supervisor.stats_tx.clone(),
                     )),
                     Err(source) => protocol_failure(format!("无法启动会话运行时：{source}")),
                 };
@@ -168,9 +180,11 @@ impl Engine {
     /// 建好注册表与状态广播。启动失败只会发生在建线程时，那时会直接回报失败状态而不是返回错误。
     pub fn new() -> Self {
         let (status_tx, _) = broadcast::channel(STATUS_CHANNEL_CAPACITY);
+        let (stats_tx, _) = broadcast::channel(STATS_CHANNEL_CAPACITY);
         let supervisor = Supervisor {
             registry: Arc::new(Mutex::new(Registry::default())),
             status_tx,
+            stats_tx,
         };
         spawn_status_pump(&supervisor);
         Self { supervisor }
@@ -178,8 +192,15 @@ impl Engine {
 
     /// 订阅状态变化。界面启动时取一次，之后每帧 `drain()` 出所有未读更新。
     pub fn subscribe_status(&self) -> StatusReceiver {
-        StatusReceiver {
+        UpdateReceiver {
             receiver: self.supervisor.status_tx.subscribe(),
+        }
+    }
+
+    /// 订阅指标采样。与状态分开一条通道：状态要参与连接记账和失败弹窗，每秒灌一条数字会污染它。
+    pub fn subscribe_stats(&self) -> StatsReceiver {
+        UpdateReceiver {
+            receiver: self.supervisor.stats_tx.subscribe(),
         }
     }
 

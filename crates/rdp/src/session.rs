@@ -42,6 +42,7 @@ use crate::display;
 use crate::error::{self, FailureDetail, SessionError};
 use crate::frame::{Frame, FrameBuffer};
 use crate::input::{apply_keyboard, apply_pointer};
+use crate::stats::{self, Sampler, StatsUpdate, TcpProbe};
 
 /// 一次连接需要的参数。密码由界面解出后传入，本模块不负责凭据存储。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,12 +90,15 @@ type BoxedStream = Box<dyn AsyncReadWrite + Unpin + Send + Sync>;
 type Reader = TokioFramed<tokio::io::ReadHalf<BoxedStream>>;
 type Writer = TokioFramed<tokio::io::WriteHalf<BoxedStream>>;
 
-/// 跑一路会话直到结束，返回最终状态。中间的「连接中 / 已连接」通过 `status` 广播。
+/// 跑一路会话直到结束，返回最终状态。中间的「连接中 / 已连接」通过 `status` 广播，每秒的延迟、
+/// 帧率与带宽通过 `stats` 广播。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     params: SessionParams,
     mut commands: mpsc::Receiver<SessionCommand>,
     frames: watch::Sender<Option<Arc<Frame>>>,
     status: broadcast::Sender<StatusUpdate>,
+    stats: broadcast::Sender<StatsUpdate>,
 ) -> SessionStatus {
     let host_id = params.host_id.clone();
     report(&status, &host_id, SessionStatus::Connecting);
@@ -109,17 +113,24 @@ pub(crate) async fn run(
             warn!(host = %params.host, code = detail.code, "连接失败");
             SessionStatus::Failed(detail)
         }
-        Ok((result, framed)) => {
-            let (reader, writer) = split_tokio_framed(framed);
+        Ok(connected) => {
+            let (reader, writer) = split_tokio_framed(connected.framed);
+            let sampler = Sampler::new(
+                host_id.clone(),
+                stats,
+                connected.probe,
+                std::time::Instant::now(),
+            );
             let outcome = active_session(
                 params,
-                result,
+                connected.result,
                 reader,
                 writer,
                 &mut commands,
                 &frames,
                 &status,
                 &mut clipboard,
+                sampler,
             )
             .await;
             match &outcome {
@@ -159,15 +170,25 @@ impl ironrdp_tokio::NetworkClient for NoopNetworkClient {
 trait AsyncReadWrite: AsyncRead + AsyncWrite {}
 impl<T> AsyncReadWrite for T where T: AsyncRead + AsyncWrite {}
 
+/// 连接成功后交给活动阶段的三样东西：协议结果、升级后的帧通道、这条连接的计量入口。
+struct Connected {
+    result: ConnectionResult,
+    framed: TokioFramed<BoxedStream>,
+    /// 复制出来的连接句柄；复制不到时这一路只剩帧率可看。
+    probe: Option<TcpProbe>,
+}
+
 /// TCP → TLS →（NLA）→ 连接序列。返回活动阶段需要的结果与升级后的帧通道。
 async fn connect(
     params: &SessionParams,
     clipboard: Option<&clipboard::SessionClipboard>,
-) -> Result<(ConnectionResult, TokioFramed<BoxedStream>), Box<dyn Error + Send + Sync>> {
+) -> Result<Connected, Box<dyn Error + Send + Sync>> {
     let stream = TcpStream::connect((params.host.as_str(), params.port)).await?;
     let client_addr = stream.local_addr()?;
     debug!(local = %client_addr, target = %format!("{}:{}", params.host, params.port), "开始连接");
 
+    // 句柄要趁流还没被帧通道接管时复制：之后每秒的延迟与带宽都从它问系统要。
+    let probe = TcpProbe::clone_from(&stream);
     let mut framed = TokioFramed::new(stream);
     let mut connector = ClientConnector::new(connector_config(params), client_addr);
     connector.attach_static_channel(DrdynvcClient::new().with_dynamic_channel(
@@ -212,7 +233,11 @@ async fn connect(
     )
     .await?;
 
-    Ok((result, upgraded_framed))
+    Ok(Connected {
+        result,
+        framed: upgraded_framed,
+        probe,
+    })
 }
 
 fn connector_config(params: &SessionParams) -> ironrdp::connector::Config {
@@ -268,6 +293,7 @@ async fn active_session(
     frames: &watch::Sender<Option<Arc<Frame>>>,
     status: &broadcast::Sender<StatusUpdate>,
     clipboard: &mut Option<clipboard::SessionClipboard>,
+    mut sampler: Sampler,
 ) -> SessionStatus {
     let host_id = params.host_id.clone();
     let desktop_size = result.desktop_size;
@@ -300,6 +326,8 @@ async fn active_session(
     // 剪贴板后端的事件挂在隐藏窗口的子类化过程里，本线程不取消息它就永远收不到；锁超时清理慢一些没关系。
     let mut clipboard_pump = interval(clipboard::MESSAGE_PUMP_INTERVAL);
     let mut clipboard_cleanup = interval(clipboard::TIMEOUT_CLEANUP_INTERVAL);
+    // 每秒结算一次延迟、帧率与带宽。空闲的连接也要报：界面靠它把「延迟 12ms」维持在屏上。
+    let mut stats_tick = interval(stats::STATS_INTERVAL);
 
     loop {
         let outputs = tokio::select! {
@@ -373,6 +401,11 @@ async fn active_session(
             }
 
             _ = clipboard_cleanup.tick() => clipboard::drive_timeouts(&mut stage),
+
+            _ = stats_tick.tick() => {
+                sampler.publish(std::time::Instant::now());
+                Vec::new()
+            }
         };
 
         if let Err(source) = write_all(&mut writer, &outputs).await {
@@ -385,6 +418,7 @@ async fn active_session(
                 ActiveStageOutput::GraphicsUpdate(_) => {
                     match buffer.replace(image.width(), image.height(), image.data()) {
                         Ok(()) => {
+                            sampler.count_frame();
                             let _ = frames.send(buffer.snapshot());
                         }
                         Err(source) => warn!(error = %source, "帧尺寸与画面不符，丢弃该帧"),

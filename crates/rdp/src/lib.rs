@@ -6,8 +6,10 @@ pub mod frame;
 pub mod input;
 pub mod manager;
 pub mod session;
+pub mod stats;
 
 mod clipboard;
 
-pub use engine::{Engine, FrameReceiver, StatusReceiver};
+pub use engine::{Engine, FrameReceiver, StatsReceiver, StatusReceiver, UpdateReceiver};
 pub use session::{SessionParams, SessionStatus, StatusUpdate};
+pub use stats::{SessionStats, StatsUpdate};
