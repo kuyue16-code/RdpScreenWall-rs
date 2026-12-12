@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use rdp_wall_rdp::command::SessionCommand;
 use rdp_wall_rdp::frame::Frame;
 use rdp_wall_rdp::input::{PointerButton, PointerEvent};
+use rdp_wall_rdp::quality::{QualityChoice, QualityLevel};
 use rdp_wall_rdp::{Engine, FrameReceiver, SessionParams, SessionStatus, StatusReceiver};
 
 const HELP: &str = "\
@@ -25,6 +26,10 @@ const HELP: &str = "\
   cargo run --release -p rdp_wall_rdp --example probe_connect -- --host <IP>
         [--port 3389] [-u administrator] [-p \"\"] [-W 1280] [-H 1024]
         [--seconds 6] [--resize 1024x768] [-o <输出.bmp>]
+        [--quality 流畅|高清|超清|原画|自动] [--no-compression]
+
+  --quality         连接时请求的画质档位，默认「自动」（按往返延迟选）。
+  --no-compression  不向服务端协商线路压缩，用来对照压缩前后的带宽与画面。
 ";
 
 fn main() -> anyhow::Result<()> {
@@ -42,6 +47,8 @@ fn main() -> anyhow::Result<()> {
     let mut seconds = 6u64;
     let mut resize: Option<(u16, u16)> = None;
     let mut output = String::from("probe-out.bmp");
+    let mut quality = QualityChoice::Auto;
+    let mut compression = true;
 
     while let Some(arg) = args.next() {
         let mut take = || args.next().ok_or_else(|| anyhow::anyhow!("{arg} 缺少参数"));
@@ -57,6 +64,19 @@ fn main() -> anyhow::Result<()> {
             "-W" => width = take()?.parse()?,
             "-H" => height = take()?.parse()?,
             "--seconds" => seconds = take()?.parse()?,
+            "--quality" => {
+                quality = match take()?.as_str() {
+                    "流畅" => QualityChoice::Fixed(QualityLevel::Smooth),
+                    "高清" => QualityChoice::Fixed(QualityLevel::High),
+                    "超清" => QualityChoice::Fixed(QualityLevel::Ultra),
+                    "原画" => QualityChoice::Fixed(QualityLevel::Original),
+                    "自动" => QualityChoice::Auto,
+                    other => {
+                        anyhow::bail!("画质只能是 流畅、高清、超清、原画、自动，收到 {other:?}")
+                    }
+                };
+            }
+            "--no-compression" => compression = false,
             "--resize" => {
                 let text = take()?;
                 let (w, h) = text
@@ -90,6 +110,9 @@ fn main() -> anyhow::Result<()> {
         width,
         height,
         accept_invalid_certificate: true,
+        quality,
+        compression,
+        ..SessionParams::default()
     })?;
 
     let mut latest = None;
@@ -105,14 +128,21 @@ fn main() -> anyhow::Result<()> {
     let first = latest
         .clone()
         .ok_or_else(|| anyhow::anyhow!("一帧都没收到，界面还没画出来"))?;
-    println!(
-        "收到画面 {}×{}（帧号 {}）",
-        first.width, first.height, first.seq
-    );
+    let (first_width, first_height) = {
+        let picture = first.picture();
+        println!(
+            "收到画面 {}×{}（帧号 {}，本帧变化区域 {:?}）",
+            picture.size().0,
+            picture.size().1,
+            picture.seq(),
+            picture.dirty()
+        );
+        picture.size()
+    };
 
     // 点击：走一遍输入编码与 fast-path 发送，画面有反应就说明这条路通了。
-    let center_x = first.width / 2;
-    let center_y = first.height / 2;
+    let center_x = first_width / 2;
+    let center_y = first_height / 2;
     for command in [
         SessionCommand::Pointer(PointerEvent::Moved {
             x: center_x,
@@ -157,16 +187,22 @@ fn main() -> anyhow::Result<()> {
     }
 
     let frame = latest.ok_or_else(|| anyhow::anyhow!("没有可保存的画面"))?;
+    // 帧缓冲由会话线程改写：在锁内把整幅画面抄出来，然后立刻放开锁。
+    let (width, height, pixels) = {
+        let picture = frame.picture();
+        (
+            picture.size().0,
+            picture.size().1,
+            picture.pixels().to_vec(),
+        )
+    };
     write_bmp(
         Path::new(&output),
-        u32::from(frame.width),
-        u32::from(frame.height),
-        &frame.pixels,
+        u32::from(width),
+        u32::from(height),
+        &pixels,
     )?;
-    println!(
-        "已保存 {output}（最终画面 {}×{}）",
-        frame.width, frame.height
-    );
+    println!("已保存 {output}（最终画面 {width}×{height}）");
 
     engine.disconnect("probe");
     std::thread::sleep(Duration::from_millis(500));

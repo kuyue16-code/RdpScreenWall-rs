@@ -1,4 +1,5 @@
 use eframe::egui;
+use eframe::egui_wgpu::wgpu;
 use rdp_wall_core::model::{AppData, RdpProfile};
 use rdp_wall_core::store::{self, Store};
 use rdp_wall_rdp::SessionStatus;
@@ -49,6 +50,26 @@ pub struct App {
     pub keys_on_remote: bool,
     /// 拖拽文件落格后的「代发 Ctrl+V」：（目标主机，到点时刻）。到点由 `fire_due_drop_paste` 处理。
     pub drop_paste: Option<(String, std::time::Instant)>,
+    /// 本次运行用的是硬件加速还是软件渲染、哪个适配器；设置窗口里如实显示，开关有没有生效一看便知。
+    pub rendering: Option<String>,
+}
+
+/// 本次运行的渲染方式，写成一句话。适配器的设备类型是 CPU 时就是软件渲染。
+pub fn rendering_text(adapter: &wgpu::AdapterInfo) -> String {
+    let way = if adapter.device_type == wgpu::DeviceType::Cpu {
+        "软件渲染"
+    } else {
+        "硬件加速"
+    };
+    let backend = match adapter.backend {
+        wgpu::Backend::Dx12 => "DirectX 12",
+        wgpu::Backend::Vulkan => "Vulkan",
+        wgpu::Backend::Gl => "OpenGL",
+        wgpu::Backend::Metal => "Metal",
+        wgpu::Backend::BrowserWebGpu => "WebGPU",
+        wgpu::Backend::Noop => "无",
+    };
+    format!("{way}：{}（{backend}）", adapter.name.trim())
 }
 
 impl App {
@@ -68,12 +89,17 @@ impl App {
             bulk_dialog: None,
             dirty: false,
             focus: FocusState::default(),
-            live: Live::new(),
+            // 把「请求重绘」登记进引擎：会话线程每发布一帧画面就调用它，画面一到就能上屏。
+            live: Live::new(&cc.egui_ctx),
             failure: None,
             pointer_on: None,
             settings_open: false,
             keys_on_remote: false,
             drop_paste: None,
+            rendering: cc
+                .wgpu_render_state
+                .as_ref()
+                .map(|state| rendering_text(&state.adapter.get_info())),
         };
         if app.data.settings.auto_connect_on_startup {
             app.connect_all();
@@ -121,8 +147,8 @@ impl App {
             return;
         };
         let name = profile.display_name();
-        let accept = self.data.settings.accept_certificate_warnings;
-        self.status = match self.live.connect(&profile, accept) {
+        let settings = self.data.settings.clone();
+        self.status = match self.live.connect(&profile, &settings) {
             Ok(()) => format!("正在连接「{name}」"),
             Err(error) => format!("「{name}」：{error}"),
         };
@@ -139,7 +165,7 @@ impl App {
 
     /// 连接列表里的全部主机。引擎按队列逐台发起，不会一口气把网络和目标机打满。
     pub fn connect_all(&mut self) {
-        let accept = self.data.settings.accept_certificate_warnings;
+        let settings = self.data.settings.clone();
         let profiles = self.data.profiles.clone();
         let mut requested = 0usize;
         let mut skipped = 0usize;
@@ -147,7 +173,7 @@ impl App {
             if profile.host.trim().is_empty() {
                 continue;
             }
-            match self.live.connect(profile, accept) {
+            match self.live.connect(profile, &settings) {
                 Ok(()) => requested += 1,
                 Err(_) => skipped += 1,
             }
@@ -543,7 +569,55 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui_wgpu::wgpu::{AdapterInfo, Backend, DeviceType};
+
     use super::*;
+
+    fn adapter(name: &str, device_type: DeviceType, backend: Backend) -> AdapterInfo {
+        AdapterInfo {
+            name: name.to_owned(),
+            vendor: 0,
+            device: 0,
+            device_type,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: None,
+            limit_bucket: None,
+        }
+    }
+
+    /// 设置里那句话要让使用者分得清「本次运行到底用没用显卡」：软件渲染器和显卡各是一种说法。
+    #[test]
+    fn the_rendering_line_names_the_adapter_and_whether_it_is_software() {
+        assert_eq!(
+            rendering_text(&adapter(
+                "Microsoft Basic Render Driver",
+                DeviceType::Cpu,
+                Backend::Dx12
+            )),
+            "软件渲染：Microsoft Basic Render Driver（DirectX 12）"
+        );
+        assert_eq!(
+            rendering_text(&adapter(
+                " NVIDIA GeForce RTX 3060 ",
+                DeviceType::DiscreteGpu,
+                Backend::Vulkan
+            )),
+            "硬件加速：NVIDIA GeForce RTX 3060（Vulkan）"
+        );
+        assert_eq!(
+            rendering_text(&adapter(
+                "Intel(R) UHD Graphics 630",
+                DeviceType::IntegratedGpu,
+                Backend::Dx12
+            )),
+            "硬件加速：Intel(R) UHD Graphics 630（DirectX 12）"
+        );
+    }
 
     fn key(wanted: egui::Key, ctrl: bool, shift: bool, alt: bool, repeat: bool) -> egui::Event {
         egui::Event::Key {

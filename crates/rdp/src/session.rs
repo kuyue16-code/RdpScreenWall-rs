@@ -5,25 +5,47 @@
 //! 让「服务端来包」与「UI 指令」平等竞争：鼠标动一下就得立刻发出去，不能排在一次读后面。帧走
 //! `watch` 通道，界面跟不上时自动丢中间帧，只保留最新一张。
 //!
-//! 协议侧的参考实现是 ironrdp 自带的 ironrdp-client；这里按屏幕墙的需要做了三点取舍：帧只发最新
-//! 一张、指令在下发前先合并鼠标移动、断开时直接结束任务而不是等 ShutdownDenied。
+//! 协议侧的参考实现是 ironrdp 自带的 ironrdp-client；这里按屏幕墙的需要做了取舍：指令在下发前
+//! 先合并鼠标移动、断开时直接结束任务而不是等 ShutdownDenied。
+//!
+//! 线路与画面（设置里的「画质」「画面刷新率」在这里落地）：
+//!
+//! - **线路压缩**：向服务端协商 MPPC 压缩，画面数据在协议层先压再发，与参考实现的默认值一致。
+//! - **画质**：颜色深度与桌面特效在连接时按档位谈定，见 `quality`。
+//! - **只搬变化区域**：协议库每处理一包都会报告改写了画面上哪块区域。这里只把那块区域抄进
+//!   帧缓冲（`frame`），界面也只重传那一块。
+//! - **刷新上限**：设置里有上限时，上限之内的那一帧压到下一拍再发，期间的几帧并成最后一帧
+//!   （`pacing`）。服务端发完一帧会等客户端的「帧确认」；确认跟着那一帧一起压着，服务端就
+//!   不会越过客户端的处理速度——这是 RDP 里客户端能让服务端少发画面的唯一手段。
+//! - **叫醒界面**：每发布一帧都调用一次 `Hooks::wake`。
 
 use std::error::Error;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ironrdp::connector::connection_activation::{
     ConnectionActivationFactory, ConnectionActivationState,
 };
 use ironrdp::connector::general_err as connector_err;
-use ironrdp::connector::{ClientConnector, ConnectionResult, ConnectorResult, ServerName};
-use ironrdp::core::WriteBuf;
+use ironrdp::connector::{
+    BitmapConfig, ClientConnector, ConnectionResult, ConnectorResult, ServerName,
+};
+use ironrdp::core::{WriteBuf, decode};
 use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::input::Database;
+use ironrdp::pdu::Action;
 use ironrdp::pdu::gcc::KeyboardType;
+use ironrdp::pdu::geometry::InclusiveRectangle;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
-use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp::pdu::mcs::McsMessage;
+use ironrdp::pdu::rdp::capability_sets::{self, MajorPlatformType};
+use ironrdp::pdu::rdp::client_info::CompressionType;
+use ironrdp::pdu::rdp::headers::{
+    ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu,
+};
+use ironrdp::pdu::x224::X224;
 use ironrdp::session::custom_err;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{
@@ -39,10 +61,13 @@ use tracing::{debug, warn};
 use crate::clipboard;
 use crate::command::{SessionCommand, coalesce};
 use crate::display;
+use crate::engine::Wake;
 use crate::error::{self, FailureDetail, SessionError};
-use crate::frame::{Frame, FrameBuffer};
+use crate::frame::{self, Dirty, Frame, FrameBuffer};
 use crate::input::{apply_keyboard, apply_pointer};
-use crate::stats::{self, Sampler, StatsUpdate, TcpProbe};
+use crate::pacing::{Due, Refresh};
+use crate::quality::{PictureProfile, QualityChoice, QualityLevel};
+use crate::stats::{self, LinkSetup, Sampler, StatsUpdate};
 
 /// 一次连接需要的参数。密码由界面解出后传入，本模块不负责凭据存储。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +83,33 @@ pub struct SessionParams {
     pub height: u16,
     /// 对应设置里的「自动接受证书警告」。
     pub accept_invalid_certificate: bool,
+    /// 画质档位；「自动」在连接时按往返延迟选，见 [`QualityChoice::resolve`]。
+    pub quality: QualityChoice,
+    /// 主机属性里另设的颜色深度上限（位）。比档位的色深低时以它为准。
+    pub color_depth_cap: u16,
+    /// 画面刷新上限与是否固定帧率。
+    pub refresh: Refresh,
+    /// 是否向服务端协商线路压缩。
+    pub compression: bool,
+}
+
+impl Default for SessionParams {
+    fn default() -> Self {
+        Self {
+            host_id: String::new(),
+            host: String::new(),
+            port: 3389,
+            username: String::new(),
+            password: String::new(),
+            width: 1920,
+            height: 1080,
+            accept_invalid_certificate: false,
+            quality: QualityChoice::Auto,
+            color_depth_cap: 32,
+            refresh: Refresh::Auto,
+            compression: true,
+        }
+    }
 }
 
 /// 会话状态，界面据此画状态点、状态栏和失败详情。
@@ -90,24 +142,109 @@ type BoxedStream = Box<dyn AsyncReadWrite + Unpin + Send + Sync>;
 type Reader = TokioFramed<tokio::io::ReadHalf<BoxedStream>>;
 type Writer = TokioFramed<tokio::io::WriteHalf<BoxedStream>>;
 
+/// 会话线程在协议之外要用到的东西。
+#[derive(Clone)]
+pub(crate) struct Hooks {
+    /// 一帧画面发布之后的回调：叫醒界面线程。
+    wake: Option<Wake>,
+    /// 固定帧率节拍共用时间轴的起点。所有会话用同一个，出帧才会落在同一批节拍上。
+    clock_origin: Instant,
+}
+
+impl Hooks {
+    pub(crate) fn new(wake: Wake) -> Self {
+        Self {
+            wake: Some(wake),
+            clock_origin: Instant::now(),
+        }
+    }
+
+    /// 不叫醒任何人的那一套：自己轮询帧通道的程序（探针示例）用。
+    pub(crate) fn without_wake() -> Self {
+        Self {
+            wake: None,
+            clock_origin: Instant::now(),
+        }
+    }
+
+    fn wake(&self) {
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+    }
+}
+
 /// 跑一路会话直到结束，返回最终状态。中间的「连接中 / 已连接」通过 `status` 广播，每秒的延迟、
 /// 帧率与带宽通过 `stats` 广播。
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     params: SessionParams,
-    mut commands: mpsc::Receiver<SessionCommand>,
+    commands: mpsc::Receiver<SessionCommand>,
     frames: watch::Sender<Option<Arc<Frame>>>,
     status: broadcast::Sender<StatusUpdate>,
     stats: broadcast::Sender<StatsUpdate>,
+    hooks: Hooks,
 ) -> SessionStatus {
     let host_id = params.host_id.clone();
-    report(&status, &host_id, SessionStatus::Connecting);
+    let mut params = params;
+    // 命令接收端跨重试保留：界面握着的发送端不变，重连那一次照常能收到断开等指令。
+    let mut commands = commands;
+    loop {
+        report(&status, &host_id, SessionStatus::Connecting);
 
-    // 本机剪贴板监听住在它自己的线程上（见 clipboard::SessionClipboard::new），这里只留下
-    // 收消息的一端与后端工厂。
-    let mut clipboard = clipboard::SessionClipboard::new();
+        // 本机剪贴板监听住在它自己的线程上（见 clipboard::SessionClipboard::new），这里只留下
+        // 收消息的一端与后端工厂。每次连接各建一个，重连时旧的那个随这一轮一起收摊。
+        let mut clipboard = clipboard::SessionClipboard::new();
+        let outcome = attempt(
+            &params,
+            &mut commands,
+            &frames,
+            &status,
+            &stats,
+            &hooks,
+            &mut clipboard,
+        )
+        .await;
 
-    match connect(&params, clipboard.as_ref()).await {
+        if should_retry_without_compression(&params, &outcome) {
+            // 线路压缩是这次新开的，个别服务端发来的慢速路径压缩数据协议库还解不了，连接后
+            // 会报协议错误。这时不压缩再连一次——和原来一样能连上。界面的指标提示里能看到
+            // 这一路的压缩已被关掉。
+            warn!(host_id = %host_id, "协商线路压缩后出现协议错误，改为不压缩重连一次");
+            params.compression = false;
+            continue;
+        }
+        match &outcome {
+            SessionStatus::Failed(detail) => {
+                warn!(host_id = %host_id, code = detail.code, "会话结束于错误")
+            }
+            other => debug!(host_id = %host_id, ?other, "会话结束"),
+        }
+        return outcome;
+    }
+}
+
+/// 会话以 `outcome` 告终：要不要关掉线路压缩再连一次？
+///
+/// 只在「开了压缩」且「败在协议上」时重连，而且最多一次（重连时压缩已关）。网络、证书、
+/// 账号一类的问题与压缩无关，照原样报给使用者。
+fn should_retry_without_compression(params: &SessionParams, outcome: &SessionStatus) -> bool {
+    params.compression
+        && matches!(outcome, SessionStatus::Failed(detail) if detail.code == error::PROTOCOL_FAILED)
+}
+
+/// 连一次，并把会话跑到结束。
+#[allow(clippy::too_many_arguments)]
+async fn attempt(
+    params: &SessionParams,
+    commands: &mut mpsc::Receiver<SessionCommand>,
+    frames: &watch::Sender<Option<Arc<Frame>>>,
+    status: &broadcast::Sender<StatusUpdate>,
+    stats: &broadcast::Sender<StatsUpdate>,
+    hooks: &Hooks,
+    clipboard: &mut Option<clipboard::SessionClipboard>,
+) -> SessionStatus {
+    let stats = stats.clone();
+    match connect(params, clipboard.as_ref()).await {
         Err(source) => {
             let detail =
                 error::describe(&error::classify(&params.host, params.port, source.as_ref()));
@@ -117,30 +254,29 @@ pub(crate) async fn run(
         Ok(connected) => {
             let (reader, writer) = split_tokio_framed(connected.framed);
             let sampler = Sampler::new(
-                host_id.clone(),
+                params.host_id.clone(),
                 stats,
                 connected.probe,
-                std::time::Instant::now(),
+                Instant::now(),
+                LinkSetup {
+                    quality: connected.level.label(),
+                    color_depth: u8::try_from(connected.profile.color_depth).unwrap_or(u8::MAX),
+                    compression: params.compression,
+                },
             );
-            let outcome = active_session(
+            active_session(
                 params,
                 connected.result,
                 reader,
                 writer,
-                &mut commands,
-                &frames,
-                &status,
-                &mut clipboard,
+                commands,
+                frames,
+                status,
+                clipboard,
                 sampler,
+                hooks,
             )
-            .await;
-            match &outcome {
-                SessionStatus::Failed(detail) => {
-                    warn!(host_id = %host_id, code = detail.code, "会话结束于错误")
-                }
-                other => debug!(host_id = %host_id, ?other, "会话结束"),
-            }
-            outcome
+            .await
         }
     }
 }
@@ -171,12 +307,15 @@ impl ironrdp_tokio::NetworkClient for NoopNetworkClient {
 trait AsyncReadWrite: AsyncRead + AsyncWrite {}
 impl<T> AsyncReadWrite for T where T: AsyncRead + AsyncWrite {}
 
-/// 连接成功后交给活动阶段的三样东西：协议结果、升级后的帧通道、这条连接的计量入口。
+/// 连接成功后交给活动阶段的东西：协议结果、升级后的帧通道、这一连接的计量入口，以及这次
+/// 实际谈定的画质。
 struct Connected {
     result: ConnectionResult,
     framed: TokioFramed<BoxedStream>,
     /// 复制出来的连接句柄；复制不到时这一路只剩帧率可看。
-    probe: Option<TcpProbe>,
+    probe: Option<stats::TcpProbe>,
+    level: QualityLevel,
+    profile: PictureProfile,
 }
 
 /// TCP → TLS →（NLA）→ 连接序列。返回活动阶段需要的结果与升级后的帧通道。
@@ -184,14 +323,18 @@ async fn connect(
     params: &SessionParams,
     clipboard: Option<&clipboard::SessionClipboard>,
 ) -> Result<Connected, Box<dyn Error + Send + Sync>> {
-    let stream = TcpStream::connect((params.host.as_str(), params.port)).await?;
+    let (stream, handshake) = open_socket(&params.host, params.port).await?;
     let client_addr = stream.local_addr()?;
     debug!(local = %client_addr, target = %format!("{}:{}", params.host, params.port), "开始连接");
 
     // 句柄要趁流还没被帧通道接管时复制：之后每秒的延迟与带宽都从它问系统要。
-    let probe = TcpProbe::clone_from(&stream);
+    let probe = stats::TcpProbe::clone_from(&stream);
     let mut framed = TokioFramed::new(stream);
-    let mut connector = ClientConnector::new(connector_config(params), client_addr);
+
+    // 「自动」画质看的就是刚才那次 TCP 握手的往返延迟。
+    let level = params.quality.resolve(Some(handshake));
+    let profile = level.profile(params.color_depth_cap);
+    let mut connector = ClientConnector::new(connector_config(params, profile), client_addr);
     connector.attach_static_channel(DrdynvcClient::new().with_dynamic_channel(
         DisplayControlClient::new(|capabilities| {
             debug!(?capabilities, "服务端支持动态分辨率");
@@ -236,10 +379,40 @@ async fn connect(
         result,
         framed: upgraded_framed,
         probe,
+        level,
+        profile,
     })
 }
 
-fn connector_config(params: &SessionParams) -> ironrdp::connector::Config {
+/// 解析地址、建立 TCP 连接，量下握手花了多久，然后关掉 Nagle 算法。
+///
+/// 两件事都是为了少等：
+///
+/// - **计时**要准：先把名字解析成地址再开始计时，域名解析的快慢不是到目标机的往返延迟。
+/// - **Nagle**：系统默认会攒着小包不发，想凑成一个再发。远程桌面的上行几乎全是小包
+///   （鼠标移动、按键、帧确认），攒一下就是凭空多等的几十毫秒。各层网络库都没有替我们关它，
+///   所以这里显式关掉。
+async fn open_socket(host: &str, port: u16) -> std::io::Result<(TcpStream, Duration)> {
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    if addrs.is_empty() {
+        return Err(lookup_empty(host));
+    }
+    let started = Instant::now();
+    let stream = TcpStream::connect(addrs.as_slice()).await?;
+    let handshake = started.elapsed();
+    stream.set_nodelay(true)?;
+    Ok((stream, handshake))
+}
+
+/// 名字解析得通，却一个地址都没给。
+///
+/// 措辞里保留操作系统对「主机名不存在」的说法（`no such host`），错误分类据此把它归为名字
+/// 解析失败，而不是端口不通。
+fn lookup_empty(host: &str) -> std::io::Error {
+    std::io::Error::other(format!("no such host: {host}（没有解析出任何地址）"))
+}
+
+fn connector_config(params: &SessionParams, profile: PictureProfile) -> ironrdp::connector::Config {
     ironrdp::connector::Config {
         credentials: ironrdp::connector::Credentials::UsernamePassword {
             username: params.username.clone(),
@@ -259,7 +432,14 @@ fn connector_config(params: &SessionParams) -> ironrdp::connector::Config {
             width: params.width,
             height: params.height,
         },
-        bitmap: None,
+        // 颜色深度与「是否允许有损压缩」来自画质档位。编解码器的声明与不设置时相同：只声明
+        // 协议库能解的 RemoteFX。
+        bitmap: Some(BitmapConfig {
+            lossy_compression: profile.lossy,
+            color_depth: u32::from(profile.color_depth),
+            codecs: capability_sets::client_codecs_capabilities(&[])
+                .expect("空的编解码器名单一定合法"),
+        }),
         client_build: 0,
         client_name: "RDP 屏幕墙".to_owned(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
@@ -268,10 +448,13 @@ fn connector_config(params: &SessionParams) -> ironrdp::connector::Config {
         request_data: None,
         autologon: false,
         enable_audio_playback: false,
-        compression_type: None,
+        // 线路压缩：MPPC 64K，与参考实现的默认值一致——各家服务端都支持，解压时不跨包保留
+        // 状态。不开的话，画面数据按原始大小上网。
+        compression_type: params.compression.then_some(CompressionType::K64),
         pointer_software_rendering: true,
         multitransport_flags: None,
-        performance_flags: Default::default(),
+        // 桌面特效（墙纸、主题、动画……）随登录信息发给服务端，由画质档位决定。
+        performance_flags: profile.performance_flags,
         desktop_scale_factor: 0,
         hardware_id: None,
         license_cache: None,
@@ -281,10 +464,159 @@ fn connector_config(params: &SessionParams) -> ironrdp::connector::Config {
     }
 }
 
+/// 压着帧确认的那个响应，是不是真的只是一条帧确认。
+///
+/// 快速路径那一包的响应里只可能有帧确认——协议库只在收到帧结束标记时往响应里写东西。但
+/// 「压着不发」的前提是不能压错别的响应，所以照协议结构认一遍：认不出来的一律立刻发。
+fn is_frame_ack(frame: &[u8]) -> bool {
+    let Ok(message) = decode::<X224<McsMessage<'_>>>(frame) else {
+        return false;
+    };
+    let McsMessage::SendDataRequest(request) = message.0 else {
+        return false;
+    };
+    let Ok(header) = decode::<ShareControlHeader>(request.user_data.as_ref()) else {
+        return false;
+    };
+    matches!(
+        header.share_control_pdu,
+        ShareControlPdu::Data(ShareDataHeader {
+            share_data_pdu: ShareDataPdu::FrameAcknowledge(_),
+            ..
+        })
+    )
+}
+
+/// 把快速路径那一包的响应从输出里单独拿出来（如果它是一条帧确认）。
+///
+/// 返回的这段字节由调用方决定立刻发还是跟着画面一起压着；其余输出照常立刻写出。
+fn take_frame_ack(action: Action, outputs: &mut [ActiveStageOutput]) -> Option<Vec<u8>> {
+    if action != Action::FastPath {
+        return None;
+    }
+    match outputs.first_mut() {
+        Some(ActiveStageOutput::ResponseFrame(bytes)) if is_frame_ack(bytes) => {
+            let bytes = std::mem::take(bytes);
+            outputs[0] = ActiveStageOutput::ResponseFrame(Vec::new());
+            Some(bytes)
+        }
+        _ => None,
+    }
+}
+
+/// 画面发布与帧确认的节奏状态。
+#[derive(Debug)]
+struct FrameFlow {
+    refresh: Refresh,
+    /// 上一帧发布的时刻。
+    last_published: Option<Instant>,
+    /// 被压着的那一帧该发的时刻。
+    due: Option<Instant>,
+    /// 跟着被压住的帧确认，按到达的先后排着；那一帧发布时一起发出。
+    held_acks: Vec<Vec<u8>>,
+}
+
+impl FrameFlow {
+    fn new(refresh: Refresh) -> Self {
+        Self {
+            refresh,
+            last_published: None,
+            due: None,
+            held_acks: Vec::new(),
+        }
+    }
+
+    /// 一帧画面在 `now` 到达：这一帧该不该立刻发布。
+    ///
+    /// 不该的话记下到点的时刻。随这一帧来的帧确认由调用方一起压着——服务端收不到确认就不会
+    /// 把下一批画面发得比这里处理得快。
+    fn admit(&mut self, now: Instant, origin: Instant) -> bool {
+        match self.refresh.due(now, self.last_published, origin) {
+            Due::Now => true,
+            Due::At(at) => {
+                // 已经压着一帧时以更早的那个时刻为准。
+                self.due = Some(self.due.map_or(at, |pending| pending.min(at)));
+                false
+            }
+        }
+    }
+
+    fn is_holding(&self) -> bool {
+        self.due.is_some()
+    }
+
+    /// 随这一包到达的帧确认怎么走：返回它表示立刻发出，返回 `None` 表示跟着被压着的帧一起
+    /// 压着（或者这一包本来就没有确认）。
+    ///
+    /// 画面刚刚发布时确认立刻发；有画面正被压着时——不管这一包带来的是那一帧的后续改动、
+    /// 还是单独成包的帧结束标记——确认都留到那一帧发布时一起发。
+    fn route_ack(&mut self, publish_now: bool, ack: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        let ack = ack?;
+        if publish_now || !self.is_holding() {
+            Some(ack)
+        } else {
+            self.held_acks.push(ack);
+            None
+        }
+    }
+
+    /// 被压着的那一帧到点了。
+    fn take_due(&mut self) {
+        self.due = None;
+    }
+
+    fn published(&mut self, now: Instant) {
+        self.last_published = Some(now);
+    }
+
+    /// 画面换了尺寸：节奏从头算。压着的帧确认在这之前已经发出去了。
+    fn restart(&mut self) {
+        self.last_published = None;
+        self.due = None;
+    }
+}
+
+/// 把累计的变化同步进帧缓冲并通知界面，返回是否真的发出了一帧。
+///
+/// 只搬变化区域、只在有变化时才发：界面因此不必每帧重传整幅画面，也不会为没有改动的包
+/// 白重绘一次。
+fn publish_frame(
+    buffer: &mut FrameBuffer,
+    image: &DecodedImage,
+    frames: &watch::Sender<Option<Arc<Frame>>>,
+    sampler: &mut Sampler,
+    hooks: &Hooks,
+    now: Instant,
+) -> bool {
+    match buffer.publish(image.width(), image.height(), image.data(), now) {
+        Ok(Some(frame)) => {
+            sampler.count_frame();
+            let _ = frames.send(Some(frame));
+            hooks.wake();
+            true
+        }
+        Ok(None) => false,
+        Err(source) => {
+            warn!(error = %source, "帧尺寸与画面不符，丢弃该帧");
+            false
+        }
+    }
+}
+
+/// 协议库报告的一块区域（含右、下边界）换成本工程的说法（不含）。
+fn region_of(rect: &InclusiveRectangle) -> frame::Region {
+    frame::Region::new(
+        u32::from(rect.left),
+        u32::from(rect.top),
+        u32::from(rect.right) + 1,
+        u32::from(rect.bottom) + 1,
+    )
+}
+
 /// 活动阶段主循环。
 #[allow(clippy::too_many_arguments)]
 async fn active_session(
-    params: SessionParams,
+    params: &SessionParams,
     result: ConnectionResult,
     mut reader: Reader,
     mut writer: Writer,
@@ -293,6 +625,7 @@ async fn active_session(
     status: &broadcast::Sender<StatusUpdate>,
     clipboard: &mut Option<clipboard::SessionClipboard>,
     mut sampler: Sampler,
+    hooks: &Hooks,
 ) -> SessionStatus {
     let host_id = params.host_id.clone();
     let desktop_size = result.desktop_size;
@@ -300,18 +633,20 @@ async fn active_session(
     let mut buffer = FrameBuffer::new(desktop_size.width, desktop_size.height);
     let mut input = Database::new();
     let activation_factory = result.activation_factory;
-
+    // 协商出来的压缩类型（没谈成压缩时为 `None`）。重新激活时要按它重建解压器。
+    let compression = result.compression_type;
     let mut stage = ActiveStageBuilder {
         static_channels: result.static_channels,
         user_channel_id: result.user_channel_id,
         io_channel_id: result.io_channel_id,
         message_channel_id: result.message_channel_id,
         share_id: result.share_id,
-        compression_type: result.compression_type,
+        compression_type: compression,
         enable_server_pointer: result.enable_server_pointer,
         pointer_software_rendering: result.pointer_software_rendering,
     }
     .build();
+    let mut flow = FrameFlow::new(params.refresh);
 
     report(
         status,
@@ -327,9 +662,12 @@ async fn active_session(
     let mut clipboard_cleanup = interval(clipboard::TIMEOUT_CLEANUP_INTERVAL);
     // 每秒结算一次延迟、帧率与带宽。空闲的连接也要报：界面靠它把「延迟 12ms」维持在屏上。
     let mut stats_tick = interval(stats::STATS_INTERVAL);
+    // 被压着的画面到点时唤醒。平时不参与竞争（见下面 select 的条件），有画面被压着才计时。
+    let frame_timer = tokio::time::sleep(Duration::from_secs(3_600));
+    tokio::pin!(frame_timer);
 
     loop {
-        let outputs = tokio::select! {
+        let (outputs, ack, flush_held) = tokio::select! {
             frame = reader.read_pdu() => {
                 let (action, payload) = match frame {
                     Ok(read) => read,
@@ -338,15 +676,17 @@ async fn active_session(
                             reason: "与目标机的连接已中断".to_owned(),
                         });
                     }
-                    Err(source) => return failed_classified(&params, &source),
+                    Err(source) => return failed_classified(params, &source),
                 };
-                match stage.process(&mut image, action, &payload) {
+                let mut outputs = match stage.process(&mut image, action, &payload) {
                     Ok(outputs) => outputs,
                     Err(source) => {
                         warn!(error = %source, "处理服务端数据帧失败");
                         return failed(SessionError::Protocol { reason: source.to_string() });
                     }
-                }
+                };
+                let ack = take_frame_ack(action, &mut outputs);
+                (outputs, ack, false)
             }
 
             command = commands.recv() => {
@@ -384,61 +724,96 @@ async fn active_session(
                         }
                     }
                 }
-                outputs
+                (outputs, None, false)
             }
 
             message = clipboard::SessionClipboard::next_message(&mut *clipboard) => {
-                match (message, clipboard.as_ref()) {
+                let outputs = match (message, clipboard.as_ref()) {
                     (Some(message), Some(clipboard)) => clipboard.translate(&mut stage, message),
                     // 通道已经关闭：next_message 已把监听关掉，这里无事可做。
                     _ => Vec::new(),
-                }
+                };
+                (outputs, None, false)
             }
 
             _ = clipboard_announce.tick() => {
                 // 本机复制了文字、图片或文件（含往格子里拖文件），序列号一变就在这一拍通告远端。
-                match clipboard.as_ref() {
+                let outputs = match clipboard.as_ref() {
                     Some(clipboard) => clipboard.announce(&mut stage),
                     None => Vec::new(),
-                }
+                };
+                (outputs, None, false)
             }
 
-            _ = clipboard_cleanup.tick() => clipboard::drive_timeouts(&mut stage),
+            _ = clipboard_cleanup.tick() => {
+                (clipboard::drive_timeouts(&mut stage), None, false)
+            }
 
             _ = stats_tick.tick() => {
-                sampler.publish(std::time::Instant::now());
-                Vec::new()
+                sampler.publish(Instant::now());
+                // 攒了整整一秒还没等到下一帧的改动（协议库报「没有改动画面」的那种），这时发
+                // 出去：万一那一格真的变了，不能一直等下去。
+                if !flow.is_holding() && buffer.has_pending() {
+                    let now = Instant::now();
+                    publish_frame(&mut buffer, &image, frames, &mut sampler, hooks, now);
+                    flow.published(now);
+                }
+                (Vec::new(), None, false)
+            }
+
+            _ = &mut frame_timer, if flow.is_holding() => {
+                // 被刷新上限压着的那一帧到点了：发布，跟着压着的帧确认也在这一轮发出。
+                flow.take_due();
+                let now = Instant::now();
+                publish_frame(&mut buffer, &image, frames, &mut sampler, hooks, now);
+                flow.published(now);
+                (Vec::new(), None, true)
             }
         };
 
         if let Err(source) = write_all(&mut writer, &outputs).await {
-            return failed_classified(&params, source.as_ref());
+            return failed_classified(params, source.as_ref());
+        }
+        if flush_held {
+            if let Err(source) = flush_acks(&mut writer, &mut flow.held_acks).await {
+                return failed_classified(params, source.as_ref());
+            }
+        }
+
+        // 这一包改写了画面上哪些地方：几块区域的并集。
+        let mut dirty: Dirty = None;
+        for output in &outputs {
+            if let ActiveStageOutput::GraphicsUpdate(rect) = output {
+                frame::grow(&mut dirty, region_of(rect));
+            }
         }
 
         for output in outputs {
             match output {
                 ActiveStageOutput::ResponseFrame(_) => {}
-                ActiveStageOutput::GraphicsUpdate(_) => {
-                    match buffer.replace(image.width(), image.height(), image.data()) {
-                        Ok(()) => {
-                            sampler.count_frame();
-                            let _ = frames.send(buffer.snapshot());
-                        }
-                        Err(source) => warn!(error = %source, "帧尺寸与画面不符，丢弃该帧"),
-                    }
-                }
+                // 改动范围已经在上面收进 `dirty`，等这一轮的写出完成后统一处理。
+                ActiveStageOutput::GraphicsUpdate(_) => {}
                 ActiveStageOutput::DeactivateAll => {
                     debug!("收到 Deactivate All，执行重新激活");
+                    // 压着的帧确认先发出去：接下来的重新激活期间，服务端在等我们的
+                    // 「确认激活」，这条连接上不该夹着迟到的帧确认。
+                    if let Err(source) = flush_acks(&mut writer, &mut flow.held_acks).await {
+                        return failed_classified(params, source.as_ref());
+                    }
                     match reactivate(
                         &mut reader,
                         &mut writer,
                         &activation_factory,
                         &mut image,
                         &mut stage,
+                        compression,
                     )
                     .await
                     {
                         Ok((width, height)) => {
+                            // 画面是一张新的空白图，尺寸也可能变了：帧缓冲和节奏都从头来。
+                            buffer = FrameBuffer::new(width, height);
+                            flow.restart();
                             report(status, &host_id, SessionStatus::Connected { width, height })
                         }
                         Err(source) => {
@@ -457,6 +832,34 @@ async fn active_session(
                 }
                 ActiveStageOutput::MultitransportRequest(_) | ActiveStageOutput::AutoDetect(_) => {}
             }
+        }
+
+        if let Some(dirty) = dirty {
+            buffer.note_dirty(dirty);
+        }
+
+        // 有真正的画面变化才谈发布。只有帧结束标记的那种更新（协议库报「左上角 1×1」）不值得
+        // 惊动界面：记下，随下一帧或下一秒的指标节拍带出去。
+        let now = Instant::now();
+        let changed = dirty.is_some() && !buffer.pending_is_trivial();
+        let publish_now = changed && flow.admit(now, hooks.clock_origin);
+        if publish_now {
+            publish_frame(&mut buffer, &image, frames, &mut sampler, hooks, now);
+            flow.published(now);
+        } else if changed {
+            // 被刷新上限压着：到点由上面的定时器那一支发布。
+            frame_timer.as_mut().reset(tokio::time::Instant::from_std(
+                flow.due.expect("压着画面时一定记得到点时刻"),
+            ));
+        }
+
+        // 帧确认跟着它所属的那一帧走。那一帧立刻发布，确认立刻发；那一帧被压着，确认一起
+        // 压着——服务端收不到确认，就不会把画面发得比这里处理得快。帧结束标记单独成包时
+        // （这一包没有画面、只有确认）也是如此。
+        if let Some(ack) = flow.route_ack(publish_now, ack)
+            && let Err(source) = writer.write_all(&ack).await
+        {
+            return failed_classified(params, &source);
         }
     }
 }
@@ -539,13 +942,52 @@ async fn write_all(
     Ok(())
 }
 
+/// 把压着没发的帧确认按到达顺序发出去。
+///
+/// 一条都不丢：协议对「确认某一帧」是否顺带确认它前面的帧说法并不干脆，全部发出最稳——
+/// 最多也只是多几个字节。
+async fn flush_acks(
+    writer: &mut Writer,
+    held: &mut Vec<Vec<u8>>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    for ack in held.drain(..) {
+        writer.write_all(&ack).await?;
+    }
+    Ok(())
+}
+
+/// 协商出来的压缩类型换成解压器认的类型。会话库在连接建立时做同样的换算，但没有公开。
+fn bulk_compression(kind: CompressionType) -> ironrdp_bulk::CompressionType {
+    match kind {
+        CompressionType::K8 => ironrdp_bulk::CompressionType::Rdp4,
+        CompressionType::K64 => ironrdp_bulk::CompressionType::Rdp5,
+        CompressionType::Rdp6 => ironrdp_bulk::CompressionType::Rdp6,
+        CompressionType::Rdp61 => ironrdp_bulk::CompressionType::Rdp61,
+    }
+}
+
+/// 按协商结果建一个解压器。建不出来时返回 `None` 并记一条告警：之后服务端若发来压缩数据，
+/// 协议库会原样交给解码并报错，不会悄悄解错。
+fn decompressor(kind: Option<CompressionType>) -> Option<ironrdp_bulk::BulkCompressor> {
+    let kind = kind?;
+    match ironrdp_bulk::BulkCompressor::new(bulk_compression(kind)) {
+        Ok(decompressor) => Some(decompressor),
+        Err(source) => {
+            warn!(error = %source, ?kind, "重建线路解压器失败");
+            None
+        }
+    }
+}
+
 /// Deactivation-Reactivation Sequence：重新激活后桌面尺寸可能变了。
+#[allow(clippy::too_many_arguments)]
 async fn reactivate(
     reader: &mut Reader,
     writer: &mut Writer,
     factory: &ConnectionActivationFactory,
     image: &mut DecodedImage,
     stage: &mut ActiveStage,
+    compression: Option<CompressionType>,
 ) -> Result<(u16, u16), Box<dyn Error + Send + Sync>> {
     let mut activation = factory.create();
     let mut buf = WriteBuf::new();
@@ -568,6 +1010,8 @@ async fn reactivate(
         {
             *image =
                 DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
+            // 快速路径处理器是新建的，解压器不会自己跟过来，要按协商结果再建一个。参考实现在
+            // 这里漏了这一步：改一次分辨率之后，服务端发来的压缩数据就没人解了。
             stage.set_fastpath_processor(
                 ironrdp::session::fast_path::ProcessorBuilder {
                     io_channel_id: activation.io_channel_id(),
@@ -575,7 +1019,7 @@ async fn reactivate(
                     share_id,
                     enable_server_pointer,
                     pointer_software_rendering,
-                    bulk_decompressor: None,
+                    bulk_decompressor: decompressor(compression),
                 }
                 .build(),
             );
@@ -583,5 +1027,423 @@ async fn reactivate(
             stage.set_enable_server_pointer(enable_server_pointer);
             return Ok((desktop_size.width, desktop_size.height));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironrdp::pdu::codecs::rfx::FrameAcknowledgePdu;
+
+    use super::*;
+
+    fn config_for(level: QualityLevel, compression: bool) -> ironrdp::connector::Config {
+        let params = SessionParams {
+            quality: QualityChoice::Fixed(level),
+            compression,
+            ..SessionParams::default()
+        };
+        connector_config(&params, level.profile(32))
+    }
+
+    #[test]
+    fn the_connector_config_follows_the_picture_profile() {
+        let smooth = config_for(QualityLevel::Smooth, true);
+        let bitmap = smooth.bitmap.as_ref().expect("画质档位总会给出位图配置");
+        assert_eq!(bitmap.color_depth, 16);
+        assert!(bitmap.lossy_compression, "流畅允许有损压缩");
+        assert_eq!(smooth.compression_type, Some(CompressionType::K64));
+
+        let high = config_for(QualityLevel::High, true);
+        assert_eq!(
+            high.bitmap.as_ref().map(|bitmap| bitmap.color_depth),
+            Some(24)
+        );
+        assert!(!high.bitmap.expect("有位图配置").lossy_compression);
+
+        let original = config_for(QualityLevel::Original, false);
+        let bitmap = original.bitmap.as_ref().expect("有位图配置");
+        assert_eq!(bitmap.color_depth, 32);
+        assert!(!bitmap.lossy_compression);
+        assert_eq!(
+            original.compression_type, None,
+            "关掉压缩后不再向服务端声明"
+        );
+
+        // 桌面特效确实进了连接配置。
+        assert!(
+            high.performance_flags
+                .contains(ironrdp::pdu::rdp::client_info::PerformanceFlags::DISABLE_WALLPAPER)
+        );
+        assert!(
+            !original
+                .performance_flags
+                .contains(ironrdp::pdu::rdp::client_info::PerformanceFlags::DISABLE_WALLPAPER)
+        );
+
+        // 其余与画质无关的项保持原样。
+        assert_eq!(original.desktop_size.width, 1920);
+        assert_eq!(original.desktop_size.height, 1080);
+        assert!(original.enable_credssp);
+    }
+
+    #[test]
+    fn default_params_are_the_conservative_choices() {
+        let params = SessionParams::default();
+        assert_eq!(params.quality, QualityChoice::Auto);
+        assert_eq!(params.refresh, Refresh::Auto);
+        assert_eq!(params.color_depth_cap, 32);
+        assert!(params.compression, "默认开启线路压缩");
+    }
+
+    #[test]
+    fn every_negotiated_compression_type_maps_to_its_decompressor() {
+        use ironrdp_bulk::CompressionType as Bulk;
+        assert_eq!(bulk_compression(CompressionType::K8), Bulk::Rdp4);
+        assert_eq!(bulk_compression(CompressionType::K64), Bulk::Rdp5);
+        assert_eq!(bulk_compression(CompressionType::Rdp6), Bulk::Rdp6);
+        assert_eq!(bulk_compression(CompressionType::Rdp61), Bulk::Rdp61);
+        // 四种都能建出解压器；没谈成压缩时什么都不建。
+        for kind in [
+            CompressionType::K8,
+            CompressionType::K64,
+            CompressionType::Rdp6,
+            CompressionType::Rdp61,
+        ] {
+            assert!(decompressor(Some(kind)).is_some(), "{kind:?} 应能建解压器");
+        }
+        assert!(decompressor(None).is_none());
+    }
+
+    #[test]
+    fn only_a_compressed_session_that_fails_in_the_protocol_is_retried() {
+        let protocol = failed(SessionError::Protocol {
+            reason: "解码失败".to_owned(),
+        });
+        let mut params = SessionParams::default();
+        assert!(should_retry_without_compression(&params, &protocol));
+
+        params.compression = false;
+        assert!(
+            !should_retry_without_compression(&params, &protocol),
+            "已经是不压缩的连接：再试也是同样的结果"
+        );
+
+        let params = SessionParams::default();
+        let refused = failed(SessionError::Tcp {
+            host: "192.0.2.10".to_owned(),
+            port: 3389,
+            source: std::io::Error::other("拒绝连接"),
+        });
+        assert!(
+            !should_retry_without_compression(&params, &refused),
+            "网络问题与压缩无关"
+        );
+        let auth = failed(SessionError::Auth {
+            reason: "拒绝".to_owned(),
+        });
+        assert!(!should_retry_without_compression(&params, &auth));
+        assert!(!should_retry_without_compression(
+            &params,
+            &SessionStatus::Closed
+        ));
+        assert!(!should_retry_without_compression(
+            &params,
+            &SessionStatus::Connected {
+                width: 1,
+                height: 1
+            }
+        ));
+    }
+
+    fn ack_frame(frame_id: u32) -> Vec<u8> {
+        use ironrdp::pdu::rdp::headers::encode_share_data;
+        let mut buf = WriteBuf::new();
+        encode_share_data(
+            1003,
+            1003,
+            0x1234,
+            ShareDataPdu::FrameAcknowledge(FrameAcknowledgePdu { frame_id }),
+            &mut buf,
+        )
+        .expect("帧确认一定能编码");
+        buf.filled().to_vec()
+    }
+
+    #[test]
+    fn a_frame_acknowledgement_is_recognised_by_its_structure() {
+        assert!(is_frame_ack(&ack_frame(42)));
+
+        // 别的 Share Data PDU（例如断开请求）不能被当成帧确认压住。
+        let mut other = WriteBuf::new();
+        ironrdp::pdu::rdp::headers::encode_share_data(
+            1003,
+            1003,
+            0x1234,
+            ShareDataPdu::ShutdownRequest,
+            &mut other,
+        )
+        .expect("断开请求一定能编码");
+        assert!(!is_frame_ack(other.filled()));
+
+        // 残缺的、乱七八糟的字节一律认不出来。
+        assert!(!is_frame_ack(&[]));
+        assert!(!is_frame_ack(&[0x00, 0x01, 0x02]));
+        let mut truncated = ack_frame(7);
+        truncated.truncate(truncated.len() - 2);
+        assert!(!is_frame_ack(&truncated));
+    }
+
+    #[test]
+    fn the_frame_ack_is_separated_from_the_rest_of_a_fast_path_response() {
+        let outputs = vec![
+            ActiveStageOutput::ResponseFrame(ack_frame(9)),
+            ActiveStageOutput::GraphicsUpdate(InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: 3,
+                bottom: 3,
+            }),
+        ];
+        let mut outputs = outputs;
+        let ack = take_frame_ack(Action::FastPath, &mut outputs);
+        assert_eq!(ack.as_deref(), Some(ack_frame(9).as_slice()));
+        assert_eq!(outputs.len(), 2, "输出条数不变，只是第一条被清空");
+        assert!(matches!(&outputs[0], ActiveStageOutput::ResponseFrame(bytes) if bytes.is_empty()));
+        assert!(matches!(outputs[1], ActiveStageOutput::GraphicsUpdate(_)));
+
+        // 空响应（这一包没有帧结束标记）没有东西可拿。
+        let mut empty = vec![ActiveStageOutput::ResponseFrame(Vec::new())];
+        assert!(take_frame_ack(Action::FastPath, &mut empty).is_none());
+
+        // 不是帧确认的响应、或者不是快速路径的包：原样留着，立刻发出。
+        let mut shutdown = vec![ActiveStageOutput::ResponseFrame(ack_frame(1))];
+        assert!(take_frame_ack(Action::X224, &mut shutdown).is_none());
+        assert!(
+            matches!(&shutdown[0], ActiveStageOutput::ResponseFrame(bytes) if *bytes == ack_frame(1)),
+            "不是快速路径的包，响应原样留着"
+        );
+
+        let mut no_outputs: Vec<ActiveStageOutput> = Vec::new();
+        assert!(take_frame_ack(Action::FastPath, &mut no_outputs).is_none());
+    }
+
+    #[test]
+    fn without_a_cap_every_frame_goes_out_at_once_and_acks_are_never_held() {
+        let base = Instant::now();
+        let mut flow = FrameFlow::new(Refresh::Auto);
+        assert!(flow.admit(base, base));
+        flow.published(base);
+        assert_eq!(flow.route_ack(true, Some(ack_frame(1))), Some(ack_frame(1)));
+        assert!(flow.admit(base + Duration::from_micros(500), base));
+        flow.published(base);
+        assert_eq!(flow.route_ack(true, Some(ack_frame(2))), Some(ack_frame(2)));
+        // 不设上限时画面永远是立刻发布的，确认不可能被压住。
+        assert_eq!(
+            flow.route_ack(false, Some(ack_frame(3))),
+            Some(ack_frame(3))
+        );
+        assert!(!flow.is_holding());
+        assert!(flow.held_acks.is_empty(), "不设上限时帧确认立刻发");
+        assert_eq!(flow.route_ack(true, None), None, "这一包没有确认");
+    }
+
+    /// 一串帧确认里各是确认了第几帧。
+    fn acked_ids(bytes: &[Vec<u8>]) -> Vec<u32> {
+        bytes
+            .iter()
+            .map(|bytes| match decode::<X224<McsMessage<'_>>>(bytes) {
+                Ok(X224(McsMessage::SendDataRequest(request))) => {
+                    let header = decode::<ShareControlHeader>(&request.user_data);
+                    match header {
+                        Ok(ShareControlHeader {
+                            share_control_pdu:
+                                ShareControlPdu::Data(ShareDataHeader {
+                                    share_data_pdu: ShareDataPdu::FrameAcknowledge(ack),
+                                    ..
+                                }),
+                            ..
+                        }) => ack.frame_id,
+                        other => unreachable!("应是帧确认：{other:?}"),
+                    }
+                }
+                other => unreachable!("应是 MCS 发送数据请求：{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn under_a_cap_the_frame_and_its_ack_wait_for_the_next_slot() {
+        let base = Instant::now();
+        let mut flow = FrameFlow::new(Refresh::capped(30, false));
+
+        // 第一帧立刻发，确认也立刻发。
+        assert!(flow.admit(base, base));
+        flow.published(base);
+        assert_eq!(flow.route_ack(true, Some(ack_frame(1))), Some(ack_frame(1)));
+        assert!(flow.held_acks.is_empty());
+
+        // 紧跟着到的两帧被压住，各自的帧确认按到达顺序排着。
+        assert!(!flow.admit(base + Duration::from_millis(1), base));
+        let first_due = flow.due;
+        assert_eq!(flow.route_ack(false, Some(ack_frame(2))), None);
+        assert!(!flow.admit(base + Duration::from_millis(5), base));
+        assert_eq!(flow.due, first_due, "以更早的到点时刻为准");
+        assert_eq!(flow.route_ack(false, Some(ack_frame(3))), None);
+        assert!(flow.is_holding());
+        assert_eq!(acked_ids(&flow.held_acks), vec![2, 3]);
+
+        // 帧结束标记单独成包：这一包没有画面，只有确认——同样留到那一帧发布时一起发。
+        assert_eq!(flow.route_ack(false, Some(ack_frame(4))), None);
+        assert_eq!(
+            acked_ids(&flow.held_acks),
+            vec![2, 3, 4],
+            "确认一条不丢，按先后顺序"
+        );
+
+        // 到点：发布，确认一起发出。
+        flow.take_due();
+        assert!(!flow.is_holding());
+        flow.held_acks.clear();
+
+        // 隔够一个周期之后的那一帧又立刻发，确认立刻发。
+        flow.published(base + Duration::from_millis(11));
+        assert!(flow.admit(base + Duration::from_millis(50), base));
+        assert_eq!(flow.route_ack(true, Some(ack_frame(5))), Some(ack_frame(5)));
+    }
+
+    #[test]
+    fn a_fixed_cap_holds_every_frame_until_the_shared_tick() {
+        let base = Instant::now();
+        let mut flow = FrameFlow::new(Refresh::capped(60, true));
+        assert!(
+            !flow.admit(base + Duration::from_millis(1), base),
+            "固定节拍下第一帧也等到点"
+        );
+        assert_eq!(flow.due, Some(base + Duration::from_nanos(16_666_666)));
+
+        // 换了分辨率之后节奏从头来，但已经压着的确认（早已发出）不受影响。
+        flow.restart();
+        assert!(!flow.is_holding());
+        assert_eq!(flow.last_published, None);
+    }
+
+    #[test]
+    fn under_a_fixed_cap_frames_arriving_in_one_tick_are_published_together() {
+        let base = Instant::now();
+        let mut flow = FrameFlow::new(Refresh::capped(144, true));
+
+        // 同一个节拍里先后到了三帧：只压着一份，等到同一个时刻一起发。
+        assert!(!flow.admit(base + Duration::from_micros(1), base));
+        let due = flow.due.expect("压着画面时记得到点时刻");
+        assert!(!flow.admit(base + Duration::from_micros(3), base));
+        assert_eq!(flow.route_ack(false, Some(ack_frame(1))), None);
+        assert_eq!(
+            flow.due,
+            Some(due),
+            "后到的帧并入压着的那一帧，不另起一个时刻"
+        );
+        assert!(!flow.admit(base + Duration::from_micros(5), base));
+        assert_eq!(flow.due, Some(due));
+
+        // 到点发布。之后在下一个节拍里到的帧压到下一个节拍。
+        flow.take_due();
+        flow.published(due);
+        flow.held_acks.clear();
+        assert!(!flow.admit(due + Duration::from_micros(2), base));
+        assert!(flow.due.is_some_and(|next| next > due));
+    }
+
+    #[test]
+    fn hooks_wake_the_ui_only_when_one_was_registered() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let hooks = Hooks::new(Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        hooks.wake();
+        hooks.wake();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        // 没注册回调的那一套（探针用）调用多少次都只是空操作。
+        Hooks::without_wake().wake();
+    }
+
+    #[tokio::test]
+    async fn the_socket_rejects_nagling_and_times_the_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("回环地址一定能监听");
+        let port = listener.local_addr().expect("有地址").port();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                // 收下就放着，等客户端断开。
+                let _ = socket;
+            }
+        });
+
+        let (stream, handshake) = open_socket("127.0.0.1", port)
+            .await
+            .expect("回环连接一定成功");
+        assert!(
+            stream.nodelay().expect("可查询 Nagle 状态"),
+            "连接建好后应已关掉 Nagle"
+        );
+        assert!(
+            handshake < Duration::from_secs(5),
+            "握手计时应是一个正常的往返"
+        );
+        server.abort();
+
+        // 对照：不经本模块直接建的连接，Nagle 是开着的——所以必须显式关。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("回环地址一定能监听");
+        let port = listener.local_addr().expect("有地址").port();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let _ = socket;
+            }
+        });
+        let plain = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("回环连接一定成功");
+        assert!(
+            !plain.nodelay().expect("可查询 Nagle 状态"),
+            "系统默认开着 Nagle"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn a_host_without_any_address_is_reported_as_a_lookup_failure() {
+        // 真实的解析失败取决于网络环境（开了代管的域名解析时，不存在的名字也能「解析」出一个
+        // 地址），所以这里只验证这一类错误的措辞能被错误分类认出来。
+        let error = lookup_empty("no-such-host.invalid");
+        assert!(
+            matches!(
+                error::classify("no-such-host.invalid", 3389, &error),
+                SessionError::Dns { host, .. } if host == "no-such-host.invalid"
+            ),
+            "应归为名字解析失败，而不是端口不通"
+        );
+    }
+
+    #[test]
+    fn inclusive_rectangles_become_exclusive_regions() {
+        let rect = InclusiveRectangle {
+            left: 3,
+            top: 5,
+            right: 10,
+            bottom: 12,
+        };
+        assert_eq!(region_of(&rect), frame::Region::new(3, 5, 11, 13));
+        // 协议库表示「没有改动」的那个矩形。
+        let none = InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        assert_eq!(region_of(&none), frame::Region::new(0, 0, 1, 1));
     }
 }

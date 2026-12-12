@@ -573,6 +573,10 @@ fn display_column(ui: &mut egui::Ui, dialog: &mut HostDialog) {
                 }
             });
     });
+    helper(
+        ui,
+        "颜色深度的上限：设置里的画质要用更高的色深时，按这里的来。",
+    );
 
     field(ui, "其他显示设置", |ui| {
         ui.vertical(|ui| {

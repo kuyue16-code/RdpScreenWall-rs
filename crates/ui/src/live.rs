@@ -3,18 +3,26 @@
 //! 引擎那边是「一台主机一条线程 + watch 帧通道」，egui 这边是「每帧重建界面」，节奏完全不同。
 //! 这里每帧做三件事：把积压的状态变化取干、把比上次新的那一帧换成纹理、在确实有新画面时主动唤醒
 //! 重绘——不然使用者不动窗口就不会重绘，画面会停在旧帧上。
+//!
+//! 反方向也有一次叫醒：会话线程每发布一帧就通过引擎里登记的回调请求重绘（见 [`Live::new`]）。
+//! 没有它，远端静止一会儿之后的第一下变化要等到下一次定时重绘才上屏。
+//!
+//! 纹理只重传变化的那一块：会话侧的帧缓冲记着每一帧改写了画面上哪块区域（见
+//! `rdp_wall_rdp::frame`），这里按它抄出像素、只上传那一块。
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
-use rdp_wall_core::model::RdpProfile;
+use rdp_wall_core::model::{AppSettings, PictureQuality, RdpProfile, RefreshRate};
 use rdp_wall_rdp::StatusReceiver;
 use rdp_wall_rdp::command::SessionCommand;
 use rdp_wall_rdp::engine::{Engine, FrameReceiver, StatsReceiver};
 use rdp_wall_rdp::frame::Frame;
 use rdp_wall_rdp::manager::{ConnectError, DisconnectOutcome};
+use rdp_wall_rdp::pacing::Refresh;
+use rdp_wall_rdp::quality::{QualityChoice, QualityLevel};
 use rdp_wall_rdp::session::{SessionParams, SessionStatus, StatusUpdate};
 use rdp_wall_rdp::stats::SessionStats;
 
@@ -69,12 +77,42 @@ pub fn metrics_text(stats: &SessionStats, level: MetricsLevel, unit: BitrateUnit
 }
 
 /// 悬停时把上下行拆开：屏幕上那一个带宽是两者之和，不说明容易被看成只有下行。
+///
+/// 顺带报出这一路连接实际谈定的画质与线路压缩。画质在连接时一次定下、中途不变，选了「自动」
+/// 的人得有地方看到它最终选了哪一档；压缩被自动关掉（协议出错后的兜底）时也只在这里看得到。
 pub fn metrics_tooltip(stats: &SessionStats, unit: BitrateUnit) -> String {
     format!(
-        "下行 {} · 上行 {}",
+        "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{}",
         format_bitrate(stats.rx_bps, unit),
-        format_bitrate(stats.tx_bps, unit)
+        format_bitrate(stats.tx_bps, unit),
+        stats.setup.quality,
+        stats.setup.color_depth,
+        if stats.setup.compression {
+            "已开启"
+        } else {
+            "已关闭"
+        }
     )
+}
+
+/// 设置里的画质 → 连接参数。「自动」原样交给会话，由它按连接时的往返延迟挑档位。
+pub fn quality_of(setting: PictureQuality) -> QualityChoice {
+    match setting {
+        PictureQuality::Smooth => QualityChoice::Fixed(QualityLevel::Smooth),
+        PictureQuality::High => QualityChoice::Fixed(QualityLevel::High),
+        PictureQuality::Ultra => QualityChoice::Fixed(QualityLevel::Ultra),
+        PictureQuality::Original => QualityChoice::Fixed(QualityLevel::Original),
+        PictureQuality::Auto => QualityChoice::Auto,
+    }
+}
+
+/// 设置里的画面刷新率与「固定帧率」→ 节拍参数。刷新率选了「自动」就是不设上限，
+/// 这时「固定帧率」没有对象，不起作用。
+pub fn refresh_of(rate: RefreshRate, fixed: bool) -> Refresh {
+    match rate.hertz() {
+        Some(hertz) => Refresh::capped(hertz, fixed),
+        None => Refresh::Auto,
+    }
 }
 
 /// 延迟文案。局域网常见的是 1–3ms，取整就全成了「1ms」，所以 10ms 以下保留一位小数。
@@ -140,8 +178,10 @@ pub fn format_bitrate(bytes_per_sec: u64, unit: BitrateUnit) -> String {
 
 /// 一路会话在界面侧的纹理。
 ///
-/// 尺寸变了必须重建纹理：`TextureHandle::set` 只能原地换同尺寸的内容，而动态分辨率会改尺寸。
+/// 尺寸变了必须重建纹理：`TextureHandle::set` / `set_partial` 只能原地改同尺寸的内容，而
+/// 动态分辨率会改尺寸。
 struct Picture {
+    /// 纹理上已经是第几帧的画面；下一帧只需上传从这一帧之后变过的区域。
     seq: u64,
     texture: egui::TextureHandle,
 }
@@ -181,13 +221,18 @@ pub struct Live {
     stats_of: HashMap<String, SessionStats>,
     receivers: HashMap<String, FrameReceiver>,
     pictures: HashMap<String, Picture>,
+    /// 抄变化区域用的临时缓冲，每帧复用，不为每一块区域重新申请内存。
+    scratch: Vec<u8>,
     /// 动态分辨率的节流状态：已经请求过的尺寸不再重复发。
     resizes: HashMap<String, ResizeWatch>,
 }
 
 impl Live {
-    pub fn new() -> Self {
-        let engine = Engine::new();
+    pub fn new(ctx: &egui::Context) -> Self {
+        // 会话线程每发布一帧就请求一次重绘。`request_repaint` 可以从任何线程调用；界面正忙着
+        // 绘制时来的请求会并入下一帧，不会堆积。
+        let ctx = ctx.clone();
+        let engine = Engine::with_wake(Arc::new(move || ctx.request_repaint()));
         let statuses = engine.subscribe_status();
         let samples = engine.subscribe_stats();
         Self {
@@ -198,15 +243,19 @@ impl Live {
             stats_of: HashMap::new(),
             receivers: HashMap::new(),
             pictures: HashMap::new(),
+            scratch: Vec::new(),
             resizes: HashMap::new(),
         }
     }
 
     /// 发起连接。同一台主机重复请求由引擎挡下，界面把原因显示出来。
+    ///
+    /// 画质、画面刷新率与「固定帧率」取自设置，在这次连接里生效（改了设置要重连才换）。
+    /// 主机属性里的「颜色深度」是上限：画质档位要的色深比它高时，按主机说的来。
     pub fn connect(
         &mut self,
         profile: &RdpProfile,
-        accept_invalid_certificate: bool,
+        settings: &AppSettings,
     ) -> Result<(), ConnectError> {
         let params = SessionParams {
             host_id: profile.id.clone(),
@@ -216,7 +265,11 @@ impl Live {
             password: profile.password.clone(),
             width: profile.desktop_width as u16,
             height: profile.desktop_height as u16,
-            accept_invalid_certificate,
+            accept_invalid_certificate: settings.accept_certificate_warnings,
+            quality: quality_of(settings.picture_quality),
+            color_depth_cap: u16::try_from(profile.color_depth).unwrap_or(32),
+            refresh: refresh_of(settings.refresh_rate, settings.fixed_frame_rate),
+            compression: true,
         };
         // 帧通道按主机复用，重连后拿到的还是同一条，这里只是确保本端订阅过。
         let receiver = self.engine.frames(&profile.id);
@@ -336,7 +389,7 @@ impl Live {
             let Some(frame) = borrowed.as_ref() else {
                 continue;
             };
-            if upload(&mut self.pictures, ctx, host_id, frame) {
+            if upload(&mut self.pictures, &mut self.scratch, ctx, host_id, frame) {
                 painted = true;
             }
         }
@@ -351,59 +404,92 @@ impl Live {
 }
 
 /// 把一帧搬到纹理上，返回画面是否真的更新了。
+///
+/// 帧缓冲由会话线程改写，这里拿到的锁只持有到把要上传的像素抄出来为止——抄完就放开，会话
+/// 线程不会为了等界面而停住。远程画面是不透明的 RGBA32，按「未预乘」解释。
 fn upload(
     pictures: &mut HashMap<String, Picture>,
+    scratch: &mut Vec<u8>,
     ctx: &egui::Context,
     host_id: &str,
     frame: &Arc<Frame>,
 ) -> bool {
-    let resolution = [usize::from(frame.width), usize::from(frame.height)];
+    let picture = frame.picture();
+    if picture.seq() == 0 {
+        // 还没有收到画面。
+        return false;
+    }
+    let (width, height) = picture.size();
+    let seq = picture.seq();
+    let resolution = [usize::from(width), usize::from(height)];
+    let linear = egui::TextureOptions::LINEAR;
+
     match pictures.get_mut(host_id) {
-        Some(picture) if picture.seq == frame.seq => false,
-        Some(picture) if picture.texture.resolution() == resolution => {
-            picture.seq = frame.seq;
-            picture
-                .texture
-                .set(color_image(frame), egui::TextureOptions::LINEAR);
+        // 纹理上已经是这一帧。
+        Some(existing) if existing.seq == seq => false,
+        // 尺寸没变：只重传从纹理上那一帧之后变过的区域。
+        Some(existing) if existing.texture.resolution() == resolution => {
+            let Some(region) = picture.changes_since(existing.seq) else {
+                return false;
+            };
+            existing.seq = seq;
+            if region.is_full(u32::from(width), u32::from(height)) {
+                let pixels = picture.pixels().to_vec();
+                drop(picture);
+                existing.texture.set(
+                    egui::ColorImage::from_rgba_unmultiplied(resolution, &pixels),
+                    linear,
+                );
+            } else {
+                let (region_width, region_height) = picture.copy_region_to(region, scratch);
+                drop(picture);
+                existing.texture.set_partial(
+                    [region.left as usize, region.top as usize],
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [region_width as usize, region_height as usize],
+                        scratch,
+                    ),
+                    linear,
+                );
+            }
             true
         }
+        // 第一帧，或者远端改了分辨率：整幅上传成一张新纹理。
         _ => {
+            let pixels = picture.pixels().to_vec();
+            drop(picture);
             let texture = ctx.load_texture(
                 format!("rdp-{host_id}"),
-                color_image(frame),
-                egui::TextureOptions::LINEAR,
+                egui::ColorImage::from_rgba_unmultiplied(resolution, &pixels),
+                linear,
             );
-            pictures.insert(
-                host_id.to_owned(),
-                Picture {
-                    seq: frame.seq,
-                    texture,
-                },
-            );
+            pictures.insert(host_id.to_owned(), Picture { seq, texture });
             true
         }
     }
 }
 
-fn color_image(frame: &Frame) -> egui::ColorImage {
-    // 远程画面是不透明的 RGBA32，按「未预乘」解释即可。
-    egui::ColorImage::from_rgba_unmultiplied(
-        [usize::from(frame.width), usize::from(frame.height)],
-        &frame.pixels,
-    )
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Instant;
+
     use super::status_dot_color;
     use super::status_text;
     use super::{
         BitrateUnit, connect_label, format_bitrate, format_latency, metrics_text, metrics_tooltip,
+        quality_of, refresh_of, upload,
     };
     use crate::layout::MetricsLevel;
     use crate::theme;
+    use rdp_wall_core::model::{PictureQuality, RefreshRate};
     use rdp_wall_rdp::SessionStatus;
     use rdp_wall_rdp::error::{SessionError, describe};
+    use rdp_wall_rdp::frame::{Frame, FrameBuffer, Region};
+    use rdp_wall_rdp::pacing::Refresh;
+    use rdp_wall_rdp::quality::{QualityChoice, QualityLevel};
+    use rdp_wall_rdp::stats::LinkSetup;
     use rdp_wall_rdp::stats::SessionStats;
 
     #[test]
@@ -480,6 +566,11 @@ mod tests {
             fps,
             rx_bps,
             tx_bps,
+            setup: LinkSetup {
+                quality: "高清",
+                color_depth: 24,
+                compression: true,
+            },
         }
     }
 
@@ -603,11 +694,235 @@ mod tests {
     fn the_tooltip_splits_the_two_directions() {
         assert_eq!(
             metrics_tooltip(&stats(None, 0, 375_000, 125_000), BitrateUnit::Megabits),
-            "下行 3.0Mbps · 上行 1.0Mbps"
+            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启"
         );
         assert_eq!(
             metrics_tooltip(&stats(None, 0, 375_000, 125_000), BitrateUnit::Megabytes),
-            "下行 375KB/s · 上行 125KB/s"
+            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启"
         );
+    }
+
+    /// 连接时谈定的画质与压缩状态要能从悬停提示里看到：「自动」最后选了哪一档、压缩是不是被
+    /// 自动关掉了，别处没有地方看。
+    #[test]
+    fn the_tooltip_reports_the_negotiated_quality_and_compression() {
+        let mut sample = stats(None, 0, 0, 0);
+        sample.setup = LinkSetup {
+            quality: "流畅",
+            color_depth: 16,
+            compression: false,
+        };
+        assert_eq!(
+            metrics_tooltip(&sample, BitrateUnit::Megabits),
+            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭"
+        );
+    }
+
+    /// 设置里的每一档画质都有对应的连接参数；「自动」原样交过去，由会话按往返延迟挑档位。
+    #[test]
+    fn every_quality_setting_maps_to_a_connection_choice() {
+        assert_eq!(
+            quality_of(PictureQuality::Smooth),
+            QualityChoice::Fixed(QualityLevel::Smooth)
+        );
+        assert_eq!(
+            quality_of(PictureQuality::High),
+            QualityChoice::Fixed(QualityLevel::High)
+        );
+        assert_eq!(
+            quality_of(PictureQuality::Ultra),
+            QualityChoice::Fixed(QualityLevel::Ultra)
+        );
+        assert_eq!(
+            quality_of(PictureQuality::Original),
+            QualityChoice::Fixed(QualityLevel::Original)
+        );
+        assert_eq!(quality_of(PictureQuality::Auto), QualityChoice::Auto);
+    }
+
+    /// 设置里的每一档刷新率都换算成同一个数（Hz）；选了「自动」就是不设上限，这时「固定帧率」
+    /// 没有对象。
+    #[test]
+    fn every_refresh_setting_becomes_a_cap_in_hertz() {
+        for (rate, hertz) in [
+            (RefreshRate::Hz30, 30),
+            (RefreshRate::Hz60, 60),
+            (RefreshRate::Hz144, 144),
+            (RefreshRate::Hz240, 240),
+            (RefreshRate::Hz360, 360),
+        ] {
+            assert_eq!(
+                refresh_of(rate, false),
+                Refresh::capped(hertz, false),
+                "{hertz}Hz"
+            );
+            assert_eq!(
+                refresh_of(rate, true),
+                Refresh::capped(hertz, true),
+                "{hertz}Hz 固定帧率"
+            );
+        }
+        assert_eq!(refresh_of(RefreshRate::Auto, false), Refresh::Auto);
+        assert_eq!(
+            refresh_of(RefreshRate::Auto, true),
+            Refresh::Auto,
+            "没有上限时无从固定"
+        );
+    }
+
+    /// 把 `region` 涂成一种颜色（红绿蓝三个分量相同，不透明）。
+    fn paint(image: &mut [u8], width: u16, region: Region, value: u8) {
+        let row = region.width() as usize * 4;
+        for y in region.top..region.bottom {
+            let at = y as usize * usize::from(width) * 4 + region.left as usize * 4;
+            for pixel in image[at..at + row].chunks_exact_mut(4) {
+                pixel[0] = value;
+                pixel[1] = value;
+                pixel[2] = value;
+                pixel[3] = 0xFF;
+            }
+        }
+    }
+
+    /// 一幅纯色的画面。
+    fn solid(width: u16, height: u16, value: u8) -> Vec<u8> {
+        let mut image = vec![0u8; usize::from(width) * usize::from(height) * 4];
+        paint(
+            &mut image,
+            width,
+            Region::full(u32::from(width), u32::from(height)),
+            value,
+        );
+        image
+    }
+
+    /// `region` 里的像素按行紧密排列抄出来——纹理收到的那一块应当长这样。
+    fn crop(image: &[u8], width: u16, region: Region) -> Vec<u8> {
+        let mut out = Vec::new();
+        for y in region.top..region.bottom {
+            let at = y as usize * usize::from(width) * 4 + region.left as usize * 4;
+            out.extend_from_slice(&image[at..at + region.width() as usize * 4]);
+        }
+        out
+    }
+
+    /// 会话线程发一帧：记下变化区域并发布。
+    fn send(buffer: &mut FrameBuffer, image: &[u8], region: Region) -> Arc<Frame> {
+        let (width, height) = (buffer.width(), buffer.height());
+        buffer.note_dirty(region);
+        buffer
+            .publish(width, height, image, Instant::now())
+            .expect("尺寸相符")
+            .expect("有变化就发帧")
+    }
+
+    /// 纹理管理器里积压的更新：每条是「整幅」（位置为 `None`）或「画面上某个位置起的一块」。
+    fn pending_updates(
+        ctx: &egui::Context,
+        texture: &egui::TextureHandle,
+    ) -> Vec<(Option<[usize; 2]>, egui::ColorImage)> {
+        // 取出全部积压的更新，留下要看的这一张纹理的；其余显式清空——egui 要求更新被处理过
+        // （或明确清掉）之后才能丢弃，直接丢会在调试版里报错。
+        let mut pending = ctx.tex_manager().write().take_delta();
+        let updates = pending
+            .set
+            .remove(&texture.id())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|delta| {
+                let egui::ImageData::Color(image) = delta.image;
+                (delta.pos, (*image).clone())
+            })
+            .collect();
+        pending.clear();
+        updates
+    }
+
+    /// 只把变化的那一块搬上纹理，位置和像素都要对得上。egui 的纹理管理不需要真的图形环境，
+    /// 这里在离线状态下核对它收到的每一次更新。
+    ///
+    /// 远端画面拿不到，这块逻辑只能这样验证：会话侧的帧缓冲是真的，界面侧的上传函数也是真的，
+    /// 中间只差显卡驱动那一步。
+    #[test]
+    fn only_what_changed_is_uploaded_to_the_texture() {
+        let ctx = egui::Context::default();
+        let (width, height) = (8u16, 6u16);
+        let mut image = solid(width, height, 0x10);
+        let mut buffer = FrameBuffer::new(width, height);
+        let mut pictures = HashMap::new();
+        let mut scratch = Vec::new();
+
+        // 第一帧：整幅上传成一张新纹理。
+        let first = send(
+            &mut buffer,
+            &image,
+            Region::full(u32::from(width), u32::from(height)),
+        );
+        assert!(upload(&mut pictures, &mut scratch, &ctx, "host", &first));
+        let texture = pictures["host"].texture.clone();
+        let updates = pending_updates(&ctx, &texture);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0, None, "第一帧是整幅");
+        assert_eq!(
+            updates[0].1,
+            egui::ColorImage::from_rgba_unmultiplied([8, 6], &image)
+        );
+
+        // 第二帧只变了一块：只上传那一块，位置就是它在画面上的位置。
+        let patch = Region::new(2, 1, 5, 3);
+        paint(&mut image, width, patch, 0x99);
+        let second = send(&mut buffer, &image, patch);
+        assert!(upload(&mut pictures, &mut scratch, &ctx, "host", &second));
+        assert_eq!(
+            pending_updates(&ctx, &texture),
+            vec![(
+                Some([2, 1]),
+                egui::ColorImage::from_rgba_unmultiplied([3, 2], &crop(&image, width, patch))
+            )]
+        );
+
+        // 界面忙了一阵、跳过了两帧：这两帧变过的地方一起补上。
+        let skipped_first = Region::new(0, 4, 2, 5);
+        let skipped_second = Region::new(6, 0, 8, 1);
+        paint(&mut image, width, skipped_first, 0x44);
+        let _ = send(&mut buffer, &image, skipped_first);
+        paint(&mut image, width, skipped_second, 0x55);
+        let latest = send(&mut buffer, &image, skipped_second);
+        assert!(upload(&mut pictures, &mut scratch, &ctx, "host", &latest));
+        let both = skipped_first.union(skipped_second);
+        assert_eq!(
+            pending_updates(&ctx, &texture),
+            vec![(
+                Some([0, 0]),
+                egui::ColorImage::from_rgba_unmultiplied([8, 5], &crop(&image, width, both))
+            )]
+        );
+
+        // 同一帧再看一次：没有新画面，什么都不上传。
+        assert!(!upload(&mut pictures, &mut scratch, &ctx, "host", &latest));
+        assert!(pending_updates(&ctx, &texture).is_empty());
+
+        // 远端改了分辨率：旧纹理的尺寸对不上，整幅换成一张新纹理。
+        let (wide, tall) = (10u16, 4u16);
+        let resized = solid(wide, tall, 0x77);
+        let mut resized_buffer = FrameBuffer::new(wide, tall);
+        let frame = send(
+            &mut resized_buffer,
+            &resized,
+            Region::full(u32::from(wide), u32::from(tall)),
+        );
+        assert!(upload(&mut pictures, &mut scratch, &ctx, "host", &frame));
+        let new_texture = pictures["host"].texture.clone();
+        assert_ne!(new_texture.id(), texture.id(), "换了一张新纹理");
+        let updates = pending_updates(&ctx, &new_texture);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0, None, "新纹理整幅上传");
+        assert_eq!(updates[0].1.resolution(), [10, 4]);
+
+        // 收尾：纹理句柄丢弃时还会登记一条「释放」，同样要清掉才能丢下纹理管理器。
+        drop(pictures);
+        drop(texture);
+        drop(new_texture);
+        ctx.tex_manager().write().take_delta().clear();
     }
 }

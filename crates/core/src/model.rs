@@ -21,6 +21,130 @@ impl<'de> Deserialize<'de> for DisplayMode {
     }
 }
 
+/// 画质档位：决定连接时的颜色深度、桌面特效与是否允许有损压缩。
+///
+/// 缺失、`null` 或认不出的取值都回退为 `Auto`——配置文件可能被手改过，也可能来自别的版本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub enum PictureQuality {
+    /// 流畅：16 位色，允许有损压缩，关闭全部桌面特效。
+    Smooth,
+    /// 高清：24 位色，关闭桌面特效。
+    High,
+    /// 超清：32 位色，关闭桌面特效。
+    Ultra,
+    /// 原画：32 位色，桌面特效全部保留。
+    Original,
+    /// 自动：连接时按到目标机的往返延迟选档。
+    #[default]
+    Auto,
+}
+
+impl<'de> Deserialize<'de> for PictureQuality {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Option::<String>::deserialize(deserializer)? {
+            None => Self::default(),
+            Some(text) => match text.as_str() {
+                "Smooth" => Self::Smooth,
+                "High" => Self::High,
+                "Ultra" => Self::Ultra,
+                "Original" => Self::Original,
+                "Auto" => Self::Auto,
+                _ => Self::default(),
+            },
+        })
+    }
+}
+
+impl PictureQuality {
+    /// 设置窗口里的全部档位，按从低到高排列，最后是「自动」。
+    pub const ALL: [Self; 5] = [
+        Self::Smooth,
+        Self::High,
+        Self::Ultra,
+        Self::Original,
+        Self::Auto,
+    ];
+
+    /// 设置窗口里显示的名字。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smooth => "流畅",
+            Self::High => "高清",
+            Self::Ultra => "超清",
+            Self::Original => "原画",
+            Self::Auto => "自动",
+        }
+    }
+}
+
+/// 画面刷新率的上限。
+///
+/// 这是上限而不是目标：远端画面只在有变化时才更新，上限高于服务端实际出帧率时不会让画面更快。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub enum RefreshRate {
+    Hz30,
+    Hz60,
+    Hz144,
+    Hz240,
+    Hz360,
+    /// 不设上限，画面一到就刷新。
+    #[default]
+    Auto,
+}
+
+impl<'de> Deserialize<'de> for RefreshRate {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Option::<String>::deserialize(deserializer)? {
+            None => Self::default(),
+            Some(text) => match text.as_str() {
+                "Hz30" => Self::Hz30,
+                "Hz60" => Self::Hz60,
+                "Hz144" => Self::Hz144,
+                "Hz240" => Self::Hz240,
+                "Hz360" => Self::Hz360,
+                "Auto" => Self::Auto,
+                _ => Self::default(),
+            },
+        })
+    }
+}
+
+impl RefreshRate {
+    /// 设置窗口里的全部档位，按从低到高排列，最后是「自动」。
+    pub const ALL: [Self; 6] = [
+        Self::Hz30,
+        Self::Hz60,
+        Self::Hz144,
+        Self::Hz240,
+        Self::Hz360,
+        Self::Auto,
+    ];
+
+    /// 档位对应的赫兹数；「自动」没有上限，返回 `None`。
+    pub fn hertz(self) -> Option<u32> {
+        match self {
+            Self::Hz30 => Some(30),
+            Self::Hz60 => Some(60),
+            Self::Hz144 => Some(144),
+            Self::Hz240 => Some(240),
+            Self::Hz360 => Some(360),
+            Self::Auto => None,
+        }
+    }
+
+    /// 设置窗口里显示的名字。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hz30 => "30Hz",
+            Self::Hz60 => "60Hz",
+            Self::Hz144 => "144Hz",
+            Self::Hz240 => "240Hz",
+            Self::Hz360 => "360Hz",
+            Self::Auto => "自动",
+        }
+    }
+}
+
 fn default_port() -> u32 {
     3389
 }
@@ -275,6 +399,19 @@ pub struct AppSettings {
         deserialize_with = "de_null_bandwidth_unit"
     )]
     pub bandwidth_unit: String,
+    /// 画质档位：连接时的颜色深度、桌面特效与是否允许有损压缩。
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub picture_quality: PictureQuality,
+    /// 画面刷新率的上限；「自动」不设上限。
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub refresh_rate: RefreshRate,
+    /// 是否固定帧率：各路画面按所选刷新率同一步调出帧，而不是一到就出。
+    /// 刷新率为「自动」时没有节拍可固定，这个开关不生效。
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub fixed_frame_rate: bool,
+    /// 是否开启硬件加速（界面绘制交给显卡）。关闭后改用软件渲染，重启程序后生效。
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
+    pub hardware_acceleration: bool,
 }
 
 impl Default for AppSettings {
@@ -293,6 +430,10 @@ impl Default for AppSettings {
             auto_reconnect: false,
             bitmap_cache: true,
             bandwidth_unit: default_bandwidth_unit(),
+            picture_quality: PictureQuality::default(),
+            refresh_rate: RefreshRate::default(),
+            fixed_frame_rate: false,
+            hardware_acceleration: true,
         }
     }
 }
@@ -432,7 +573,7 @@ mod tests {
         assert!(text.contains("\"EncryptedPassword\""));
         assert!(text.contains("\"SidebarWidth\""));
 
-        // 逐键断言全部 25 个持久化键名（用解析后的 JSON 键集合，避免被子串误匹配）。
+        // 逐键断言全部 31 个持久化键名（用解析后的 JSON 键集合，避免被子串误匹配）。
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         let keys = |v: &serde_json::Value| -> Vec<String> {
             let mut ks: Vec<String> = v
@@ -471,7 +612,11 @@ mod tests {
             "BandwidthUnit",
             "BitmapCache",
             "Columns",
+            "FixedFrameRate",
+            "HardwareAcceleration",
             "LowBandwidthMode",
+            "PictureQuality",
+            "RefreshRate",
             "SidebarHidden",
             "SidebarWidth",
             "WindowHeight",
@@ -491,6 +636,61 @@ mod tests {
         assert!(!data.settings.auto_reconnect);
         assert!(data.settings.bitmap_cache);
         assert_eq!(data.settings.bandwidth_unit, "Mbps");
+        // 旧版本写出的配置没有这四项：画质与刷新率走「自动」，不固定帧率，硬件加速开着。
+        assert_eq!(data.settings.picture_quality, PictureQuality::Auto);
+        assert_eq!(data.settings.refresh_rate, RefreshRate::Auto);
+        assert!(!data.settings.fixed_frame_rate);
+        assert!(data.settings.hardware_acceleration);
+    }
+
+    #[test]
+    fn picture_quality_round_trips_and_rejects_nothing() {
+        for quality in PictureQuality::ALL {
+            let text = serde_json::to_string(&quality).unwrap();
+            let back: PictureQuality = serde_json::from_str(&text).unwrap();
+            assert_eq!(back, quality, "{text} 应能原样读回");
+        }
+        assert_eq!(
+            serde_json::to_string(&PictureQuality::Smooth).unwrap(),
+            "\"Smooth\""
+        );
+        // 认不出的取值不报错：回退到「自动」，而不是让整份配置读不出来。
+        // （值不是字符串——比如手改成数字——仍按格式错误处理，与其它字段一致。）
+        for text in ["\"UltraHD\"", "\"\"", "\"流畅\"", "null"] {
+            let back: PictureQuality = serde_json::from_str(text).unwrap();
+            assert_eq!(back, PictureQuality::Auto, "{text} 应回退为自动");
+        }
+    }
+
+    #[test]
+    fn refresh_rate_round_trips_and_reports_its_hertz() {
+        for rate in RefreshRate::ALL {
+            let text = serde_json::to_string(&rate).unwrap();
+            let back: RefreshRate = serde_json::from_str(&text).unwrap();
+            assert_eq!(back, rate, "{text} 应能原样读回");
+            assert_eq!(rate.hertz().is_some(), rate != RefreshRate::Auto);
+        }
+        assert_eq!(RefreshRate::Hz144.hertz(), Some(144));
+        assert_eq!(RefreshRate::Hz360.hertz(), Some(360));
+        assert_eq!(RefreshRate::Auto.hertz(), None);
+        for text in ["\"Hz90\"", "\"144\"", "null"] {
+            let back: RefreshRate = serde_json::from_str(text).unwrap();
+            assert_eq!(back, RefreshRate::Auto, "{text} 应回退为自动");
+        }
+    }
+
+    #[test]
+    fn every_choice_has_its_own_display_name() {
+        let qualities: Vec<&str> = PictureQuality::ALL
+            .iter()
+            .map(|quality| quality.label())
+            .collect();
+        assert_eq!(qualities, vec!["流畅", "高清", "超清", "原画", "自动"]);
+        let rates: Vec<&str> = RefreshRate::ALL.iter().map(|rate| rate.label()).collect();
+        assert_eq!(
+            rates,
+            vec!["30Hz", "60Hz", "144Hz", "240Hz", "360Hz", "自动"]
+        );
     }
 
     #[test]
@@ -565,7 +765,7 @@ mod tests {
 
     #[test]
     fn explicit_nulls_deserialize_and_normalize() {
-        let json = r#"{"Profiles":[null,{"Id":null,"Name":null,"Host":"1.2.3.4","Port":null,"Username":null,"EncryptedPassword":null,"DisplayMode":null,"DesktopWidth":null,"DesktopHeight":null,"ColorDepth":null,"ShowConnectionBar":null,"StartFocused":null}],"Settings":{"Columns":null,"AspectRatio":null,"WindowWidth":null,"WindowHeight":null,"WindowMaximized":null,"AutoConnectOnStartup":null,"AcceptCertificateWarnings":null,"SidebarWidth":null,"SidebarHidden":null,"LowBandwidthMode":null,"AutoReconnect":null,"BitmapCache":null}}"#;
+        let json = r#"{"Profiles":[null,{"Id":null,"Name":null,"Host":"1.2.3.4","Port":null,"Username":null,"EncryptedPassword":null,"DisplayMode":null,"DesktopWidth":null,"DesktopHeight":null,"ColorDepth":null,"ShowConnectionBar":null,"StartFocused":null}],"Settings":{"Columns":null,"AspectRatio":null,"WindowWidth":null,"WindowHeight":null,"WindowMaximized":null,"AutoConnectOnStartup":null,"AcceptCertificateWarnings":null,"SidebarWidth":null,"SidebarHidden":null,"LowBandwidthMode":null,"AutoReconnect":null,"BitmapCache":null,"PictureQuality":null,"RefreshRate":null,"FixedFrameRate":null,"HardwareAcceleration":null}}"#;
         let mut data: AppData = serde_json::from_str(json).unwrap();
 
         // null 元素被丢弃，只保留一个 profile
@@ -587,6 +787,29 @@ mod tests {
 
         data.settings.normalize();
         assert_eq!(data.settings, AppSettings::default());
+    }
+
+    #[test]
+    fn saved_choices_survive_a_round_trip() {
+        let data = AppData {
+            settings: AppSettings {
+                picture_quality: PictureQuality::High,
+                refresh_rate: RefreshRate::Hz240,
+                fixed_frame_rate: true,
+                hardware_acceleration: false,
+                ..AppSettings::default()
+            },
+            ..AppData::default()
+        };
+        let text = serde_json::to_string(&data).unwrap();
+        assert!(text.contains("\"PictureQuality\":\"High\""));
+        assert!(text.contains("\"RefreshRate\":\"Hz240\""));
+        assert!(text.contains("\"FixedFrameRate\":true"));
+        assert!(text.contains("\"HardwareAcceleration\":false"));
+
+        let mut back: AppData = serde_json::from_str(&text).unwrap();
+        back.settings.normalize();
+        assert_eq!(back, data);
     }
 
     #[test]

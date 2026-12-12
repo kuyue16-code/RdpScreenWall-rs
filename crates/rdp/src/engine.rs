@@ -19,10 +19,13 @@ use crate::command::SessionCommand;
 use crate::error::{SessionError, describe};
 use crate::frame::Frame;
 use crate::manager::{ConnectError, DisconnectOutcome, SessionManager};
-use crate::session::{self, SessionParams, SessionStatus, StatusUpdate};
+use crate::session::{self, Hooks, SessionParams, SessionStatus, StatusUpdate};
 use crate::stats::StatsUpdate;
 
 pub type FrameReceiver = watch::Receiver<Option<Arc<Frame>>>;
+
+/// 「叫醒界面线程」的回调，见 [`Engine::with_wake`]。
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// 广播通道的接收端：状态一条，指标一条。
 ///
@@ -79,6 +82,8 @@ struct Supervisor {
     registry: Arc<Mutex<Registry>>,
     status_tx: broadcast::Sender<StatusUpdate>,
     stats_tx: broadcast::Sender<StatsUpdate>,
+    /// 交给每一条会话线程的东西：叫醒界面的回调、固定帧率的时间轴起点。
+    hooks: Hooks,
 }
 
 impl Supervisor {
@@ -121,6 +126,7 @@ impl Supervisor {
                         frames_tx,
                         supervisor.status_tx.clone(),
                         supervisor.stats_tx.clone(),
+                        supervisor.hooks.clone(),
                     )),
                     Err(source) => protocol_failure(format!("无法启动会话运行时：{source}")),
                 };
@@ -178,13 +184,26 @@ impl Default for Engine {
 
 impl Engine {
     /// 建好注册表与状态广播。启动失败只会发生在建线程时，那时会直接回报失败状态而不是返回错误。
+    ///
+    /// 这样建的引擎不会叫醒界面（探针一类的命令行程序自己轮询）；界面要用 [`Self::with_wake`]。
     pub fn new() -> Self {
+        Self::with_hooks(Hooks::without_wake())
+    }
+
+    /// 同 [`Self::new`]，但每发布一帧画面都会调用 `wake`——界面把自己的「请求重绘」注册进来，
+    /// 画面一到就能显示，不必等到下一次输入或定时重绘。
+    pub fn with_wake(wake: Wake) -> Self {
+        Self::with_hooks(Hooks::new(wake))
+    }
+
+    fn with_hooks(hooks: Hooks) -> Self {
         let (status_tx, _) = broadcast::channel(STATUS_CHANNEL_CAPACITY);
         let (stats_tx, _) = broadcast::channel(STATS_CHANNEL_CAPACITY);
         let supervisor = Supervisor {
             registry: Arc::new(Mutex::new(Registry::default())),
             status_tx,
             stats_tx,
+            hooks,
         };
         spawn_status_pump(&supervisor);
         Self { supervisor }

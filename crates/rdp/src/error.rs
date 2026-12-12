@@ -24,6 +24,9 @@ pub enum SessionError {
     SessionEnded { reason: String },
 }
 
+/// 协议错误的错误码。会话据此认出「开了线路压缩之后协议出错」，好关掉压缩重连一次。
+pub const PROTOCOL_FAILED: &str = "PROTOCOL-FAILED";
+
 /// 详情页显示用的结构化结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailureDetail {
@@ -82,7 +85,7 @@ pub fn describe(error: &SessionError) -> FailureDetail {
             suggestion: "确认目标机的远程桌面许可状态或宽限期；会话主机服务器需要有效的 CAL。",
         },
         SessionError::Protocol { reason } => FailureDetail {
-            code: "PROTOCOL-FAILED",
+            code: PROTOCOL_FAILED,
             message: format!("RDP 协议协商失败：{reason}。"),
             suggestion: "目标机的系统版本或安全设置可能不受支持；检查「仅允许运行网络级别身份验证的计算机连接」的设置。",
         },

@@ -2,6 +2,16 @@
 // 和主窗口并排出现。调试版保留控制台，方便看 stderr。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+//! 程序入口：创建主窗口并启动事件循环。
+//!
+//! 设置里的「硬件加速」在创建窗口的那一刻就要定下来——它决定用哪个图形适配器，窗口建好之后
+//! 换不了。所以这里先读一次配置；界面启动后 `app::App::new` 照常再读一遍。
+//!
+//! 「开启」沿用 eframe 的默认做法：由系统挑一个图形适配器（通常是显卡）。「关闭」是在系统列出的
+//! 适配器里专挑软件渲染器（Windows 自带的 WARP，设备类型是 CPU），画面全部由处理器画。
+//! 万一这台机器上一个软件渲染器都没有，程序就改用默认方式启动，并把设置改回去、在日志里
+//! 记一笔——否则使用者看到的会是双击之后什么都不发生。
+
 mod app;
 mod dialogs;
 mod focus;
@@ -12,9 +22,24 @@ mod sidebar;
 mod theme;
 mod wall;
 
+use std::sync::Arc;
+
 use eframe::egui;
+use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, wgpu};
+use eframe::wgpu::DeviceType;
+use rdp_wall_core::{log, store};
 
 fn main() -> eframe::Result<()> {
+    let hardware_acceleration = hardware_acceleration_at_startup();
+    match launch(hardware_acceleration) {
+        // 软件渲染这条路上出的任何启动错误都按「没有软件渲染器」处理：改回硬件加速再启动一次。
+        Err(error) if !hardware_acceleration => software_rendering_failed(&error),
+        outcome => outcome,
+    }
+}
+
+/// 启动主窗口，一直跑到使用者关闭它。
+fn launch(hardware_acceleration: bool) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RDP 屏幕墙")
@@ -25,6 +50,8 @@ fn main() -> eframe::Result<()> {
         // 远端，而剪贴板里只有文件时它连事件都不产生，远端就收不到 Ctrl+V。
         // 本地文本框用的那几个事件改由 `app::handle_keys` 按需触发。
         clipboard_shortcuts: false,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: wgpu_options(hardware_acceleration),
         ..Default::default()
     };
     eframe::run_native(
@@ -32,4 +59,103 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
     )
+}
+
+/// 软件渲染起不来：记日志、把设置改回硬件加速，再用默认方式启动一次。
+fn software_rendering_failed(error: &eframe::Error) -> eframe::Result<()> {
+    let store = store::resolve();
+    let mut data = store.load();
+    log::write(
+        store.directory(),
+        &format!("这台机器上软件渲染启动失败（{error}），已改回硬件加速"),
+    );
+    data.settings.hardware_acceleration = true;
+    if let Err(err) = store.save(&data) {
+        log::write(
+            store.directory(),
+            &format!("把「硬件加速」设置改回去失败：{err}"),
+        );
+    }
+    launch(true)
+}
+
+/// 启动那一刻设置里的「硬件加速」。配置读不出来时按默认（开启）。
+fn hardware_acceleration_at_startup() -> bool {
+    store::resolve().load().settings.hardware_acceleration
+}
+
+/// 建窗口用的渲染配置。
+///
+/// 开启时不做任何改动，就是 eframe 的默认配置。关闭时只换一件事：挑适配器的规则改成「专挑软件
+/// 渲染器」，其余（后端、设备参数、呈现方式）与默认完全相同。
+fn wgpu_options(hardware_acceleration: bool) -> WgpuConfiguration {
+    let mut options = WgpuConfiguration::default();
+    if !hardware_acceleration && let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        setup.native_adapter_selector = Some(Arc::new(software_adapter));
+    }
+    options
+}
+
+/// 在系统列出的适配器里挑软件渲染器；一个都没有时说明原因。
+fn software_adapter(
+    adapters: &[wgpu::Adapter],
+    _surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, String> {
+    adapters
+        .iter()
+        .find(|adapter| is_software(adapter.get_info().device_type))
+        .cloned()
+        .ok_or_else(|| format!("系统列出的 {} 个图形适配器里没有软件渲染器", adapters.len()))
+}
+
+/// 这个适配器是不是软件渲染器：画面由处理器算，不占用显卡。
+fn is_software(device_type: DeviceType) -> bool {
+    matches!(device_type, DeviceType::Cpu)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_software, software_adapter, wgpu_options};
+    use eframe::egui_wgpu::WgpuSetup;
+    use eframe::wgpu::DeviceType;
+
+    /// 软件渲染器在系统里的身份是「CPU」；显卡（独显、核显、虚拟显卡）都不算。
+    #[test]
+    fn only_cpu_adapters_count_as_software_rendering() {
+        assert!(is_software(DeviceType::Cpu));
+        for hardware in [
+            DeviceType::DiscreteGpu,
+            DeviceType::IntegratedGpu,
+            DeviceType::VirtualGpu,
+            DeviceType::Other,
+        ] {
+            assert!(!is_software(hardware), "{hardware:?}");
+        }
+    }
+
+    /// 开启硬件加速时不改动默认配置：挑适配器的规则保持 eframe 的原样。
+    #[test]
+    fn hardware_acceleration_leaves_the_default_selection_in_place() {
+        let WgpuSetup::CreateNew(setup) = wgpu_options(true).wgpu_setup else {
+            unreachable!("默认配置总是新建一套渲染环境")
+        };
+        assert!(setup.native_adapter_selector.is_none());
+    }
+
+    /// 关闭硬件加速时换成「专挑软件渲染器」的规则。
+    #[test]
+    fn turning_it_off_installs_the_software_selector() {
+        let WgpuSetup::CreateNew(setup) = wgpu_options(false).wgpu_setup else {
+            unreachable!("默认配置总是新建一套渲染环境")
+        };
+        assert!(setup.native_adapter_selector.is_some());
+    }
+
+    /// 一个适配器都没有时，错误信息要说人话：使用者据此知道是这台机器没有软件渲染器。
+    #[test]
+    fn without_any_adapter_the_selector_explains_why() {
+        let error = software_adapter(&[], None).expect_err("没有适配器可选");
+        assert!(error.contains("软件渲染器"), "实际：{error}");
+        assert!(error.contains('0'), "应报出系统列出了几个：{error}");
+    }
 }

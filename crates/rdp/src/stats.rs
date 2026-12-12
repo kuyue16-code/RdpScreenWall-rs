@@ -37,6 +37,22 @@ pub struct SessionStats {
     pub rx_bps: u64,
     /// 上行线路字节速率（字节/秒）。
     pub tx_bps: u64,
+    /// 这次连接实际使用的画质与线路设置。
+    pub setup: LinkSetup,
+}
+
+/// 这次连接实际使用的画质与线路设置。
+///
+/// 画质在连接时一次定下，中途不变；把它随每条指标带给界面，使用者不必去翻日志就能确认
+/// 设置有没有生效（「自动」选了哪一档、压缩是不是被自动关掉了）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkSetup {
+    /// 画质档位的名字；「自动」在这里已经换算成具体档位。
+    pub quality: &'static str,
+    /// 请求的颜色深度（位）。
+    pub color_depth: u8,
+    /// 是否向服务端启用了线路压缩。
+    pub compression: bool,
 }
 
 /// 指标采样通知。
@@ -93,6 +109,8 @@ pub struct Sampler {
     frames: u64,
     last: Option<WireTotals>,
     since: Instant,
+    /// 原样带进每一条指标里。
+    setup: LinkSetup,
 }
 
 impl Sampler {
@@ -101,6 +119,7 @@ impl Sampler {
         sink: broadcast::Sender<StatsUpdate>,
         probe: Option<TcpProbe>,
         started_at: Instant,
+        setup: LinkSetup,
     ) -> Self {
         Self {
             host_id,
@@ -109,6 +128,7 @@ impl Sampler {
             frames: 0,
             last: None,
             since: started_at,
+            setup,
         }
     }
 
@@ -136,6 +156,7 @@ impl Sampler {
             fps: u16::try_from(per_second(self.frames, 0, elapsed)).unwrap_or(u16::MAX),
             rx_bps,
             tx_bps,
+            setup: self.setup,
         };
         self.last = info.map(|info| WireTotals {
             bytes_in: info.BytesIn,
@@ -227,7 +248,17 @@ mod tests {
     fn sampler(probe: Option<TcpProbe>) -> (Sampler, broadcast::Receiver<StatsUpdate>, Instant) {
         let (sink, receiver) = broadcast::channel::<StatsUpdate>(8);
         let started = Instant::now();
-        let sampler = Sampler::new("win10-1".to_owned(), sink, probe, started);
+        let sampler = Sampler::new(
+            "win10-1".to_owned(),
+            sink,
+            probe,
+            started,
+            LinkSetup {
+                quality: "高清",
+                color_depth: 24,
+                compression: true,
+            },
+        );
         (sampler, receiver, started)
     }
 
@@ -291,6 +322,10 @@ mod tests {
         assert_eq!(stats.rtt_us, None);
         assert_eq!((stats.rx_bps, stats.tx_bps), (0, 0));
         assert_eq!(stats.fps, 1);
+        // 连接时定下的画质与压缩设置原样带在每一条指标里，界面用它提示这次用的是哪一档。
+        assert_eq!(stats.setup.quality, "高清");
+        assert_eq!(stats.setup.color_depth, 24);
+        assert!(stats.setup.compression);
     }
 
     /// 窗口是滑动的：上一秒数过的帧不能重复算进这一秒。

@@ -19,6 +19,9 @@ ironrdp = { version = "0.17.0", features = [
 ] }
 # 会话任务跑在 tokio 上：服务端来包与 UI 指令用 select! 平等竞争，鼠标动一下就能立刻发出去。
 ironrdp-tokio = "0.10"
+# 线路压缩（MPPC）的解压器。会话库在连接建立时会自己建一个，但动态分辨率触发的重新激活
+# 要重建快速路径处理器，那时得由本工程按协商结果再建一个（参考实现在这里把它丢了）。
+ironrdp-bulk = "0.1"
 # TLS 用 Windows 自带的 SChannel（ironrdp-tls 的 native-tls 后端）：本工程只跑 Windows，
 # 纯 Rust FFI，不需要 NASM，也不需要 C 编译器（rustls 的 ring / aws-lc-rs 都要编 C）。
 ironrdp-tls = { version = "0.3", features = ["native-tls"] }
