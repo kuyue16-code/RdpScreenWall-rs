@@ -9,7 +9,7 @@
 ![License MIT](https://img.shields.io/badge/license-MIT-green.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4.svg)
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)
-![Tests](https://img.shields.io/badge/unit%20tests-173-brightgreen.svg)
+![Tests](https://img.shields.io/badge/unit%20tests-178-brightgreen.svg)
 
 > **状态：开发中。** [RdpScreenWall](https://github.com/kuyue16-code/RdpScreenWall)（C# / WinForms）仍是日常使用的发布版本；
 > 本仓库按子项目逐项对齐它的功能，目前**单台主机已完整可用**（连接、画面、键鼠、剪贴板、动态分辨率）。
@@ -43,6 +43,7 @@ C# 版把远程桌面托管在 `mstscax` ActiveX 里，显示质量长期受宿�
 | 批量导入（CSV / TXT / 粘贴、多分隔符、引号字段、表头忽略、重复检测、实时预览） | ✅ |
 | 屏幕墙网格（每行 1–20 台、16:9 / 4:3、随窗口自适应） | ✅ |
 | 每格实时指标（TCP RTT 延迟 / 帧率 / 上下行带宽）与格内连接按钮 | ✅ 界面已核对，数值待真机 |
+| 屏幕墙内直接操作远端（选中即操作：移动 / 左键 / 中键 / 侧键） | ✅ 已实现，操作手感待真机 |
 | 侧栏宽度拖动与隐藏恢复、放大查看状态机 | ✅ |
 | 连接：TCP → TLS 1.2/1.3 →（NLA / CredSSP：NTLM） | ✅ 真机验证 |
 | 画面渲染、键鼠输入、滚轮、指针坐标换算 | ✅ 真机验证 |
@@ -78,7 +79,7 @@ cargo build --release
 ### 测试
 
 ```powershell
-cargo test --release --workspace   # 173 项：core 37 / rdp 70 / ui 66
+cargo test --release --workspace   # 178 项：core 37 / rdp 70 / ui 71
 cargo clippy --workspace --all-targets --release -- -D warnings
 cargo fmt --all --check
 ```
@@ -123,6 +124,7 @@ UI 线程：取最新帧 → 更新纹理 → 请求重绘
 - **一台主机一条 OS 线程**，而不是共享运行时里的任务——ironrdp-async 的连接序列把 `&dyn PduHint` 带过 await，future 不是 `Send`。
 - **帧是整帧快照**，只传「最新一帧」：界面跟不上时中间帧被覆盖，会话线程不会因为界面而堆积。
 - **剪贴板后端的事件挂在隐藏窗口的子类化过程里**，会话线程不取消息就永远收不到 `WM_CLIPBOARDUPDATE`，所以在 `select!` 里按 100ms 泵一次。
+- **鼠标归属按视图分开**：放大视图整块画面都归远端；屏幕墙里只发移动与左 / 中 / 侧键，滚轮留给网格翻页、右键留给格子菜单。否则滚一下是远端和网格各滚一次，格子菜单也弹不出来。
 - **动态分辨率三重节流**（尺寸连续保持 300ms、与上次相差超过 5% 且不少于 32px、没有请求在等回音）：改一次远端分辨率要走 Deactivate All → 重新激活，实测冻结 350ms；不加节流时拖一下窗口边框就是每秒十几次冻结。
 
 ## 配置与兼容
@@ -139,6 +141,7 @@ UI 线程：取最新帧 → 更新纹理 → 请求重绘
 | 连续画面约 30–35 fps | 走 RDP 位图更新通道，IronRDP 尚未支持 RemoteFX / GFX。客户端侧不是瓶颈：实测界面收到的帧号与会话发出的只差 1–2 帧、会话线程 88% 空闲、输入到第一帧 5–8ms（数据见 design.md §13.3） |
 | 没有音频重定向 | 未启用 RDPSND |
 | `Esc` / `F11` 只作用于本地，不转发远端 | 放大视图必须随时有一个能退出的键 |
+| 屏幕墙里的滚轮与右键不发远端 | 滚轮是网格在翻页、右键是格子菜单；要滚远端页面或用远端右键菜单，双击放大那一格 |
 | 小键盘按主键区扫描码发送 | egui 只给逻辑键，分不清物理键位 |
 | 中文输入法未验证 | 排在子项目 4 |
 | `tracing` 还没落进 `app.log` | 子项目 4；现在排障用探针示例 |
