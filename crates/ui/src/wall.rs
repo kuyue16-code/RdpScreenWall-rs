@@ -26,14 +26,72 @@ const IMAGE_TINT: egui::Color32 = egui::Color32::WHITE;
 /// 完整覆盖一张纹理的 UV。
 const FULL_UV: egui::Rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
+/// 指针事件的归属规则：屏幕墙和放大视图对「滚轮」「右键」的处理不一样。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PointerRules {
+    /// 滚轮发给远端还是留给本地。屏幕墙里滚轮是网格自己在翻页，不能抢。
+    wheel: bool,
+    /// 右键发给远端还是留给本地。屏幕墙里右键是这一格的菜单，不能抢。
+    secondary: bool,
+}
+
+/// 放大视图里整块画面都是远端的。
+const FOCUS_RULES: PointerRules = PointerRules {
+    wheel: true,
+    secondary: true,
+};
+
+/// 屏幕墙里只转发移动与左/中/侧键，右键和滚轮留在本地。
+const GRID_RULES: PointerRules = PointerRules {
+    wheel: false,
+    secondary: false,
+};
+
 /// 绘制屏幕墙：工具栏 + 可滚动的格子网格（每格一路远程画面）。
+///
+/// 选中一格之后，鼠标停在这格的画面上就能直接操作远端，不必先放大。
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let operating = operating_target(app, ui.ctx());
     egui::CentralPanel::default()
         .frame(egui::Frame::central_panel(ui.style()).fill(theme::BG))
         .show(ui, |ui| {
             toolbar(ui, app);
-            grid(ui, app);
+            grid(ui, app, operating.as_deref());
         });
+}
+
+/// 屏幕墙里「鼠标即操作」是哪一台：上一帧选中的那格。
+///
+/// 对话框或格子菜单开着时返回 `None`：那些点击属于弹窗，顺手发到远端桌面上会点错东西。
+fn operating_target(app: &App, ctx: &egui::Context) -> Option<String> {
+    if app.host_dialog.is_some()
+        || app.confirm_delete.is_some()
+        || app.bulk_dialog.is_some()
+        || app.failure.is_some()
+        || app.settings_open
+        || egui::Popup::is_any_open(ctx)
+    {
+        return None;
+    }
+    app.selected.clone()
+}
+
+/// 鼠标停在画面里的那一格。移出画面这一刻要让会话放开按住的键鼠，否则远端会卡在拖拽状态。
+fn note_pointer_picture(app: &mut App, on_picture: Option<&str>) {
+    let previous = app.pointer_on.take();
+    if let Some(host_id) = previous.as_deref() {
+        if Some(host_id) != on_picture {
+            app.live
+                .send(host_id, SessionCommand::Pointer(PointerEvent::Left));
+        }
+    }
+    app.pointer_on = on_picture.map(str::to_owned);
+}
+
+/// 鼠标指针当前是否落在某个矩形里。
+fn pointer_inside(ctx: &egui::Context, rect: egui::Rect) -> bool {
+    ctx.input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| rect.contains(pos))
 }
 
 /// 放大视图：顶部「返回屏幕墙」条 + 主机标题 + 这一路的远程画面。
@@ -129,14 +187,10 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                 forward_keyboard(app, &tile.id, ui.ctx());
             }
             if let (Some(desktop), Some(rect)) = (tile.desktop, picture) {
-                forward_pointer(app, &tile.id, rect, desktop, ui.ctx());
+                forward_pointer(app, &tile.id, rect, desktop, ui.ctx(), FOCUS_RULES);
             }
-            // 鼠标离开画面那一刻要让会话放开按住的键鼠。
-            if app.pointer_in_picture && !response.hovered() {
-                app.live
-                    .send(&tile.id, SessionCommand::Pointer(PointerEvent::Left));
-            }
-            app.pointer_in_picture = response.hovered();
+            let inside = picture.is_some_and(|rect| pointer_inside(ui.ctx(), rect));
+            note_pointer_picture(app, inside.then_some(tile.id.as_str()));
             request_dynamic_resize(app, &tile, area);
         });
 }
@@ -318,7 +372,7 @@ fn hint_for(status: Option<&SessionStatus>) -> &'static str {
     }
 }
 
-fn grid(ui: &mut egui::Ui, app: &mut App) {
+fn grid(ui: &mut egui::Ui, app: &mut App, operating: Option<&str>) {
     let tiles = collect_tiles(app);
     let available = ui.available_size_before_wrap();
     // 纵向滚动条会占掉一点宽度，先预留出来，避免最后一列被裁掉。
@@ -333,6 +387,7 @@ fn grid(ui: &mut egui::Ui, app: &mut App) {
         HEADER_HEIGHT,
     );
 
+    let mut pointer_on_picture = false;
     egui::ScrollArea::vertical()
         .id_salt("wall-grid")
         .auto_shrink([false, false])
@@ -351,18 +406,30 @@ fn grid(ui: &mut egui::Ui, app: &mut App) {
                 for row in tiles.chunks(layout.columns as usize) {
                     ui.horizontal(|ui| {
                         for tile in row {
-                            tile_widget(ui, app, tile, &layout);
+                            pointer_on_picture |= tile_widget(ui, app, tile, &layout, operating);
                         }
                     });
                 }
             });
         });
+    // 只有 operating 那一格会返回 true，所以这里直接沿用它的 ID。
+    let on_picture = if pointer_on_picture { operating } else { None };
+    note_pointer_picture(app, on_picture);
 }
 
-fn tile_widget(ui: &mut egui::Ui, app: &mut App, tile: &Tile, layout: &TileLayout) {
+/// 画一格远程画面。返回值：鼠标当前是否正停在这格「可操作」的画面上。
+fn tile_widget(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    tile: &Tile,
+    layout: &TileLayout,
+    operating: Option<&str>,
+) -> bool {
     let size = egui::vec2(layout.tile_width, layout.tile_height);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let selected = app.selected.as_deref() == Some(tile.id.as_str());
+    let operated = operating == Some(tile.id.as_str());
+    let mut picture: Option<egui::Rect> = None;
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -488,7 +555,8 @@ fn tile_widget(ui: &mut egui::Ui, app: &mut App, tile: &Tile, layout: &TileLayou
         }
 
         // 画面区：有帧就按比例画满，没帧才显示状态文字。
-        if draw_surface(ui, body, tile).is_none() {
+        picture = draw_surface(ui, body, tile);
+        if picture.is_none() {
             let mut body_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(body.shrink(4.0))
@@ -513,14 +581,39 @@ fn tile_widget(ui: &mut egui::Ui, app: &mut App, tile: &Tile, layout: &TileLayou
                 }
             }
         }
+
+        // 操作目标那一格把画面描一圈亮边：屏幕上要能看出左键会发到哪台机器。
+        if let (true, Some(picture)) = (operated, picture) {
+            ui.painter().rect_stroke(
+                picture,
+                0.0,
+                egui::Stroke::new(2.0, theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
 
     if response.clicked() {
+        // 第一次点中这格只是选中它；从下一帧起鼠标就发到这台机器上。
+        if !selected {
+            app.status = format!(
+                "已选中「{}」：鼠标移到画面上即可直接操作，右键仍是本地菜单",
+                tile.name
+            );
+        }
         app.selected = Some(tile.id.clone());
     }
     // 双击进入放大视图。
     if response.double_clicked() {
         app.enter_focus(&tile.id);
+    }
+
+    let mut pointer_on_picture = false;
+    if operated {
+        if let (Some(desktop), Some(picture)) = (tile.desktop, picture) {
+            forward_pointer(app, &tile.id, picture, desktop, ui.ctx(), GRID_RULES);
+            pointer_on_picture = pointer_inside(ui.ctx(), picture);
+        }
     }
 
     response.context_menu(|ui| {
@@ -543,6 +636,7 @@ fn tile_widget(ui: &mut egui::Ui, app: &mut App, tile: &Tile, layout: &TileLayou
             ui.close();
         }
     });
+    pointer_on_picture
 }
 
 /// 按比例画出一路的远程画面，返回实际绘制区域（鼠标坐标要按这块换算）。
@@ -568,13 +662,14 @@ fn draw_surface(ui: &mut egui::Ui, area: egui::Rect, tile: &Tile) -> Option<egui
     Some(rect)
 }
 
-/// 鼠标事件转发给这一路会话：只要鼠标在画面上就转，不需要先点一下。
+/// 把这一帧的鼠标事件发给这一路会话：只要鼠标在那块画面上就转，不需要先点一下。
 fn forward_pointer(
     app: &mut App,
     host_id: &str,
     picture: egui::Rect,
     desktop: (u16, u16),
     ctx: &egui::Context,
+    rules: PointerRules,
 ) {
     let viewport = Viewport {
         draw_width: picture.width(),
@@ -585,51 +680,62 @@ fn forward_pointer(
         },
     };
     let events: Vec<egui::Event> = ctx.input(|input| input.events.clone());
+    for event in pointer_events(&events, picture, &viewport, rules) {
+        app.live.send(host_id, SessionCommand::Pointer(event));
+    }
+}
+
+/// 把 egui 的原始指针事件翻成要发给某一路的指针事件，只认落在这块画面里的。
+///
+/// 拆成纯函数是为了能脱离窗口测：按下之前一定要先报坐标（ironrdp 的输入状态机用的是它记住的
+/// 那个位置），右键与滚轮归谁则由 `rules` 决定。
+fn pointer_events(
+    events: &[egui::Event],
+    picture: egui::Rect,
+    viewport: &Viewport,
+    rules: PointerRules,
+) -> Vec<PointerEvent> {
+    let mut out = Vec::new();
     for event in events {
         match event {
-            egui::Event::PointerMoved(position) if picture.contains(position) => {
-                let (x, y) = desktop_point(&viewport, picture, position);
-                app.live.send(
-                    host_id,
-                    SessionCommand::Pointer(PointerEvent::Moved { x, y }),
-                );
+            egui::Event::PointerMoved(position) if picture.contains(*position) => {
+                let (x, y) = desktop_point(viewport, picture, *position);
+                out.push(PointerEvent::Moved { x, y });
             }
             egui::Event::PointerButton {
                 pos,
                 button,
                 pressed,
                 ..
-            } if picture.contains(pos) => {
+            } if picture.contains(*pos) => {
+                if *button == egui::PointerButton::Secondary && !rules.secondary {
+                    continue;
+                }
                 // 先报坐标再报按键：ironrdp 的输入状态机用的是它记住的那个位置。
-                let (x, y) = desktop_point(&viewport, picture, pos);
-                app.live.send(
-                    host_id,
-                    SessionCommand::Pointer(PointerEvent::Moved { x, y }),
-                );
-                if let Some(button) = pointer_button(button) {
-                    app.live.send(
-                        host_id,
-                        SessionCommand::Pointer(PointerEvent::Button { button, pressed }),
-                    );
+                let (x, y) = desktop_point(viewport, picture, *pos);
+                out.push(PointerEvent::Moved { x, y });
+                if let Some(button) = pointer_button(*button) {
+                    out.push(PointerEvent::Button {
+                        button,
+                        pressed: *pressed,
+                    });
                 }
             }
-            egui::Event::MouseWheel { unit, delta, .. } => {
+            egui::Event::MouseWheel { unit, delta, .. } if rules.wheel => {
                 let (vertical, amount) = if delta.y.abs() >= delta.x.abs() {
                     (true, delta.y)
                 } else {
                     (false, delta.x)
                 };
-                let notches = input_map::wheel_notches(unit, amount);
+                let notches = input_map::wheel_notches(*unit, amount);
                 if notches != 0 {
-                    app.live.send(
-                        host_id,
-                        SessionCommand::Pointer(PointerEvent::Wheel { vertical, notches }),
-                    );
+                    out.push(PointerEvent::Wheel { vertical, notches });
                 }
             }
             _ => {}
         }
     }
+    out
 }
 
 /// 画面在窗口里被居中缩放，坐标换算的原点因此是画面矩形的左上角，不是整个可用区域。
@@ -676,4 +782,116 @@ fn request_dynamic_resize(app: &mut App, tile: &Tile, area: egui::Vec2) {
     };
     app.live
         .request_resize(&tile.id, tile.display_mode, width, height);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 画面区域 200×100 逻辑像素，对应远程桌面 1280×640：两个轴都是 6.4 倍。
+    fn picture() -> egui::Rect {
+        egui::Rect::from_min_max(egui::pos2(100.0, 50.0), egui::pos2(300.0, 150.0))
+    }
+
+    fn viewport() -> Viewport {
+        Viewport {
+            draw_width: 200.0,
+            draw_height: 100.0,
+            desktop: DesktopSize {
+                width: 1280,
+                height: 640,
+            },
+        }
+    }
+
+    fn button_event(button: egui::PointerButton, pressed: bool, at: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn wheel_event(delta: egui::Vec2) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        }
+    }
+
+    #[test]
+    fn a_move_inside_the_picture_becomes_a_desktop_point() {
+        let events = [egui::Event::PointerMoved(egui::pos2(200.0, 100.0))];
+        assert_eq!(
+            pointer_events(&events, picture(), &viewport(), FOCUS_RULES),
+            vec![PointerEvent::Moved { x: 640, y: 320 }]
+        );
+    }
+
+    #[test]
+    fn a_move_outside_the_picture_is_not_forwarded() {
+        // 标题栏、格子间距、格子之间的那条 GAP 都在这块画面之外。
+        let events = [
+            egui::Event::PointerMoved(egui::pos2(99.0, 100.0)),
+            egui::Event::PointerMoved(egui::pos2(200.0, 151.0)),
+        ];
+        assert!(pointer_events(&events, picture(), &viewport(), FOCUS_RULES).is_empty());
+    }
+
+    #[test]
+    fn a_press_reports_the_position_before_the_button() {
+        // ironrdp 的输入状态机按它记住的那个位置落键，坐标晚一步就点到别处。
+        let events = [button_event(
+            egui::PointerButton::Primary,
+            true,
+            egui::pos2(150.0, 75.0),
+        )];
+        assert_eq!(
+            pointer_events(&events, picture(), &viewport(), GRID_RULES),
+            vec![
+                PointerEvent::Moved { x: 320, y: 160 },
+                PointerEvent::Button {
+                    button: PointerButton::Left,
+                    pressed: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_grid_keeps_the_right_click_for_its_own_tile_menu() {
+        let events = [button_event(
+            egui::PointerButton::Secondary,
+            true,
+            egui::pos2(150.0, 75.0),
+        )];
+        assert!(pointer_events(&events, picture(), &viewport(), GRID_RULES).is_empty());
+        assert_eq!(
+            pointer_events(&events, picture(), &viewport(), FOCUS_RULES),
+            vec![
+                PointerEvent::Moved { x: 320, y: 160 },
+                PointerEvent::Button {
+                    button: PointerButton::Right,
+                    pressed: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_grid_leaves_the_wheel_to_the_wall_itself() {
+        let events = [wheel_event(egui::vec2(0.0, 24.0))];
+        assert!(pointer_events(&events, picture(), &viewport(), GRID_RULES).is_empty());
+        assert_eq!(
+            pointer_events(&events, picture(), &viewport(), FOCUS_RULES),
+            vec![PointerEvent::Wheel {
+                vertical: true,
+                notches: 1,
+            }]
+        );
+    }
 }

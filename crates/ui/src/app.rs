@@ -38,8 +38,9 @@ pub struct App {
     pub live: Live,
     /// 连接失败详情对话框（`None` 表示没有待显示的失败）。
     pub failure: Option<Failure>,
-    /// 放大视图里鼠标是否停在画面上：靠它认出「移出画面」的那一刻，发一次放开键鼠。
-    pub pointer_in_picture: bool,
+    /// 上一帧鼠标停在谁的画面里：靠它认出「移出画面」的那一刻，发一次放开键鼠。
+    /// 只有 `wall::note_pointer_picture` 会写它，两个视图共用这条规则。
+    pub pointer_on: Option<String>,
     /// 设置窗口是否打开。
     pub settings_open: bool,
 }
@@ -62,7 +63,7 @@ impl App {
             focus: FocusState::default(),
             live: Live::new(),
             failure: None,
-            pointer_in_picture: false,
+            pointer_on: None,
             settings_open: false,
         };
         if app.data.settings.auto_connect_on_startup {
@@ -168,7 +169,6 @@ impl App {
     pub fn enter_focus(&mut self, id: &str) {
         self.selected = Some(id.to_owned());
         self.focus.enter(id);
-        self.pointer_in_picture = false;
         self.status = format!("已放大查看「{}」", self.display_name_of(id));
     }
 
@@ -176,7 +176,6 @@ impl App {
     pub fn exit_focus(&mut self) {
         if self.focus.current().is_some() {
             self.focus.exit();
-            self.pointer_in_picture = false;
             self.status = "已返回屏幕墙".into();
         }
     }
@@ -186,7 +185,6 @@ impl App {
         let was_focused = self.focus.is_focused(id);
         self.focus.toggle(id);
         self.selected = Some(id.to_owned());
-        self.pointer_in_picture = false;
         self.status = if was_focused {
             "已返回屏幕墙".into()
         } else {
