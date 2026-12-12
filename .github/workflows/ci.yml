@@ -16,7 +16,18 @@ jobs:
     name: fmt · clippy · test
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      # 这个仓库是 SHA-256 对象格式（`git rev-parse HEAD` 出来是 64 位十六进制）。actions/checkout
+      # 先用默认格式（SHA-1）建库、再按事件里的 oid 抓取，SHA-1 的库装不下这个对象，于是每一步都停在
+      # 「fatal: couldn't find remote ref <sha>」。这里自己检出，把对象格式说清楚。
+      - name: 检出
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git init --object-format=sha256 --initial-branch="$GITHUB_REF_NAME" .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --force FETCH_HEAD
+        shell: bash
 
       - name: 安装 Rust（含 rustfmt / clippy）
         uses: dtolnay/rust-toolchain@stable
