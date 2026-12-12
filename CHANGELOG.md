@@ -5,6 +5,36 @@
 看得见的东西升次版本号；**修一个小 bug 也升一次号，走补丁位（`0.2.0` → `0.2.1`）**，让「这次到底
 改了什么」在角标上就能看出来。
 
+## 0.8.0 — 2026-12-12
+
+### 新增
+
+- **剪贴板文件转发（本地 → 远端）**：在本地桌面 Ctrl+C 文件，到放大视图里点一下画面再
+  Ctrl+V，文件直接粘贴进远程桌面（远端资源管理器弹拷贝进度框）。实现见
+  `clipboard/fileclip`：native 后端对文件剪贴板是空壳，在它外面套一层装饰器——
+  会话线程在消息泵节拍上发现剪贴板序列号变化且有 CF_HDROP，就把文件清单经同一条通道
+  发 `SendInitiateFileCopy`（排在 native 刚发的文本 FormatList 之后，远端最终看到文件列表）；
+  描述符的延迟渲染、Preferred DropEffect、Lock 快照、锁超时清理都在协议层 `ironrdp-cliprdr`
+  里现成；远端 `FileContentsRequest`（要大小 / 要分片）由装饰器按「通告下标 ↔ 本地路径」
+  读盘回包，越界与读失败回协议错误而不是挂起。能力协商由装饰器补上
+  `STREAM_FILECLIP_ENABLED + CAN_LOCK_CLIPDATA + HUGE_FILE_SUPPORT`（native 报空能力，
+  不补这条路根本不打开）。
+- 批量导入的空剪贴板提示顺带指路：「复制的是文件时，请在放大视图里点一下画面，再按
+  Ctrl+V 粘贴到远程桌面」。
+
+v1 边界：只转发普通文件——复制文件夹不进通告（混选时只公告其中的文件，目录的子流协议
+留给后续）；远端 → 本地的文件下载不做（文本方向已可用）；远端组策略关掉剪贴板重定向时
+文件与文本一起失效。
+
+### 验证
+
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace`（196 项，新增 fileclip 单测 6 个：SIZE 回长度、RANGE 回字节片、
+  越界下标回错误、超 64MiB 分片拒绝、目录 / 不存在条目过滤且保序、wire 名长度滤网）全绿。
+- 端到端需要真实 Windows 靶机协商能力，本轮未连靶实测；手动验证路径：连上任一 Windows
+  主机 → 本地复制一个文件 → 放大视图点画面 → Ctrl+V。协议映射
+  （`SendInitiateFileCopy` / `SendFileContentsResponse`）与既有通道代码同路。
+
 ## 0.7.0 — 2026-12-12
 
 ### 新增
