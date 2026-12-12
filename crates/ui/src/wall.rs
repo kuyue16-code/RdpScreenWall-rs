@@ -597,14 +597,15 @@ fn tile_widget(
         // 第一次点中这格只是选中它；从下一帧起鼠标就发到这台机器上。
         if !selected {
             app.status = format!(
-                "已选中「{}」：鼠标移到画面上即可直接操作，右键仍是本地菜单",
+                "已选中「{}」：鼠标移到画面上即可直接操作，双击标题栏才放大",
                 tile.name
             );
         }
         app.selected = Some(tile.id.clone());
     }
-    // 双击进入放大视图。
-    if response.double_clicked() {
+    // 双击画面是要发给远端的双击，本地不抢；放大只由双击标题栏（或画面以外的留白）触发。
+    let picture_under_pointer = picture.is_some_and(|rect| pointer_inside(ui.ctx(), rect));
+    if response.double_clicked() && !picture_under_pointer {
         app.enter_focus(&tile.id);
     }
 
