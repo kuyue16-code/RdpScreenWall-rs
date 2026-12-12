@@ -4336,7 +4336,7 @@ dependencies = [
 
 [[package]]
 name = "rdp_wall_core"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -4350,7 +4350,7 @@ dependencies = [
 
 [[package]]
 name = "rdp_wall_rdp"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "ironrdp",
@@ -4366,7 +4366,7 @@ dependencies = [
 
 [[package]]
 name = "rdp_wall_ui"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "eframe",
  "egui",
