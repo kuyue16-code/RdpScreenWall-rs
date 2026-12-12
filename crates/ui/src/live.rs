@@ -106,8 +106,9 @@ impl BitrateUnit {
     }
 }
 
-/// 带宽文案。Mbps 按比特说（网络惯例），不到 1Mb/s 退回 kb/s；MB/s 按字节说，
-/// 不到 1MB/s 退回 KB/s——两种单位各自的「小数值退回小单位」规则一致，读的人不用换算。
+/// 带宽文案。Mbps 按比特说（网络惯例，档位记号与设置里的「Mbps」保持一致），不到 1Mb/s
+/// 退回 Kbps；MB/s 按字节说，不到 1MB/s 退回 KB/s——两种单位各自的「小数值退回小单位」
+/// 规则一致，读的人不用换算。
 pub fn format_bitrate(bytes_per_sec: u64, unit: BitrateUnit) -> String {
     match unit {
         BitrateUnit::Megabits => {
@@ -115,11 +116,11 @@ pub fn format_bitrate(bytes_per_sec: u64, unit: BitrateUnit) -> String {
             const MEGABIT: f64 = 1_000_000.0;
             let bits = bytes_per_sec as f64 * 8.0;
             if bits >= MEGABIT {
-                format!("{:.1}Mb/s", bits / MEGABIT)
+                format!("{:.1}Mbps", bits / MEGABIT)
             } else if bits >= KILOBIT {
-                format!("{:.0}kb/s", bits / KILOBIT)
+                format!("{:.0}Kbps", bits / KILOBIT)
             } else {
-                format!("{bits:.0}b/s")
+                format!("{bits:.0}bps")
             }
         }
         BitrateUnit::Megabytes => {
@@ -529,9 +530,10 @@ mod tests {
 
     #[test]
     fn bandwidth_switches_unit_at_a_megabit() {
-        assert_eq!(format_bitrate(437_500, BitrateUnit::Megabits), "3.5Mb/s");
-        assert_eq!(format_bitrate(2_000, BitrateUnit::Megabits), "16kb/s");
-        assert_eq!(format_bitrate(100, BitrateUnit::Megabits), "800b/s");
+        // 记号与设置里的「Mbps」一致；小值退 Kbps / bps，不再用「Mb/s」这种两套写法混着来。
+        assert_eq!(format_bitrate(437_500, BitrateUnit::Megabits), "3.5Mbps");
+        assert_eq!(format_bitrate(2_000, BitrateUnit::Megabits), "16Kbps");
+        assert_eq!(format_bitrate(100, BitrateUnit::Megabits), "800bps");
     }
 
     /// MB/s 档按字节计：和文件管理器里的传输速度对得上，不用再心算 ×8；
@@ -560,7 +562,7 @@ mod tests {
                 MetricsLevel::Full,
                 BitrateUnit::Megabits
             ),
-            "12ms · 24fps · 3.5Mb/s"
+            "12ms · 24fps · 3.5Mbps"
         );
         assert_eq!(
             metrics_text(
@@ -601,7 +603,7 @@ mod tests {
     fn the_tooltip_splits_the_two_directions() {
         assert_eq!(
             metrics_tooltip(&stats(None, 0, 375_000, 125_000), BitrateUnit::Megabits),
-            "下行 3.0Mb/s · 上行 1.0Mb/s"
+            "下行 3.0Mbps · 上行 1.0Mbps"
         );
         assert_eq!(
             metrics_tooltip(&stats(None, 0, 375_000, 125_000), BitrateUnit::Megabytes),

@@ -79,6 +79,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             }
+            // 手还悬在窗口上方：松手前就把「这一批会送给谁」讲清楚，也是拖拽事件确实
+            // 进了窗口的证据。
+            let hovering = ui.ctx().input(|input| input.raw.hovered_files.len());
+            if hovering > 0 {
+                let text = match app.selected.as_deref() {
+                    Some(id) => format!(
+                        "松开：把 {hovering} 个文件复制给「{}」",
+                        app.display_name_of(id)
+                    ),
+                    None => {
+                        format!("拖入了 {hovering} 个文件 —— 先选中一台主机，再松手")
+                    }
+                };
+                paint_drop_banner(ui, &text);
+            }
         });
 }
 
@@ -308,6 +323,13 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                 let modals = modals_open(app, ui.ctx());
                 hand_off_files(app, &tile.id, drops, ui.ctx(), !modals);
             }
+            let hovering = ui.ctx().input(|input| input.raw.hovered_files.len());
+            if hovering > 0 {
+                paint_drop_banner(
+                    ui,
+                    &format!("松开：把 {hovering} 个文件复制给「{}」", tile.name),
+                );
+            }
         });
 }
 
@@ -506,6 +528,31 @@ fn measured_right_width(ui: &egui::Ui, metrics: &str, resolution: &str, tile_wid
             .x
     };
     (width(resolution).max(width(metrics)) + 12.0).min((tile_width - 96.0).max(56.0))
+}
+
+/// 拖拽悬停提示条：画在中央区域顶部居中。松手前就能确认「这一批会送给谁」，
+/// 同时它也是证据——横幅出现了，说明系统的拖拽事件确实进了本窗口。
+fn paint_drop_banner(ui: &egui::Ui, text: &str) {
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(theme::size::SUBHEAD),
+        theme::TEXT,
+    );
+    let anchor = ui.max_rect();
+    let size = galley.size() + egui::vec2(24.0, 14.0);
+    let rect = egui::Rect::from_center_size(
+        egui::pos2(anchor.center().x, anchor.top() + size.y / 2.0 + 12.0),
+        size,
+    );
+    painter.rect_filled(rect, 8.0, theme::SURFACE_2);
+    painter.rect_stroke(
+        rect,
+        8.0,
+        egui::Stroke::new(1.5, theme::ACCENT),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + egui::vec2(12.0, 7.0), galley, theme::TEXT);
 }
 
 fn grid(
@@ -929,21 +976,36 @@ fn pointer_button(button: egui::PointerButton) -> Option<PointerButton> {
 }
 
 /// 键盘事件只有在画面拿到键盘焦点后才转发，免得本地界面还在输东西就发到远端。
+///
+/// Ctrl+C / X / V 是特例，也是真机踩出来的坑：egui-winit 在**按下**那一刻就把这三个组合
+/// 键吞掉（`clipboard_shortcuts`，剪贴板里只有文件时连 `Event::Paste` 都不发），能送进
+/// 应用的只有字母的**松开**事件——而 ironrdp 的输入状态机会把没有配对的松开当「状态未变」
+/// 丢弃，远端于是只按下了 Ctrl。统一改在「字母抬起」这一下补全一击：此刻 Ctrl 还物理按
+/// 在远端手里，发一次字母按下 + 抬起，远端就在这一下完成复制 / 剪切 / 粘贴。
+/// 空、文本、文件三种剪贴板内容因此走的是同一条路。
 fn forward_keyboard(app: &mut App, host_id: &str, ctx: &egui::Context) {
     let events: Vec<egui::Event> = ctx.input(|input| input.events.clone());
     for event in events {
         match event {
+            egui::Event::Key {
+                key,
+                pressed: false,
+                modifiers,
+                ..
+            } if modifiers.command && matches!(key, egui::Key::C | egui::Key::V | egui::Key::X) => {
+                if let Some(tap) = clipboard_letter_tap(key) {
+                    for event in tap {
+                        app.live.send(host_id, SessionCommand::Keyboard(event));
+                    }
+                }
+            }
+            // 这三个伪事件不带按键信息，发送归上面的松开分支；这里只是别让它们漏到别处。
+            egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => {}
             egui::Event::Key { key, pressed, .. } => {
                 for event in input_map::key_events(key, pressed) {
                     app.live.send(host_id, SessionCommand::Keyboard(event));
                 }
             }
-            // egui-winit 把 Ctrl+C / X / V 换成这三个事件，Key 版本根本不会送进来——
-            // 转发远端时还原成「Ctrl + 字母」扫描码。文件粘贴到远端的键盘通路就走这里；
-            // 漏掉它们时远端只会收到「什么都没按」，右键菜单反而是好的（0.9.0 的教训）。
-            egui::Event::Copy => forward_combo(app, host_id, egui::Key::Copy),
-            egui::Event::Cut => forward_combo(app, host_id, egui::Key::Cut),
-            egui::Event::Paste(_) => forward_combo(app, host_id, egui::Key::Paste),
             egui::Event::Text(text) => {
                 for event in input_map::text_events(&text) {
                     app.live.send(host_id, SessionCommand::Keyboard(event));
@@ -954,11 +1016,12 @@ fn forward_keyboard(app: &mut App, host_id: &str, ctx: &egui::Context) {
     }
 }
 
-/// 一次「Ctrl + 字母」的完整轻击（按下再松开），发给指定那一路。
-fn forward_combo(app: &mut App, host_id: &str, pseudo: egui::Key) {
-    for event in input_map::combo_events(pseudo) {
-        app.live.send(host_id, SessionCommand::Keyboard(event));
-    }
+/// 字母键的「按下 + 抬起」一击；键认不出来时返回 `None`。
+fn clipboard_letter_tap(key: egui::Key) -> Option<[rdp_wall_rdp::input::KeyboardEvent; 2]> {
+    Some([
+        input_map::key_event(key, true)?,
+        input_map::key_event(key, false)?,
+    ])
 }
 
 /// 「动态分辨率」模式下，放大视图的尺寸变化要通知远端。
