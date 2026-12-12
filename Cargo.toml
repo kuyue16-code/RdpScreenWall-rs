@@ -4,7 +4,7 @@ members = ["crates/core", "crates/rdp", "crates/ui"]
 
 [workspace.package]
 # 三个 crate 一起升号：界面角标读的是 core 的 CARGO_PKG_VERSION，分开发号会出现「一个程序两个版本」。
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 # edition 2024 的最低工具链；日常开发用 1.100。
 rust-version = "1.85"
