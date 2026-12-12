@@ -185,6 +185,8 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
             if response.clicked() {
                 response.request_focus();
             }
+            // 把「键盘在远端手里」这件事告诉 App：全局快捷键据此让位。
+            app.keys_on_remote = response.has_focus();
             if response.has_focus() {
                 forward_keyboard(app, &tile.id, ui.ctx());
             }
@@ -434,7 +436,9 @@ fn tile_widget(
     operating: Option<&str>,
 ) -> bool {
     let size = egui::vec2(layout.tile_width, layout.tile_height);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    // Sense::CLICK（不带 FOCUSABLE）：格子收点击但不抢键盘焦点，
+    // 不然选中一格后 Enter / F2 这些快捷键会被 egui 的焦点规则吞掉。
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::CLICK);
     let selected = app.selected.as_deref() == Some(tile.id.as_str());
     let operated = operating == Some(tile.id.as_str());
     let mut picture: Option<egui::Rect> = None;
@@ -637,16 +641,16 @@ fn tile_widget(
 
     response.context_menu(|ui| {
         let label = if app.focus.is_focused(&tile.id) {
-            "返回屏幕墙"
+            "返回屏幕墙（Esc）"
         } else {
-            "放大查看"
+            "放大查看（F11）"
         };
         if ui.button(label).clicked() {
             app.toggle_focus(&tile.id);
             ui.close();
         }
         ui.separator();
-        if ui.button("连接").clicked() {
+        if ui.button("连接（Enter）").clicked() {
             app.connect_host(&tile.id);
             ui.close();
         }

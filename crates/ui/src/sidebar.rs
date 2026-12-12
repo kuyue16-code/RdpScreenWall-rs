@@ -231,6 +231,8 @@ fn search_box(ui: &mut egui::Ui, app: &mut App) {
         ui.add_sized(
             [(width - clear_width - spacing).max(60.0), 26.0],
             egui::TextEdit::singleline(&mut app.search)
+                // 固定 Id：Ctrl+F 的「跳进搜索框」按这个 Id 认领焦点。
+                .id(crate::app::search_id())
                 .hint_text("搜索名称 / 地址 / 用户名 / 端口"),
         );
         let clear = ui.add_enabled(
@@ -300,8 +302,10 @@ fn host_list(ui: &mut egui::Ui, app: &mut App) {
 
 fn host_row(ui: &mut egui::Ui, app: &mut App, row: &Row) {
     let width = ui.available_width();
+    // Sense::CLICK（不带 FOCUSABLE）：行收点击但不抢键盘焦点，
+    // 保证「点选一行 → Enter 连接」这条主路径不被焦点规则吞掉。
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::CLICK);
     let selected = app.selected.as_deref() == Some(row.id.as_str());
 
     if ui.is_rect_visible(rect) {
@@ -361,16 +365,16 @@ fn host_row(ui: &mut egui::Ui, app: &mut App, row: &Row) {
 
     response.context_menu(|ui| {
         let label = if app.focus.is_focused(&row.id) {
-            "返回屏幕墙"
+            "返回屏幕墙（Esc）"
         } else {
-            "放大查看"
+            "放大查看（F11）"
         };
         if ui.button(label).clicked() {
             app.toggle_focus(&row.id);
             ui.close();
         }
         ui.separator();
-        if ui.button("连接").clicked() {
+        if ui.button("连接（Enter）").clicked() {
             app.connect_host(&row.id);
             ui.close();
         }
@@ -379,20 +383,20 @@ fn host_row(ui: &mut egui::Ui, app: &mut App, row: &Row) {
             ui.close();
         }
         ui.separator();
-        if ui.button("编辑主机").clicked() {
+        if ui.button("编辑主机（F2）").clicked() {
             if let Some(profile) = app.data.profiles.iter().find(|p| p.id == row.id) {
                 app.host_dialog = Some(HostDialog::edit(profile));
             }
             ui.close();
         }
-        if ui.button("复制地址").clicked() {
+        if ui.button("复制地址（Ctrl+C）").clicked() {
             ui.ctx().copy_text(row.endpoint.clone());
             app.status = format!("已复制主机地址 {}", row.endpoint);
             ui.close();
         }
         ui.separator();
         if ui
-            .button(egui::RichText::new("删除主机").color(theme::DANGER))
+            .button(egui::RichText::new("删除主机（Delete）").color(theme::DANGER))
             .clicked()
         {
             app.confirm_delete = Some(row.id.clone());

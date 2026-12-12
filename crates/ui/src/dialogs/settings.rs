@@ -105,6 +105,26 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
 
             ui.add_space(6.0);
+            theme::section(ui, "快捷键");
+            ui.label(
+                egui::RichText::new(
+                    "Enter 连接选中 · F2 编辑 · Delete 删除 · Ctrl+C 复制地址",
+                )
+                .size(theme::size::CAPTION)
+                .color(theme::TEXT_DIM),
+            );
+            ui.label(
+                egui::RichText::new("Ctrl+V 剪贴板批量导入 · Ctrl+F 搜索框 · F11 放大 / 返回 · Esc 返回")
+                    .size(theme::size::CAPTION)
+                    .color(theme::TEXT_DIM),
+            );
+            ui.label(
+                egui::RichText::new("光标在搜索框、或放大视图里点过画面（键盘发往远端）时，除 Esc / F11 外都不抢键。")
+                    .size(theme::size::CAPTION)
+                    .color(theme::TEXT_FAINT),
+            );
+
+            ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(format!("RDP 屏幕墙 v{}", rdp_wall_core::version()))
                     .monospace()

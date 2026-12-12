@@ -1,5 +1,5 @@
 use eframe::egui;
-use rdp_wall_core::model::AppData;
+use rdp_wall_core::model::{AppData, RdpProfile};
 use rdp_wall_core::store::{self, Store};
 use rdp_wall_rdp::SessionStatus;
 use rdp_wall_rdp::error::FailureDetail;
@@ -43,6 +43,10 @@ pub struct App {
     pub pointer_on: Option<String>,
     /// 设置窗口是否打开。
     pub settings_open: bool,
+    /// 键盘当前是否被放大视图的远程画面拿走：由 `wall::show_focused` 每帧写入。
+    /// 快捷键在绘制前判定，读到的是上一帧的状态——足够准，且避免了「谁有焦点」
+    /// 这种跨模块查询。
+    pub keys_on_remote: bool,
 }
 
 impl App {
@@ -66,6 +70,7 @@ impl App {
             failure: None,
             pointer_on: None,
             settings_open: false,
+            keys_on_remote: false,
         };
         if app.data.settings.auto_connect_on_startup {
             app.connect_all();
@@ -91,6 +96,14 @@ impl App {
             .find(|profile| profile.id == id)
             .map(|profile| profile.display_name())
             .unwrap_or_else(|| id.to_owned())
+    }
+
+    /// 选中的主机；未选中或已被删除时为 `None`。
+    pub fn selected_profile(&self) -> Option<&RdpProfile> {
+        self.data
+            .profiles
+            .iter()
+            .find(|profile| Some(&profile.id) == self.selected.as_ref())
     }
 
     /// 连接一台主机。引擎会挡掉重复请求，这里只把原因写成中文显示出来。
@@ -217,13 +230,101 @@ impl App {
     }
 }
 
-/// 处理全局按键：`Esc` 返回屏幕墙，`F11` 放大当前选中的主机 / 返回屏幕墙。
+/// 全局快捷键。判定与执行分开：`pick_shortcut` 是纯函数，能脱离窗口单测。
+#[derive(Debug, PartialEq, Eq)]
+enum Shortcut {
+    /// Esc：返回屏幕墙。
+    ExitFocus,
+    /// F11：放大选中主机 / 返回屏幕墙。
+    ToggleFocus,
+    /// Enter：连接选中主机。
+    Connect,
+    /// F2：编辑选中主机。
+    EditSelected,
+    /// Delete：删除选中主机（走二次确认对话框）。
+    DeleteSelected,
+    /// Ctrl+C：复制选中主机的地址。
+    CopyAddress,
+    /// Ctrl+V：剪贴板里有文本，打开批量导入并预填。文本由 egui 递来——
+    /// egui-winit 会把 <kbd>Ctrl</kbd>+<kbd>V</kbd> 连剪贴板内容一起转成
+    /// [`egui::Event::Paste`]，不必自己再开 arboard。
+    PasteImport(String),
+    /// Ctrl+F：光标跳进侧栏搜索框。
+    FocusSearch,
+}
+
+/// 一帧输入事件里挑出按下的快捷键。
 ///
-/// 这两个键是本应用的快捷键，**不会**转发给远程会话：放大视图里要退出必须有个保证能用的出口。
-/// 远程侧需要按 `Esc`（关掉远端弹窗等）时，先用鼠标点一下画面外让键盘回到本地，或用远端界面上
-/// 等效的操作。
+/// Ctrl+C / Ctrl+V 不是普通按键：egui-winit 的 `clipboard_shortcuts`（默认开）会把
+/// <kbd>Ctrl</kbd>+<kbd>C</kbd>/<kbd>V</kbd>（以及 Ctrl+Insert / Shift+Insert 等）转成
+/// [`egui::Event::Copy`] / [`egui::Event::Paste`]，Key 事件根本不会送到应用里。所以这里
+/// 听的是这两个事件——顺带白拿剪贴板文本，也保住了 TextEdit 的原生复制粘贴。
+///
+/// - `input_locked`：光标在搜索框里、或键盘正被放大视图的远程画面拿走。这种时刻
+///   Ctrl+C / Enter 之类必须让位——搜索框里 Ctrl+C 是复制选中文字，放大视图里它们
+///   本该原样发到远端桌面。
+/// - `any_focus`：任意控件拿着键盘焦点（刚点过的按钮就是这种）。Enter 让给焦点
+///   控件自己消化（按钮会重新激活一次），不再触发「连接选中」。
+///
+/// Esc / F11 不受这两个限制：放大视图要退出必须有个保证能用的出口（远程侧需要
+/// Esc 时，先点一下画面外让键盘回到本地）。
+fn pick_shortcut(events: &[egui::Event], input_locked: bool, any_focus: bool) -> Option<Shortcut> {
+    let pressed = |wanted: egui::Key, ctrl: bool| {
+        events.iter().any(|event| {
+            matches!(event, egui::Event::Key {
+                key, pressed: true, repeat: false, modifiers, ..
+            } if *key == wanted
+                && modifiers.command == ctrl
+                && !modifiers.alt
+                && !modifiers.shift)
+        })
+    };
+    if pressed(egui::Key::Escape, false) {
+        return Some(Shortcut::ExitFocus);
+    }
+    if pressed(egui::Key::F11, false) {
+        return Some(Shortcut::ToggleFocus);
+    }
+    if input_locked {
+        return None;
+    }
+    if events.contains(&egui::Event::Copy) {
+        return Some(Shortcut::CopyAddress);
+    }
+    if let Some(text) = events.iter().find_map(|event| match event {
+        egui::Event::Paste(text) => Some(text.clone()),
+        _ => None,
+    }) {
+        return Some(Shortcut::PasteImport(text));
+    }
+    if pressed(egui::Key::F, true) {
+        return Some(Shortcut::FocusSearch);
+    }
+    if pressed(egui::Key::Enter, false) {
+        return (!any_focus).then_some(Shortcut::Connect);
+    }
+    if pressed(egui::Key::F2, false) {
+        return Some(Shortcut::EditSelected);
+    }
+    if pressed(egui::Key::Delete, false) {
+        return Some(Shortcut::DeleteSelected);
+    }
+    None
+}
+
+/// 侧栏搜索框的固定 Id：Ctrl+F 把光标送进去，反过来也用它认出「输入被搜索框拿走」。
+pub(crate) fn search_id() -> egui::Id {
+    egui::Id::unique("sidebar-search")
+}
+
+/// 处理全局按键，见 [`pick_shortcut`] 的按键表。
+///
+/// 这些键是本应用的快捷键，**不会**转发给远程会话：放大视图里键盘被画面拿走时
+/// （`input_locked`）除 Esc / F11 外一律不抢，Ctrl+C 之类就留在本地也不生效，
+/// 远端照常收到它们。
 fn handle_keys(app: &mut App, ctx: &egui::Context) {
-    // 对话框打开时不抢按键。
+    // 对话框打开时不抢按键。设置窗口不在列：它没有文本输入，且放大视图的 Esc
+    // 必须永远是出口（守卫写在这之上的 Esc 分支之前等于把出口也锁了）。
     if app.host_dialog.is_some()
         || app.confirm_delete.is_some()
         || app.bulk_dialog.is_some()
@@ -231,33 +332,75 @@ fn handle_keys(app: &mut App, ctx: &egui::Context) {
     {
         return;
     }
-    // 只认「按下且不是键盘自动重复」的事件，避免按住 F11 时来回切换。
-    let pressed = |key: egui::Key| {
-        ctx.input(|input| {
-            input.events.iter().any(|event| {
-                matches!(
-                    event,
-                    egui::Event::Key {
-                        key: pressed_key,
-                        pressed: true,
-                        repeat: false,
-                        ..
-                    } if *pressed_key == key
-                )
-            })
-        })
+    // 键盘被谁拿走了：搜索框（打字优先）、放大视图的远程画面（按键要发到远端）。
+    // 画面那份状态由 wall.rs 每帧写进 `keys_on_remote`，这里读到的是上一帧的——
+    // 差一帧没有感知代价。
+    let focused = ctx.memory(|mem| mem.focused());
+    let input_locked = focused == Some(search_id()) || app.keys_on_remote;
+    let events = ctx.input(|input| input.events.clone());
+    let Some(shortcut) = pick_shortcut(&events, input_locked, focused.is_some()) else {
+        return;
     };
-
-    if pressed(egui::Key::Escape) {
-        app.exit_focus();
-    }
-    if pressed(egui::Key::F11) {
-        match app.focus.current().map(str::to_owned) {
-            Some(_) => app.exit_focus(),
-            None => match app.selected.clone() {
-                Some(id) => app.enter_focus(&id),
-                None => app.status = "请先选中一台主机，再按 F11 放大。".into(),
-            },
+    match shortcut {
+        Shortcut::ExitFocus => app.exit_focus(),
+        Shortcut::ToggleFocus => {
+            let was_focused = app.focus.current().is_some();
+            if was_focused {
+                app.exit_focus();
+            } else if let Some(id) = app.selected.clone() {
+                app.enter_focus(&id);
+            } else {
+                app.status = "请先选中一台主机，再按 F11 放大。".into();
+            }
+        }
+        Shortcut::Connect => match app.selected.clone() {
+            Some(id) => app.connect_host(&id),
+            None => app.status = "请先在左侧选中一台主机，再按 Enter 连接。".into(),
+        },
+        Shortcut::EditSelected => {
+            if let Some(id) = &app.selected {
+                if let Some(profile) = app.data.profiles.iter().find(|p| p.id == *id) {
+                    app.host_dialog = Some(HostDialog::edit(profile));
+                }
+            } else {
+                app.status = "请先在左侧选中一台主机，再按 F2 编辑。".into();
+            }
+        }
+        Shortcut::DeleteSelected => {
+            if let Some(id) = app.selected.clone() {
+                app.confirm_delete = Some(id);
+            } else {
+                app.status = "请先在左侧选中一台主机，再按 Delete 删除。".into();
+            }
+        }
+        Shortcut::CopyAddress => {
+            if let Some(profile) = app.selected_profile() {
+                let endpoint = profile.endpoint();
+                ctx.copy_text(endpoint.clone());
+                app.status = format!("已复制主机地址 {endpoint}");
+            } else {
+                app.status = "请先在左侧选中一台主机，再按 Ctrl+C 复制地址。".into();
+            }
+        }
+        Shortcut::PasteImport(text) => {
+            if text.trim().is_empty() {
+                app.status = "剪贴板里没有文本。".into();
+            } else {
+                app.bulk_dialog = Some(BulkDialog {
+                    text,
+                    ..BulkDialog::default()
+                });
+                app.status = "已把剪贴板内容填入批量导入，点「解析预览」确认。".into();
+            }
+        }
+        Shortcut::FocusSearch => {
+            if app.data.settings.sidebar_hidden {
+                app.data.settings.sidebar_hidden = false;
+                app.dirty = true;
+                crate::sidebar::persist(app);
+            }
+            // 焦点按 Id 认领：搜索框那边用同一个 `search_id()`。
+            ctx.memory_mut(|mem| mem.request_focus(search_id()));
         }
     }
 }
@@ -265,6 +408,8 @@ fn handle_keys(app: &mut App, ctx: &egui::Context) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         handle_keys(self, ui.ctx());
+        // `keys_on_remote` 每帧重算：先清掉，放大视图的绘制里若画面正拿着焦点会写回 true。
+        self.keys_on_remote = false;
         self.pump_sessions(ui.ctx());
         self.drop_stale_focus();
         egui::Panel::bottom("status").show(ui, |ui| {
@@ -280,5 +425,130 @@ impl eframe::App for App {
         // 侧栏分隔条 / 隐藏后的恢复细条必须画在中央区域之上。
         crate::sidebar::overlay(self, ui, sidebar_rect);
         crate::dialogs::show(self, ui.ctx());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(wanted: egui::Key, ctrl: bool, shift: bool, alt: bool, repeat: bool) -> egui::Event {
+        egui::Event::Key {
+            key: wanted,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers {
+                ctrl,
+                shift,
+                alt,
+                command: ctrl,
+                mac_cmd: false,
+            },
+        }
+    }
+
+    fn pick(wanted: egui::Key, ctrl: bool) -> Option<Shortcut> {
+        pick_shortcut(&[key(wanted, ctrl, false, false, false)], false, false)
+    }
+
+    #[test]
+    fn plain_keys_map_to_their_shortcuts() {
+        assert_eq!(pick(egui::Key::Escape, false), Some(Shortcut::ExitFocus));
+        assert_eq!(pick(egui::Key::F11, false), Some(Shortcut::ToggleFocus));
+        assert_eq!(pick(egui::Key::Enter, false), Some(Shortcut::Connect));
+        assert_eq!(pick(egui::Key::F2, false), Some(Shortcut::EditSelected));
+        assert_eq!(
+            pick(egui::Key::Delete, false),
+            Some(Shortcut::DeleteSelected)
+        );
+    }
+
+    #[test]
+    fn ctrl_combos_need_ctrl_and_plain_keys_must_not_have_it() {
+        // Ctrl+C / Ctrl+V 由 egui-winit 转成 Copy / Paste 事件（见 pick_shortcut 注释）。
+        assert_eq!(
+            pick_shortcut(&[egui::Event::Copy], false, false),
+            Some(Shortcut::CopyAddress)
+        );
+        assert_eq!(
+            pick_shortcut(&[egui::Event::Paste("财务,1.2.3.4".into())], false, false),
+            Some(Shortcut::PasteImport("财务,1.2.3.4".into()))
+        );
+        assert_eq!(pick(egui::Key::F, true), Some(Shortcut::FocusSearch));
+        // 裸按 C/V/F 不是快捷键；Ctrl+Enter 也不是。
+        assert_eq!(pick(egui::Key::C, false), None);
+        assert_eq!(pick(egui::Key::V, false), None);
+        assert_eq!(pick(egui::Key::F, false), None);
+        assert_eq!(pick(egui::Key::Enter, true), None);
+    }
+
+    #[test]
+    fn locked_input_only_leaves_esc_and_f11() {
+        let events = [
+            egui::Event::Copy,
+            key(egui::Key::Enter, false, false, false, false),
+            egui::Event::Paste("x".into()),
+        ];
+        assert_eq!(pick_shortcut(&events, true, false), None);
+        assert_eq!(
+            pick_shortcut(
+                &[key(egui::Key::Escape, false, false, false, false)],
+                true,
+                true
+            ),
+            Some(Shortcut::ExitFocus)
+        );
+        assert_eq!(
+            pick_shortcut(
+                &[key(egui::Key::F11, false, false, false, false)],
+                true,
+                false
+            ),
+            Some(Shortcut::ToggleFocus)
+        );
+    }
+
+    #[test]
+    fn enter_defers_to_the_focused_widget() {
+        // 刚点过的按钮拿着焦点：Enter 归它（egui 的键盘激活），不触发「连接选中」。
+        assert_eq!(
+            pick_shortcut(
+                &[key(egui::Key::Enter, false, false, false, false)],
+                false,
+                true
+            ),
+            None
+        );
+        // 其余快捷键不受按钮焦点影响。
+        assert_eq!(
+            pick_shortcut(
+                &[key(egui::Key::F2, false, false, false, false)],
+                false,
+                true
+            ),
+            Some(Shortcut::EditSelected)
+        );
+    }
+
+    #[test]
+    fn auto_repeat_and_extra_modifiers_are_not_shortcuts() {
+        assert_eq!(
+            pick_shortcut(
+                &[key(egui::Key::F11, false, false, false, true)],
+                false,
+                false
+            ),
+            None
+        );
+        // Ctrl+F 是快捷键，但加了 Shift / Alt 的组合不是。
+        assert_eq!(
+            pick_shortcut(&[key(egui::Key::F, true, true, false, false)], false, false),
+            None
+        );
+        assert_eq!(
+            pick_shortcut(&[key(egui::Key::F, true, false, true, false)], false, false),
+            None
+        );
     }
 }
