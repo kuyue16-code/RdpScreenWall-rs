@@ -24,7 +24,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             ui.label(
                 egui::RichText::new(format!("错误码 {}", failure.detail.code))
                     .strong()
-                    .size(12.0)
+                    .family(theme::bold_family())
+                    .size(theme::size::AUX)
                     .color(theme::DANGER),
             );
             ui.add_space(6.0);
@@ -32,7 +33,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(format!("建议：{}", failure.detail.suggestion))
-                    .size(12.0)
+                    .size(theme::size::AUX)
                     .color(theme::TEXT_DIM),
             );
             ui.add_space(10.0);

@@ -116,7 +116,7 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new("Esc / F11 也可返回")
-                        .size(11.0)
+                        .size(theme::size::CAPTION)
                         .color(theme::TEXT_FAINT),
                 );
             });
@@ -134,7 +134,8 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(
                     egui::RichText::new(&tile.name)
                         .strong()
-                        .size(18.0)
+                        .family(theme::bold_family())
+                        .size(theme::size::BRAND)
                         .color(theme::TEXT),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -148,7 +149,8 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(details)
-                                .size(12.0)
+                                .monospace()
+                                .size(theme::size::AUX)
                                 .color(theme::TEXT_FAINT),
                         )
                         .selectable(false)
@@ -175,7 +177,7 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     &tile.hint,
-                    egui::FontId::proportional(14.0),
+                    egui::FontId::proportional(theme::size::SUBHEAD),
                     theme::TEXT_FAINT,
                 );
             }
@@ -202,7 +204,8 @@ fn toolbar(ui: &mut egui::Ui, app: &mut App) {
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("每行数量")
-                .size(12.0)
+                .size(theme::size::AUX)
+                .extra_letter_spacing(theme::size::TRACK)
                 .color(theme::TEXT_DIM),
         );
         if ui
@@ -217,7 +220,8 @@ fn toolbar(ui: &mut egui::Ui, app: &mut App) {
         ui.label(
             egui::RichText::new(columns.to_string())
                 .strong()
-                .size(13.0)
+                .family(theme::bold_family())
+                .size(theme::size::BODY)
                 .color(theme::TEXT),
         );
         if ui
@@ -236,16 +240,20 @@ fn toolbar(ui: &mut egui::Ui, app: &mut App) {
 
         ui.label(
             egui::RichText::new("比例")
-                .size(12.0)
+                .size(theme::size::AUX)
+                .extra_letter_spacing(theme::size::TRACK)
                 .color(theme::TEXT_DIM),
         );
         for ratio in RATIOS {
             let selected = aspect_ratio == ratio;
-            let text = egui::RichText::new(ratio).size(12.0).color(if selected {
-                theme::ACCENT
-            } else {
-                theme::TEXT_DIM
-            });
+            let text = egui::RichText::new(ratio)
+                .monospace()
+                .size(theme::size::AUX)
+                .color(if selected {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_DIM
+                });
             if ui
                 .add(
                     egui::Button::new(text)
@@ -396,7 +404,7 @@ fn grid(ui: &mut egui::Ui, app: &mut App, operating: Option<&str>) {
                 ui.add_space(24.0);
                 ui.label(
                     egui::RichText::new("还没有主机，请在左侧添加或批量导入。")
-                        .size(13.0)
+                        .size(theme::size::BODY)
                         .color(theme::TEXT_FAINT),
                 );
                 return;
@@ -500,7 +508,8 @@ fn tile_widget(
             egui::Label::new(
                 egui::RichText::new(&tile.name)
                     .strong()
-                    .size(13.0)
+                    .family(theme::bold_family())
+                    .size(theme::size::BODY)
                     .color(theme::TEXT),
             )
             // egui 0.38 的标签默认可选中文本（会感应点击 / 拖动），会把格子的点击抢走。
@@ -510,7 +519,8 @@ fn tile_widget(
         text_ui.add(
             egui::Label::new(
                 egui::RichText::new(&tile.endpoint)
-                    .size(11.0)
+                    .monospace()
+                    .size(theme::size::CAPTION)
                     .color(theme::TEXT_FAINT),
             )
             .selectable(false)
@@ -532,7 +542,8 @@ fn tile_widget(
         right_ui.add(
             egui::Label::new(
                 egui::RichText::new(&tile.resolution)
-                    .size(11.0)
+                    .monospace()
+                    .size(theme::size::CAPTION)
                     .color(theme::TEXT_FAINT),
             )
             .selectable(false)
@@ -542,7 +553,8 @@ fn tile_widget(
             let response = right_ui.add(
                 egui::Label::new(
                     egui::RichText::new(&metrics)
-                        .size(11.0)
+                        .monospace()
+                        .size(theme::size::CAPTION)
                         .color(theme::TEXT_DIM),
                 )
                 .selectable(false)
@@ -562,13 +574,13 @@ fn tile_widget(
                     .max_rect(body.shrink(4.0))
                     .layout(egui::Layout::top_down(egui::Align::Center)),
             );
-            // 只有状态文字时那一组约 15px 高，多了个按钮就是 45px 上下：居中位置差得多。
-            let group = if tile.connect.is_some() { 45.0 } else { 15.0 };
+            // 只有状态文字时那一组约 17px 高，多了个按钮就是 48px 上下：居中位置差得多。
+            let group = if tile.connect.is_some() { 48.0 } else { 18.0 };
             body_ui.add_space((body.height() / 2.0 - group / 2.0).max(0.0));
             body_ui.add(
                 egui::Label::new(
                     egui::RichText::new(&tile.hint)
-                        .size(12.0)
+                        .size(theme::size::SUBHEAD)
                         .color(theme::TEXT_FAINT),
                 )
                 .selectable(false),
@@ -576,7 +588,13 @@ fn tile_widget(
             if let Some(label) = tile.connect {
                 body_ui.add_space(6.0);
                 // 按钮自己吃掉点击：点它只会发起连接，不会顺带选中或放大这一格。
-                if body_ui.button(label).clicked() {
+                if body_ui
+                    .add(
+                        egui::Button::new(egui::RichText::new(label).size(theme::size::SUBHEAD))
+                            .min_size(egui::vec2(64.0, 30.0)),
+                    )
+                    .clicked()
+                {
                     app.connect_host(&tile.id);
                 }
             }

@@ -13,8 +13,12 @@ pub struct HostDialog {
     pub error: Option<String>,
     /// 密码框当前是否明文显示（旁边那个「显示 / 隐藏」）。
     pub show_password: bool,
-    /// 对话框左上角。标题栏被换成了自己的横幅，拖动要自己把位置记下来。
-    pub window_pos: Option<egui::Pos2>,
+    /// 相对「视口正中」的拖动偏移；`None` 表示还没被拖动过，永远居中。
+    ///
+    /// 不记绝对左上角：第一帧窗口只有 egui 的默认估算尺寸（340×420），按它算出的
+    /// 居中位置在内容撑开（约 784×720）后整体偏右下，记下来就再也回不了正。
+    /// `anchor` 每帧都按真实尺寸重新居中，只有拖动过才谈得上偏移。
+    pub anchor_offset: Option<egui::Vec2>,
 }
 
 impl HostDialog {
@@ -25,7 +29,7 @@ impl HostDialog {
             quick_fill: String::new(),
             error: None,
             show_password: false,
-            window_pos: None,
+            anchor_offset: None,
         }
     }
 
@@ -36,7 +40,7 @@ impl HostDialog {
             quick_fill: String::new(),
             error: None,
             show_password: false,
-            window_pos: None,
+            anchor_offset: None,
         }
     }
 }
@@ -72,14 +76,31 @@ fn input_margin() -> egui::Margin {
     egui::Margin::symmetric(9, 7)
 }
 
+/// 悬停时不显示「左右拖动」箭头的数字框。
+///
+/// egui 0.38 的 DragValue 把 ResizeHorizontal 光标写死在内部，没有开关；这几个数字
+/// 实际是拿来打的，不是拿来拖的，所以 add 完把光标临时改回文本插入符（0.38 没有
+/// 更优雅的出口，覆盖输出光标是当前帧内可靠的做法）。
+fn drag_value_no_arrows(
+    ui: &mut egui::Ui,
+    size: [f32; 2],
+    value: egui::DragValue<'_>,
+) -> egui::Response {
+    let response = ui.add_sized(size, value);
+    if response.hovered() && !response.dragged() {
+        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::Text);
+    }
+    response
+}
+
 /// 对话框整份字号比界面其他地方大一档，读起来不用眯眼。只影响这个子树。
 fn bump_text_sizes(ui: &mut egui::Ui) {
     let style = ui.style_mut();
     for (text_style, size) in [
-        (egui::TextStyle::Small, 13.5),
-        (egui::TextStyle::Body, 15.5),
-        (egui::TextStyle::Button, 15.5),
-        (egui::TextStyle::Heading, 23.0),
+        (egui::TextStyle::Small, theme::size::DIALOG_SMALL),
+        (egui::TextStyle::Body, theme::size::DIALOG_BODY),
+        (egui::TextStyle::Button, theme::size::DIALOG_BODY),
+        (egui::TextStyle::Heading, theme::size::HEADLINE),
     ] {
         style
             .text_styles
@@ -148,25 +169,22 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut action = Action::None;
 
     // 顶部横幅自己画（图标 + 标题 + 关闭），所以关掉系统标题栏；窗口移动交给横幅。
-    let mut window = egui::Window::new(title)
+    // default_size 给成内容的实际大小：anchor 靠「记忆尺寸」居中，首帧估算越准，
+    // 打开的那一瞬间就越正。
+    let window = egui::Window::new(title)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .movable(false)
-        .title_bar(false);
-    match dialog.window_pos {
-        Some(pos) => window = window.current_pos(pos),
-        None => window = window.anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]),
-    }
-    let response = window.show(ctx, |ui| {
+        .title_bar(false)
+        .default_size([LEFT + RIGHT + GUTTER + 32.0, 860.0])
+        .anchor(
+            egui::Align2::CENTER_CENTER,
+            dialog.anchor_offset.unwrap_or_default(),
+        );
+    window.show(ctx, |ui| {
         form(ui, &mut dialog, &mut action, title);
     });
-    // 记下这一帧的左上角，下一帧接着用：拖动就从手底下走，不会先跳一下。
-    if dialog.window_pos.is_none() {
-        if let Some(shown) = response {
-            dialog.window_pos = Some(shown.response.rect.min);
-        }
-    }
 
     match action {
         Action::Save | Action::SaveAndConnect => {
@@ -220,9 +238,14 @@ fn form(ui: &mut egui::Ui, dialog: &mut HostDialog, action: &mut Action, title: 
         ui.spacing_mut().item_spacing.x = 10.0;
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("保存并连接").strong().color(theme::BG))
-                    .min_size(egui::vec2(146.0, 38.0))
-                    .fill(theme::ACCENT),
+                egui::Button::new(
+                    egui::RichText::new("保存并连接")
+                        .strong()
+                        .family(theme::bold_family())
+                        .color(theme::BG),
+                )
+                .min_size(egui::vec2(146.0, 38.0))
+                .fill(theme::ACCENT),
             )
             .clicked()
         {
@@ -253,8 +276,10 @@ fn header(ui: &mut egui::Ui, title: &str, dialog: &mut HostDialog, action: &mut 
         egui::Sense::click_and_drag(),
     );
     if response.dragged() {
-        let base = dialog.window_pos.unwrap_or(rect.min);
-        dialog.window_pos = Some(base + response.drag_delta());
+        // 拖动量累加进「相对正中的偏移」；anchor 每帧按真实尺寸重新居中，窗口跟着手走。
+        let mut offset = dialog.anchor_offset.unwrap_or_default();
+        offset += response.drag_delta();
+        dialog.anchor_offset = Some(offset);
     }
 
     // 图标自己画一只小显示器：egui 自带的字体没有这类符号，用字形会掉成豆腐块。
@@ -331,12 +356,13 @@ fn header(ui: &mut egui::Ui, title: &str, dialog: &mut HostDialog, action: &mut 
         ui.label(
             egui::RichText::new(title)
                 .strong()
-                .size(23.0)
+                .family(theme::bold_family())
+                .size(theme::size::HEADLINE)
                 .color(theme::TEXT),
         );
         ui.label(
             egui::RichText::new("填写远程主机的连接信息")
-                .size(14.0)
+                .size(theme::size::SUBHEAD)
                 .color(theme::TEXT_DIM),
         );
     });
@@ -354,7 +380,11 @@ fn divider(ui: &mut egui::Ui) {
 
 /// 标签在上、控件在下的一条字段。
 fn field<T>(ui: &mut egui::Ui, label: &str, content: impl FnOnce(&mut egui::Ui) -> T) -> T {
-    ui.label(egui::RichText::new(label).size(14.0).color(theme::TEXT_DIM));
+    ui.label(
+        egui::RichText::new(label)
+            .size(theme::size::SUBHEAD)
+            .color(theme::TEXT_DIM),
+    );
     ui.add_space(5.0);
     let out = content(ui);
     ui.add_space(16.0);
@@ -365,7 +395,7 @@ fn field<T>(ui: &mut egui::Ui, label: &str, content: impl FnOnce(&mut egui::Ui) 
 fn helper(ui: &mut egui::Ui, text: &str) {
     ui.label(
         egui::RichText::new(text)
-            .size(13.0)
+            .size(theme::size::BODY)
             .color(theme::TEXT_FAINT),
     );
     ui.add_space(16.0);
@@ -421,7 +451,8 @@ fn connection_column(ui: &mut egui::Ui, dialog: &mut HostDialog) {
         ui.add_space(14.0);
         ui.vertical(|ui| {
             field(ui, "端口", |ui| {
-                ui.add_sized(
+                drag_value_no_arrows(
+                    ui,
                     [92.0, 34.0],
                     egui::DragValue::new(&mut dialog.profile.port)
                         .range(1..=65535)
@@ -431,42 +462,37 @@ fn connection_column(ui: &mut egui::Ui, dialog: &mut HostDialog) {
         });
     });
 
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            field(ui, "用户名", |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut dialog.profile.username)
-                        .hint_text("例如：Administrator")
-                        .margin(input_margin())
-                        .desired_width(190.0),
-                );
-            });
-        });
-        ui.add_space(14.0);
-        // 默认打码，旁边给个「显示 / 隐藏」：抄密码时不用靠猜。
-        let hidden = !dialog.show_password;
-        let toggle = if hidden { "显示" } else { "隐藏" };
-        ui.vertical(|ui| {
-            field(ui, "密码", |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut dialog.profile.password)
-                            .password(hidden)
-                            .hint_text("留空则手动输入")
-                            .margin(input_margin())
-                            .desired_width(112.0),
-                    );
-                    if ui.small(toggle).clicked() {
-                        dialog.show_password = hidden;
-                    }
-                });
-            });
+    field(ui, "用户名", |ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut dialog.profile.username)
+                .hint_text("例如：Administrator")
+                .margin(input_margin())
+                .desired_width(286.0),
+        );
+    });
+
+    // 密码放在用户名正下方：两个字段左缘对齐，填表不用跨列扫视。默认打码，
+    // 旁边给个「显示 / 隐藏」：抄密码时不用靠猜。
+    let hidden = !dialog.show_password;
+    let toggle = if hidden { "显示" } else { "隐藏" };
+    field(ui, "密码", |ui| {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.profile.password)
+                    .password(hidden)
+                    .hint_text("留空则手动输入")
+                    .margin(input_margin())
+                    .desired_width(220.0),
+            );
+            if ui.small(toggle).clicked() {
+                dialog.show_password = hidden;
+            }
         });
     });
 
     ui.label(
         egui::RichText::new("密码使用 Windows DPAPI（当前用户）加密后保存在本机，不会以明文写盘。")
-            .size(13.0)
+            .size(theme::size::BODY)
             .color(theme::TEXT_FAINT),
     );
 }
@@ -510,14 +536,16 @@ fn display_column(ui: &mut egui::Ui, dialog: &mut HostDialog) {
     // 下拉只是快捷方式，宽和高一直可以直接改：改成列表外的数，上面那行自己会变成「自定义」。
     field(ui, "自定义宽高", |ui| {
         ui.horizontal(|ui| {
-            ui.add_sized(
+            drag_value_no_arrows(
+                ui,
                 [112.0, 34.0],
                 egui::DragValue::new(&mut dialog.profile.desktop_width)
                     .range(MIN_WIDTH..=MAX_WIDTH)
                     .speed(1),
             );
             ui.label(egui::RichText::new("×").color(theme::TEXT_FAINT));
-            ui.add_sized(
+            drag_value_no_arrows(
+                ui,
                 [112.0, 34.0],
                 egui::DragValue::new(&mut dialog.profile.desktop_height)
                     .range(MIN_HEIGHT..=MAX_HEIGHT)
@@ -525,7 +553,7 @@ fn display_column(ui: &mut egui::Ui, dialog: &mut HostDialog) {
             );
             ui.label(
                 egui::RichText::new("像素")
-                    .size(13.0)
+                    .size(theme::size::BODY)
                     .color(theme::TEXT_FAINT),
             );
         });
@@ -566,7 +594,7 @@ fn display_column(ui: &mut egui::Ui, dialog: &mut HostDialog) {
                 dialog.profile.desktop_height,
                 dialog.profile.color_depth,
             ))
-            .size(13.5)
+            .size(theme::size::DIALOG_SMALL)
             .color(theme::TEXT_DIM),
         );
     });

@@ -75,12 +75,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 fn body(ui: &mut egui::Ui, app: &mut App, dialog: &mut BulkDialog, action: &mut Action) {
     ui.label(
         egui::RichText::new("每行一台主机：名称,主机,端口,用户名,密码")
-            .size(12.0)
+            .size(theme::size::AUX)
             .color(theme::TEXT_DIM),
     );
     let response = ui.add(
         egui::TextEdit::multiline(&mut dialog.text)
             .hint_text("财务-VM01,192.168.10.21,3389,Administrator,Passw0rd!")
+            // CSV 是对齐敏感的数据：等宽字让逗号列能对上。
+            .font(egui::TextStyle::Monospace)
             .desired_rows(8)
             .desired_width(560.0),
     );
@@ -157,7 +159,7 @@ fn preview(ui: &mut egui::Ui, dialog: &BulkDialog) {
             dialog.rows.len(),
             valid
         ))
-        .size(12.0)
+        .size(theme::size::AUX)
         .color(theme::TEXT_DIM),
     );
     egui::ScrollArea::vertical()
@@ -169,6 +171,8 @@ fn preview(ui: &mut egui::Ui, dialog: &BulkDialog) {
                 .spacing([12.0, 4.0])
                 .striped(true)
                 .show(ui, |ui| {
+                    // 预览表整张走等宽：端口、状态列对得齐，扫一眼就能看出坏行。
+                    ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
                     for header in ["行号", "名称", "主机", "端口", "用户名", "状态"] {
                         ui.label(egui::RichText::new(header).color(theme::TEXT_DIM));
                     }

@@ -48,6 +48,7 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::theme::apply_theme(&cc.egui_ctx);
+        crate::theme::apply_fonts(&cc.egui_ctx);
         let store = store::resolve();
         let data = store.load();
         let mut app = App {

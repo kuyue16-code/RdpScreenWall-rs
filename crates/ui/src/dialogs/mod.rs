@@ -44,7 +44,7 @@ fn confirm_delete(app: &mut App, ctx: &egui::Context) {
             ui.label(format!("确定要删除「{name}」吗？"));
             ui.label(
                 egui::RichText::new("该操作会移除保存的连接信息且无法撤销。")
-                    .size(12.0)
+                    .size(theme::size::AUX)
                     .color(theme::TEXT_FAINT),
             );
             ui.add_space(10.0);

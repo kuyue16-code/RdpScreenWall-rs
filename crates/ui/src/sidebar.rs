@@ -203,13 +203,16 @@ fn brand(ui: &mut egui::Ui) {
         ui.label(
             egui::RichText::new("RDP 屏幕墙")
                 .strong()
-                .size(17.0)
+                .family(theme::bold_family())
+                .size(theme::size::BRAND)
+                .extra_letter_spacing(theme::size::TRACK)
                 .color(theme::TEXT),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(format!("v{}", rdp_wall_core::version()))
-                    .size(11.0)
+                    .monospace()
+                    .size(theme::size::CAPTION)
                     .color(theme::TEXT_FAINT),
             );
         });
@@ -247,13 +250,15 @@ fn host_list(ui: &mut egui::Ui, app: &mut App) {
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("主机列表")
-                .size(12.0)
+                .size(theme::size::AUX)
+                .extra_letter_spacing(theme::size::TRACK)
                 .color(theme::TEXT_DIM),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(format!("{} 台", rows.len()))
-                    .size(12.0)
+                    .monospace()
+                    .size(theme::size::AUX)
                     .color(theme::TEXT_FAINT),
             );
         });
@@ -282,7 +287,7 @@ fn host_list(ui: &mut egui::Ui, app: &mut App) {
                 };
                 ui.label(
                     egui::RichText::new(hint)
-                        .size(12.0)
+                        .size(theme::size::AUX)
                         .color(theme::TEXT_FAINT),
                 );
                 return;
@@ -329,7 +334,8 @@ fn host_row(ui: &mut egui::Ui, app: &mut App, row: &Row) {
             egui::Label::new(
                 egui::RichText::new(&row.name)
                     .strong()
-                    .size(14.0)
+                    .family(theme::bold_family())
+                    .size(theme::size::SUBHEAD)
                     .color(theme::TEXT),
             )
             // egui 0.38 的标签默认可选中文本（会感应点击 / 拖动），会把整行的点击抢走。
@@ -339,7 +345,8 @@ fn host_row(ui: &mut egui::Ui, app: &mut App, row: &Row) {
         text_ui.add(
             egui::Label::new(
                 egui::RichText::new(&row.sub)
-                    .size(11.0)
+                    .monospace()
+                    .size(theme::size::CAPTION)
                     .color(theme::TEXT_FAINT),
             )
             .selectable(false)

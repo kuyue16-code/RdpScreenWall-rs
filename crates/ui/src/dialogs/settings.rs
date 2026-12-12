@@ -42,7 +42,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     app.data.settings.columns -= 1;
                     changed = true;
                 }
-                ui.label(egui::RichText::new(app.data.settings.columns.to_string()).strong());
+                ui.label(
+                    egui::RichText::new(app.data.settings.columns.to_string())
+                        .strong()
+                        .family(theme::bold_family()),
+                );
                 if ui
                     .add_enabled(
                         app.data.settings.columns < MAX_COLUMNS,
@@ -79,7 +83,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             );
             ui.label(
                 egui::RichText::new("关掉后，证书不受信任的主机会在连接时直接报错。")
-                    .size(11.0)
+                    .size(theme::size::CAPTION)
                     .color(theme::TEXT_FAINT),
             );
 
@@ -87,7 +91,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             theme::section(ui, "配置");
             ui.label(
                 egui::RichText::new(app.store.directory().display().to_string())
-                    .size(11.0)
+                    .monospace()
+                    .size(theme::size::CAPTION)
                     .color(theme::TEXT_DIM),
             );
             ui.horizontal(|ui| {
@@ -102,7 +107,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(format!("RDP 屏幕墙 v{}", rdp_wall_core::version()))
-                    .size(11.0)
+                    .monospace()
+                    .size(theme::size::CAPTION)
                     .color(theme::TEXT_FAINT),
             );
         });
