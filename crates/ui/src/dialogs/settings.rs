@@ -3,9 +3,9 @@
 //! 只放 Rust 引擎当前真正会读的开关。`低带宽模式`、`断线自动重连`、`位图缓存` 在配置里保留着，
 //! 但会话引擎还没接入它们，摆在这里会是个骗人的开关，等多路渲染一并接入时再放进来。
 //!
-//! 「画面与传输」一节的四项分两类，说明文字里写清楚了各自什么时候生效：画质在连接时谈定，
-//! 画面刷新率与固定帧率随连接参数一起下发，改了都要重连才换；硬件加速在创建窗口时定下，
-//! 下次启动才换。
+//! 排版沿用「添加 / 编辑主机」对话框那套语言：每一节是一张卡片（节标题 + 若干条设置），
+//! 每条是「标签在上、控件在下」，多选项走等宽分段选择器而不是一排零散的勾选文字。字号在
+//! 对话框内部统一放大一档（见 [`bump_text_sizes`]），小屏也不必眯眼。
 
 use eframe::egui;
 use rdp_wall_core::model::{
@@ -23,11 +23,207 @@ const RATIOS: [&str; 2] = ["16:9", "4:3"];
 /// 网速单位可选值，与 `AppSettings::normalize` 认的那两个一致。
 const BANDWIDTH_UNITS: [&str; 2] = [BANDWIDTH_UNIT_MBPS, BANDWIDTH_UNIT_MB_PER_SEC];
 
-/// 说明小字：比辅助文字再淡一档，放在每一项下面解释它到底做了什么。
+/// 内容区宽度：卡片与分段控件都按它排版，窗口因此始终是这个宽度，不会随内容忽宽忽窄。
+const CONTENT_WIDTH: f32 = 560.0;
+
+/// 对话框内部字号：比主界面大一档，读起来不用眯眼（与主机对话框同源）。
+const LABEL_SIZE: f32 = 14.0;
+const HELPER_SIZE: f32 = 12.0;
+const SECTION_TITLE_SIZE: f32 = 15.5;
+
+/// 说明小字：比标签淡一档、小一号，放在每一条下面解释它到底做了什么。
 fn caption(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text)
-        .size(theme::size::CAPTION)
+        .size(HELPER_SIZE)
         .color(theme::TEXT_FAINT)
+}
+
+/// 对话框内把正文与小字放大一档；只影响这个子树，不动全局刻度。
+fn bump_text_sizes(ui: &mut egui::Ui) {
+    let style = ui.style_mut();
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::proportional(HELPER_SIZE),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::proportional(LABEL_SIZE),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::proportional(LABEL_SIZE),
+    );
+}
+
+/// 节标题：一根主色小竖条 + 粗体标题（+ 可选说明），给每一节定一个清晰的起点。
+fn section_header(ui: &mut egui::Ui, title: &str, hint: &str) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let bar = egui::vec2(3.0, 16.0);
+        let (rect, _) = ui.allocate_exact_size(bar, egui::Sense::hover());
+        ui.painter().rect_filled(rect, 1.5, theme::ACCENT);
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(title)
+                .strong()
+                .family(theme::bold_family())
+                .size(SECTION_TITLE_SIZE)
+                .color(theme::TEXT),
+        );
+    });
+    if !hint.is_empty() {
+        ui.add_space(1.0);
+        ui.label(caption(hint));
+    }
+    ui.add_space(6.0);
+}
+
+/// 一张设置卡片：暗色底 + 细边 + 圆角，把一节的若干条攒成视觉整体。
+fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::NONE
+        .fill(theme::SURFACE_2)
+        .corner_radius(10.0)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_SOFT))
+        .inner_margin(egui::Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            // 卡片自己决定宽度：填满内容区，分段控件才能均分。
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// 一条设置：标签在上、控件在下；`helper` 非空时在控件下面补一行说明。
+fn setting(ui: &mut egui::Ui, label: &str, helper: &str, control: impl FnOnce(&mut egui::Ui)) {
+    ui.label(
+        egui::RichText::new(label)
+            .size(LABEL_SIZE)
+            .color(theme::TEXT),
+    );
+    ui.add_space(6.0);
+    control(ui);
+    if !helper.is_empty() {
+        ui.add_space(5.0);
+        ui.label(caption(helper));
+    }
+}
+
+/// 等宽分段选择器：选中那段填成主色、文字转深色；返回被点中的下标。
+///
+/// 比一排 `selectable_label` 更像「设置项」，也把选项之间的关系画成了整体。
+fn segmented(ui: &mut egui::Ui, choices: &[(&str, bool)]) -> Option<usize> {
+    const GAP: f32 = 6.0;
+    let item = segmented_item_width(ui.available_width(), choices.len(), GAP);
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        for (index, (text, active)) in choices.iter().enumerate() {
+            let text = egui::RichText::new(*text).size(LABEL_SIZE);
+            let button = if *active {
+                egui::Button::new(text.strong().family(theme::bold_family()).color(theme::BG))
+                    .fill(theme::ACCENT)
+            } else {
+                egui::Button::new(text.color(theme::TEXT_DIM))
+                    .fill(theme::SURFACE)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SOFT))
+            };
+            if ui.add(button.min_size(egui::vec2(item, 34.0))).clicked() {
+                picked = Some(index);
+            }
+        }
+    });
+    picked
+}
+
+/// 分段控件的单段宽度：N 段与 N−1 道间隙刚好铺满；窄到铺不下时按 40px 兜底，
+/// 宁可横向溢出也不产生负宽度（负宽度会让 egui 的布局崩掉）。
+fn segmented_item_width(width: f32, count: usize, gap: f32) -> f32 {
+    let count = count as f32;
+    ((width - gap * (count - 1.0)) / count).max(40.0)
+}
+
+/// 数量步进器：− 值 +，三块等高，值用粗体、定宽居中，连按也不会左右跳。
+/// 返回增量（−1 / +1 / 0），由调用方写回设置。
+fn stepper(ui: &mut egui::Ui, value: u32) -> i32 {
+    let height = 34.0;
+    let mut delta = 0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        // 减号
+        if ui
+            .add_enabled(
+                value > MIN_COLUMNS,
+                egui::Button::new("−").min_size(egui::vec2(38.0, height)),
+            )
+            .clicked()
+        {
+            delta = -1;
+        }
+        // 数值：定宽避免个位/十位切换时整行抖动。
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, height), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 6.0, theme::SURFACE);
+        ui.painter().rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(1.0, theme::BORDER_SOFT),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            value.to_string(),
+            egui::FontId::new(15.0, theme::bold_family()),
+            theme::TEXT,
+        );
+        // 加号
+        if ui
+            .add_enabled(
+                value < MAX_COLUMNS,
+                egui::Button::new("+").min_size(egui::vec2(38.0, height)),
+            )
+            .clicked()
+        {
+            delta = 1;
+        }
+    });
+    delta
+}
+
+/// 一个快捷键芯片：圆角小方块里一行等宽字，读起来像真正的键帽。
+fn kbd(ui: &mut egui::Ui, text: &str) {
+    let font = egui::FontId::monospace(11.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, theme::TEXT);
+    let pad = egui::vec2(7.0, 3.0);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::hover());
+    ui.painter().rect_filled(rect, 5.0, theme::SURFACE);
+    ui.painter().rect_stroke(
+        rect,
+        5.0,
+        egui::Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(rect.min + pad, galley, theme::TEXT);
+}
+
+/// 一行快捷键说明：左侧若干键帽（`keys`），右侧一句作用。
+fn shortcut_row(ui: &mut egui::Ui, keys: &[&str], action: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (index, key) in keys.iter().enumerate() {
+            if index > 0 {
+                ui.label(caption("+"));
+            }
+            kbd(ui, key);
+        }
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(action)
+                .size(LABEL_SIZE)
+                .color(theme::TEXT_DIM),
+        );
+    });
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
@@ -39,213 +235,268 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     // 「关闭」按钮不能直接写 `open`：`.open(&mut open)` 已经把它的可变借用交给窗口了。
     let mut close_requested = false;
     let mut changed = false;
+    // 设置项不少，窗口尽量占满可用高度：小屏时靠滚动，大屏时一屏看全，不必频繁上下拖。
+    let viewport_height = ctx.viewport_rect().height();
+    let body_max = (viewport_height - 96.0).max(320.0);
     egui::Window::new("设置")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         // 首次布局时 egui 先按这个大小给窗口留地方，再按内容收缩。不指定的话只会留一块很小的
         // 「默认区域」，普通控件能把它撑高，下面的滚动区域却缩在那一小块里。
-        .default_size([560.0, 800.0])
+        .default_size([CONTENT_WIDTH + 28.0, (body_max + 74.0).min(viewport_height - 32.0)])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
+            bump_text_sizes(ui);
             // 内容比屏幕高时可以滚动，小屏幕上也能看到最底下那几项。
             egui::ScrollArea::vertical()
-                .max_height((ui.ctx().viewport_rect().height() - 80.0).max(240.0))
+                .auto_shrink([false, false])
+                .max_height(body_max)
                 .show(ui, |ui| {
-                    theme::section(ui, "屏幕墙");
-                    ui.horizontal(|ui| {
-                        ui.label("每行数量");
-                        if ui
-                            .add_enabled(
-                                app.data.settings.columns > MIN_COLUMNS,
-                                egui::Button::new("−").min_size(egui::vec2(26.0, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            app.data.settings.columns -= 1;
-                            changed = true;
-                        }
-                        ui.label(
-                            egui::RichText::new(app.data.settings.columns.to_string())
-                                .strong()
-                                .family(theme::bold_family()),
+                    ui.set_width(CONTENT_WIDTH);
+                    ui.add_space(2.0);
+                    ui.label(caption("改动立即保存到配置文件，无需手动应用。"));
+
+                    // ── 屏幕墙 ───────────────────────────────────────────────
+                    section_header(ui, "屏幕墙", "主机在墙上怎么排、指标用什么单位。");
+                    card(ui, |ui| {
+                        setting(ui, "每行数量", "列数越多单格越窄，指标会先砍带宽再隐藏。", |ui| {
+                            let delta = stepper(ui, app.data.settings.columns);
+                            if delta != 0 {
+                                app.data.settings.columns =
+                                    (app.data.settings.columns as i32 + delta)
+                                        .clamp(MIN_COLUMNS as i32, MAX_COLUMNS as i32)
+                                        as u32;
+                                changed = true;
+                            }
+                        });
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        setting(ui, "窗口比例", "每格的画面宽高比，随窗口宽度自适应。", |ui| {
+                            let choices: Vec<(&str, bool)> = RATIOS
+                                .iter()
+                                .map(|ratio| (*ratio, app.data.settings.aspect_ratio == *ratio))
+                                .collect();
+                            if let Some(index) = segmented(ui, &choices) {
+                                app.data.settings.aspect_ratio = RATIOS[index].to_owned();
+                                changed = true;
+                            }
+                        });
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        setting(
+                            ui,
+                            "网速单位",
+                            "Mbps 是网络惯例（比特）；MB/s 与文件传输速度同一把尺子（字节）。",
+                            |ui| {
+                                let choices: Vec<(&str, bool)> = BANDWIDTH_UNITS
+                                    .iter()
+                                    .map(|unit| (*unit, app.data.settings.bandwidth_unit == *unit))
+                                    .collect();
+                                if let Some(index) = segmented(ui, &choices) {
+                                    app.data.settings.bandwidth_unit =
+                                        BANDWIDTH_UNITS[index].to_owned();
+                                    changed = true;
+                                }
+                            },
                         );
+                    });
+
+                    // ── 连接 ─────────────────────────────────────────────────
+                    section_header(ui, "连接", "启动与证书的默认行为。");
+                    card(ui, |ui| {
                         if ui
-                            .add_enabled(
-                                app.data.settings.columns < MAX_COLUMNS,
-                                egui::Button::new("+").min_size(egui::vec2(26.0, 24.0)),
+                            .checkbox(
+                                &mut app.data.settings.auto_connect_on_startup,
+                                egui::RichText::new("启动时自动连接全部主机").size(LABEL_SIZE),
                             )
-                            .clicked()
-                        {
-                            app.data.settings.columns += 1;
-                            changed = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("窗口比例");
-                        for ratio in RATIOS {
-                            if ui
-                                .selectable_label(app.data.settings.aspect_ratio == ratio, ratio)
-                                .clicked()
-                            {
-                                app.data.settings.aspect_ratio = ratio.to_owned();
-                                changed = true;
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("网速单位");
-                        for unit in BANDWIDTH_UNITS {
-                            if ui
-                                .selectable_label(app.data.settings.bandwidth_unit == unit, unit)
-                                .clicked()
-                            {
-                                app.data.settings.bandwidth_unit = unit.to_owned();
-                                changed = true;
-                            }
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new("Mbps 是网络惯例（比特）；MB/s 和文件传输速度同一把尺子（字节）。")
-                            .size(theme::size::CAPTION)
-                            .color(theme::TEXT_FAINT),
-                    );
-
-                    ui.add_space(6.0);
-                    theme::section(ui, "连接");
-                    ui.checkbox(
-                        &mut app.data.settings.auto_connect_on_startup,
-                        "启动时自动连接全部主机",
-                    );
-                    ui.checkbox(
-                        &mut app.data.settings.accept_certificate_warnings,
-                        "自动接受远程主机的证书警告",
-                    );
-                    ui.label(
-                        egui::RichText::new("关掉后，证书不受信任的主机会在连接时直接报错。")
-                            .size(theme::size::CAPTION)
-                            .color(theme::TEXT_FAINT),
-                    );
-
-                    ui.add_space(6.0);
-                    theme::section(ui, "画面与传输");
-                    ui.horizontal(|ui| {
-                        ui.label("画质");
-                        for quality in PictureQuality::ALL {
-                            if ui
-                                .selectable_label(
-                                    app.data.settings.picture_quality == quality,
-                                    quality.label(),
-                                )
-                                .clicked()
-                            {
-                                app.data.settings.picture_quality = quality;
-                                changed = true;
-                            }
-                        }
-                    });
-                    ui.label(caption(
-                        "流畅 16 位色 · 高清 24 位色 · 超清 32 位色 · 原画 32 位色，并保留墙纸、主题等桌面特效。",
-                    ));
-                    ui.label(caption(
-                        "自动：连接时按到目标机的延迟选——30ms 内原画，100ms 内高清，更慢用流畅。",
-                    ));
-                    ui.horizontal(|ui| {
-                        ui.label("画面刷新率");
-                        for rate in RefreshRate::ALL {
-                            if ui
-                                .selectable_label(app.data.settings.refresh_rate == rate, rate.label())
-                                .clicked()
-                            {
-                                app.data.settings.refresh_rate = rate;
-                                changed = true;
-                            }
-                        }
-                    });
-                    // 刷新率为「自动」时不限帧，没有帧率可固定：开关留在原处，但不可选。
-                    let rate_is_capped = app.data.settings.refresh_rate != RefreshRate::Auto;
-                    ui.add_enabled_ui(rate_is_capped, |ui| {
-                        if ui
-                            .checkbox(&mut app.data.settings.fixed_frame_rate, "固定帧率")
                             .changed()
                         {
                             changed = true;
                         }
+                        ui.add_space(6.0);
+                        if ui
+                            .checkbox(
+                                &mut app.data.settings.accept_certificate_warnings,
+                                egui::RichText::new("自动接受远程主机的证书警告").size(LABEL_SIZE),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(caption("关掉后，证书不受信任的主机会在连接时直接报错。"));
                     });
-                    if rate_is_capped {
-                        ui.label(caption(
-                            "固定帧率：各路画面按同一节拍出帧、步调一致，画面最多晚一个刷新周期。",
-                        ));
-                    } else {
-                        ui.label(caption("刷新率为「自动」时不限帧，没有帧率可固定。"));
-                    }
-                    ui.label(caption(
-                        "刷新率是上限而不是目标：远端画面只在变化时更新，通常每秒 30–40 帧。",
-                    ));
-                    ui.label(caption("画质在连接时谈定，刷新率随连接一起生效；改动后重连才生效。"));
-                    if ui
-                        .checkbox(&mut app.data.settings.hardware_acceleration, "硬件加速")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.label(caption(
-                        "关掉后改用软件渲染（画面由处理器画，不占用显卡），显卡驱动不兼容时可以试试。下次启动程序时生效。",
-                    ));
-                    // 本次运行实际用的是哪一个：开关有没有生效，看这一行就行。
-                    if let Some(rendering) = &app.rendering {
-                        ui.label(caption(format!("本次运行：{rendering}")));
-                    }
 
-                    ui.add_space(6.0);
-                    theme::section(ui, "配置");
-                    ui.label(
-                        egui::RichText::new(app.store.directory().display().to_string())
-                            .monospace()
-                            .size(theme::size::CAPTION)
-                            .color(theme::TEXT_DIM),
+                    // ── 画面与传输 ───────────────────────────────────────────
+                    section_header(
+                        ui,
+                        "画面与传输",
+                        "画质、刷新率与渲染方式；多数改动重连或重启后才生效。",
                     );
-                    ui.horizontal(|ui| {
-                        if ui.button("打开配置目录").clicked() {
+                    card(ui, |ui| {
+                        setting(
+                            ui,
+                            "画质",
+                            "流畅 16 位色 · 高清 24 位色 · 超清 32 位色 · 原画 32 位色，并保留墙纸、主题等桌面特效。",
+                            |ui| {
+                                let choices: Vec<(&str, bool)> = PictureQuality::ALL
+                                    .iter()
+                                    .map(|quality| {
+                                        (quality.label(), app.data.settings.picture_quality == *quality)
+                                    })
+                                    .collect();
+                                if let Some(index) = segmented(ui, &choices) {
+                                    app.data.settings.picture_quality = PictureQuality::ALL[index];
+                                    changed = true;
+                                }
+                            },
+                        );
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        setting(
+                            ui,
+                            "画面刷新率",
+                            "刷新率是上限而不是目标：远端画面只在变化时更新，通常每秒 30–40 帧。",
+                            |ui| {
+                                let choices: Vec<(&str, bool)> = RefreshRate::ALL
+                                    .iter()
+                                    .map(|rate| (rate.label(), app.data.settings.refresh_rate == *rate))
+                                    .collect();
+                                if let Some(index) = segmented(ui, &choices) {
+                                    app.data.settings.refresh_rate = RefreshRate::ALL[index];
+                                    changed = true;
+                                }
+                            },
+                        );
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        // 刷新率为「自动」时不限帧，没有帧率可固定：开关留在原处，但不可选。
+                        let rate_is_capped = app.data.settings.refresh_rate != RefreshRate::Auto;
+                        ui.add_enabled_ui(rate_is_capped, |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut app.data.settings.fixed_frame_rate,
+                                    egui::RichText::new("固定帧率").size(LABEL_SIZE),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        if rate_is_capped {
+                            ui.label(caption(
+                                "各路画面按同一节拍出帧、步调一致，画面最多晚一个刷新周期。",
+                            ));
+                        } else {
+                            ui.label(caption("刷新率为「自动」时不限帧，没有帧率可固定。"));
+                        }
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        if ui
+                            .checkbox(
+                                &mut app.data.settings.hardware_acceleration,
+                                egui::RichText::new("硬件加速").size(LABEL_SIZE),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(caption(
+                            "关掉后改用软件渲染（由处理器画，不占用显卡）；显卡驱动不兼容时可试试。下次启动生效。",
+                        ));
+                        // 本次运行实际用的是哪一个：开关有没有生效，看这一行就行。
+                        if let Some(rendering) = &app.rendering {
+                            ui.add_space(4.0);
+                            ui.label(caption(format!("本次运行：{rendering}")));
+                        }
+                        ui.add_space(8.0);
+                        ui.label(caption("画质在连接时谈定，刷新率随连接一起生效；改动后重连才生效。"));
+                    });
+
+                    // ── 配置 ─────────────────────────────────────────────────
+                    section_header(ui, "配置", "数据文件放在哪，以及打开它的入口。");
+                    card(ui, |ui| {
+                        // 路径放进一条内嵌的暗槽，长路径一眼可辨又不抢焦点。
+                        egui::Frame::NONE
+                            .fill(theme::BG)
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(app.store.directory().display().to_string())
+                                        .monospace()
+                                        .size(HELPER_SIZE + 0.5)
+                                        .color(theme::TEXT_DIM),
+                                );
+                            });
+                        ui.add_space(10.0);
+                        if ui
+                            .add(egui::Button::new("打开配置目录").min_size(egui::vec2(124.0, 32.0)))
+                            .clicked()
+                        {
                             sidebar::open_config_directory(app);
                         }
-                        if ui.button("关闭").clicked() {
-                            close_requested = true;
-                        }
                     });
 
-                    ui.add_space(6.0);
-                    theme::section(ui, "快捷键");
-                    ui.label(
-                        egui::RichText::new(
-                            "Enter 连接选中 · F2 编辑 · Delete 删除 · Ctrl+C 复制地址",
-                        )
-                        .size(theme::size::CAPTION)
-                        .color(theme::TEXT_DIM),
-                    );
-                    ui.label(
-                        egui::RichText::new("Ctrl+V 剪贴板批量导入 · Ctrl+F 搜索框 · F11 放大 / 返回 · Esc 返回")
-                            .size(theme::size::CAPTION)
-                            .color(theme::TEXT_DIM),
-                    );
-                    ui.label(
-                        egui::RichText::new("文件：本桌 Ctrl+C 文件 → 放大主机、点一下画面，再按 Ctrl+V；或选中一格后把文件拖进窗口，自动送达那台")
-                            .size(theme::size::CAPTION)
-                            .color(theme::TEXT_DIM),
-                    );
-                    ui.label(
-                        egui::RichText::new("光标在搜索框、或放大视图里点过画面（键盘发往远端）时，除 Esc / F11 外都不抢键；发往远端后 Ctrl+C / X / V 也原样发到远端。")
-                            .size(theme::size::CAPTION)
-                            .color(theme::TEXT_FAINT),
-                    );
+                    // ── 快捷键 ───────────────────────────────────────────────
+                    section_header(ui, "快捷键", "主界面与放大视图都可用。");
+                    card(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 7.0;
+                        shortcut_row(ui, &["Enter"], "连接选中主机");
+                        shortcut_row(ui, &["F2"], "编辑选中主机");
+                        shortcut_row(ui, &["Delete"], "删除选中主机");
+                        shortcut_row(ui, &["Ctrl", "C"], "复制选中主机地址");
+                        shortcut_row(ui, &["Ctrl", "V"], "剪贴板批量导入主机");
+                        shortcut_row(ui, &["Ctrl", "F"], "跳到侧栏搜索框");
+                        shortcut_row(ui, &["F11"], "放大 / 返回屏幕墙");
+                        shortcut_row(ui, &["Esc"], "从放大视图返回");
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.label(caption(
+                            "文件：本桌 Ctrl+C 文件 → 放大主机、点一下画面，再按 Ctrl+V；或选中一格后把文件拖进窗口，自动送达那台。",
+                        ));
+                        ui.label(caption(
+                            "光标在搜索框、或放大视图里点过画面（键盘发往远端）时，除 Esc / F11 外都不抢键；发往远端后 Ctrl+C / X / V 也原样发到远端。",
+                        ));
+                    });
 
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(format!("RDP 屏幕墙 v{}", rdp_wall_core::version()))
-                            .monospace()
-                            .size(theme::size::CAPTION)
-                            .color(theme::TEXT_FAINT),
-                    );
+                    // ── 底部 ─────────────────────────────────────────────────
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("RDP 屏幕墙 v{}", rdp_wall_core::version()))
+                                .monospace()
+                                .size(HELPER_SIZE)
+                                .color(theme::TEXT_FAINT),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("关闭")
+                                            .strong()
+                                            .family(theme::bold_family())
+                                            .color(theme::BG),
+                                    )
+                                    .min_size(egui::vec2(96.0, 34.0))
+                                    .fill(theme::ACCENT),
+                                )
+                                .clicked()
+                            {
+                                close_requested = true;
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
                 });
         });
 
@@ -258,5 +509,27 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
     if !open || close_requested {
         app.settings_open = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::segmented_item_width;
+
+    #[test]
+    fn segmented_items_fill_the_width_evenly() {
+        let width = 520.0;
+        let gap = 6.0;
+        for count in 2..=6 {
+            let item = segmented_item_width(width, count, gap);
+            let total = item * count as f32 + gap * (count as f32 - 1.0);
+            assert!((total - width).abs() < 0.5, "{count} 段应正好铺满：{total}");
+        }
+    }
+
+    #[test]
+    fn a_tiny_width_never_produces_negative_items() {
+        // 窗口被拖到极窄时用 40px 兜底，宁可溢出也不出现负宽度（负宽度会让 egui 画崩）。
+        assert_eq!(segmented_item_width(10.0, 4, 6.0), 40.0);
     }
 }
