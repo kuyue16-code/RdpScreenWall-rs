@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod command;
 pub mod display;
 pub mod engine;

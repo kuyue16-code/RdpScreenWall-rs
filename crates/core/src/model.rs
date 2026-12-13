@@ -412,6 +412,9 @@ pub struct AppSettings {
     /// 是否开启硬件加速（界面绘制交给显卡）。关闭后改用软件渲染，重启程序后生效。
     #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub hardware_acceleration: bool,
+    /// 是否把远程主机的声音搬到本机播放（MS-RDPEA，rdpsnd 通道）。改动后重连才生效。
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
+    pub audio_playback: bool,
 }
 
 impl Default for AppSettings {
@@ -434,6 +437,7 @@ impl Default for AppSettings {
             refresh_rate: RefreshRate::default(),
             fixed_frame_rate: false,
             hardware_acceleration: true,
+            audio_playback: true,
         }
     }
 }
@@ -607,6 +611,7 @@ mod tests {
         let expected_settings_keys = vec![
             "AcceptCertificateWarnings",
             "AspectRatio",
+            "AudioPlayback",
             "AutoConnectOnStartup",
             "AutoReconnect",
             "BandwidthUnit",
@@ -641,6 +646,10 @@ mod tests {
         assert_eq!(data.settings.refresh_rate, RefreshRate::Auto);
         assert!(!data.settings.fixed_frame_rate);
         assert!(data.settings.hardware_acceleration);
+        assert!(
+            data.settings.audio_playback,
+            "旧配置没有这一项时默认播放远程声音"
+        );
     }
 
     #[test]
@@ -765,7 +774,7 @@ mod tests {
 
     #[test]
     fn explicit_nulls_deserialize_and_normalize() {
-        let json = r#"{"Profiles":[null,{"Id":null,"Name":null,"Host":"1.2.3.4","Port":null,"Username":null,"EncryptedPassword":null,"DisplayMode":null,"DesktopWidth":null,"DesktopHeight":null,"ColorDepth":null,"ShowConnectionBar":null,"StartFocused":null}],"Settings":{"Columns":null,"AspectRatio":null,"WindowWidth":null,"WindowHeight":null,"WindowMaximized":null,"AutoConnectOnStartup":null,"AcceptCertificateWarnings":null,"SidebarWidth":null,"SidebarHidden":null,"LowBandwidthMode":null,"AutoReconnect":null,"BitmapCache":null,"PictureQuality":null,"RefreshRate":null,"FixedFrameRate":null,"HardwareAcceleration":null}}"#;
+        let json = r#"{"Profiles":[null,{"Id":null,"Name":null,"Host":"1.2.3.4","Port":null,"Username":null,"EncryptedPassword":null,"DisplayMode":null,"DesktopWidth":null,"DesktopHeight":null,"ColorDepth":null,"ShowConnectionBar":null,"StartFocused":null}],"Settings":{"Columns":null,"AspectRatio":null,"WindowWidth":null,"WindowHeight":null,"WindowMaximized":null,"AutoConnectOnStartup":null,"AcceptCertificateWarnings":null,"SidebarWidth":null,"SidebarHidden":null,"LowBandwidthMode":null,"AutoReconnect":null,"BitmapCache":null,"PictureQuality":null,"RefreshRate":null,"FixedFrameRate":null,"HardwareAcceleration":null,"AudioPlayback":null}}"#;
         let mut data: AppData = serde_json::from_str(json).unwrap();
 
         // null 元素被丢弃，只保留一个 profile
@@ -797,6 +806,7 @@ mod tests {
                 refresh_rate: RefreshRate::Hz240,
                 fixed_frame_rate: true,
                 hardware_acceleration: false,
+                audio_playback: false,
                 ..AppSettings::default()
             },
             ..AppData::default()
@@ -806,6 +816,7 @@ mod tests {
         assert!(text.contains("\"RefreshRate\":\"Hz240\""));
         assert!(text.contains("\"FixedFrameRate\":true"));
         assert!(text.contains("\"HardwareAcceleration\":false"));
+        assert!(text.contains("\"AudioPlayback\":false"));
 
         let mut back: AppData = serde_json::from_str(&text).unwrap();
         back.settings.normalize();

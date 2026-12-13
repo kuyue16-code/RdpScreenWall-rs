@@ -305,7 +305,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     });
 
                     // ── 连接 ─────────────────────────────────────────────────
-                    section_header(ui, "连接", "启动与证书的默认行为。");
+                    section_header(ui, "连接", "启动、证书与声音的默认行为。");
                     card(ui, |ui| {
                         if ui
                             .checkbox(
@@ -328,6 +328,24 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                         ui.add_space(4.0);
                         ui.label(caption("关掉后，证书不受信任的主机会在连接时直接报错。"));
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        if ui
+                            .checkbox(
+                                &mut app.data.settings.audio_playback,
+                                egui::RichText::new("播放远程主机的声音").size(LABEL_SIZE),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(caption(concat!(
+                            "远程主机上正在播放的声音在本机的默认播放设备上出声。所有已连接的主机都会",
+                            "出声，分不出是哪一台；改动后重连才生效。"
+                        )));
                     });
 
                     // ── 画面与传输 ───────────────────────────────────────────

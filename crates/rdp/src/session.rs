@@ -91,6 +91,9 @@ pub struct SessionParams {
     pub refresh: Refresh,
     /// 是否向服务端协商线路压缩。
     pub compression: bool,
+    /// 是否把目标机的声音搬到本机播放（MS-RDPEA）。关掉时连接里不带 `rdpsnd` 通道，目标机
+    /// 也就不送声音数据。
+    pub audio: bool,
 }
 
 impl Default for SessionParams {
@@ -108,6 +111,7 @@ impl Default for SessionParams {
             color_depth_cap: 32,
             refresh: Refresh::Auto,
             compression: true,
+            audio: true,
         }
     }
 }
@@ -335,15 +339,7 @@ async fn connect(
     let level = params.quality.resolve(Some(handshake));
     let profile = level.profile(params.color_depth_cap);
     let mut connector = ClientConnector::new(connector_config(params, profile), client_addr);
-    connector.attach_static_channel(DrdynvcClient::new().with_dynamic_channel(
-        DisplayControlClient::new(|capabilities| {
-            debug!(?capabilities, "服务端支持动态分辨率");
-            Ok(Vec::new())
-        }),
-    ));
-    if let Some(clipboard) = clipboard {
-        connector.attach_static_channel(ironrdp::cliprdr::Cliprdr::new(clipboard.build_backend()));
-    }
+    attach_static_channels(&mut connector, params, clipboard);
 
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
 
@@ -382,6 +378,28 @@ async fn connect(
         level,
         profile,
     })
+}
+
+/// 把本工程用到的静态虚拟通道挂到连接器上：动态分辨率、剪贴板，以及（开着时）远程声音。
+///
+/// 挂上去的通道会写进连接时发给服务端的通道清单，服务端只会往清单里的通道发数据。
+fn attach_static_channels(
+    connector: &mut ClientConnector,
+    params: &SessionParams,
+    clipboard: Option<&clipboard::SessionClipboard>,
+) {
+    connector.attach_static_channel(DrdynvcClient::new().with_dynamic_channel(
+        DisplayControlClient::new(|capabilities| {
+            debug!(?capabilities, "服务端支持动态分辨率");
+            Ok(Vec::new())
+        }),
+    ));
+    if let Some(clipboard) = clipboard {
+        connector.attach_static_channel(ironrdp::cliprdr::Cliprdr::new(clipboard.build_backend()));
+    }
+    if params.audio {
+        connector.attach_static_channel(crate::audio::AudioChannel::new());
+    }
 }
 
 /// 解析地址、建立 TCP 连接，量下握手花了多久，然后关掉 Nagle 算法。
@@ -447,10 +465,12 @@ fn connector_config(params: &SessionParams, profile: PictureProfile) -> ironrdp:
         enable_server_pointer: false,
         request_data: None,
         autologon: false,
-        enable_audio_playback: false,
         // 线路压缩：MPPC 64K，与参考实现的默认值一致——各家服务端都支持，解压时不跨包保留
         // 状态。不开的话，画面数据按原始大小上网。
         compression_type: params.compression.then_some(CompressionType::K64),
+        // 远程声音：开着时与 rdpsnd 通道一起生效（见 `attach_static_channels`）；关掉时告诉服务端
+        // 不要把声音搬到本机。
+        enable_audio_playback: params.audio,
         pointer_software_rendering: true,
         multitransport_flags: None,
         // 桌面特效（墙纸、主题、动画……）随登录信息发给服务端，由画质档位决定。
@@ -1093,6 +1113,44 @@ mod tests {
         assert_eq!(params.refresh, Refresh::Auto);
         assert_eq!(params.color_depth_cap, 32);
         assert!(params.compression, "默认开启线路压缩");
+        assert!(params.audio, "默认把远程声音搬到本机播放");
+    }
+
+    /// 远程声音的开关要两处一起生效：通道挂不挂、登录信息里说不说「在本机放声音」。只改一处，
+    /// 服务端会以为客户端要声音却又没有通道接。
+    #[test]
+    fn sound_is_negotiated_only_when_it_is_switched_on() {
+        let mut params = SessionParams::default();
+        let profile = QualityLevel::Ultra.profile(32);
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("回环地址");
+
+        let mut connector = ClientConnector::new(connector_config(&params, profile), addr);
+        attach_static_channels(&mut connector, &params, None);
+        assert!(
+            connector
+                .get_static_channel_processor::<crate::audio::AudioChannel>()
+                .is_some(),
+            "开着时挂上 rdpsnd 通道"
+        );
+        assert!(connector_config(&params, profile).enable_audio_playback);
+
+        params.audio = false;
+        let mut connector = ClientConnector::new(connector_config(&params, profile), addr);
+        attach_static_channels(&mut connector, &params, None);
+        assert!(
+            connector
+                .get_static_channel_processor::<crate::audio::AudioChannel>()
+                .is_none(),
+            "关掉时通道清单里没有 rdpsnd"
+        );
+        assert!(!connector_config(&params, profile).enable_audio_playback);
+        // 与声音无关的通道不受影响。
+        assert!(
+            connector
+                .get_static_channel_processor::<ironrdp::dvc::DrdynvcClient>()
+                .is_some(),
+            "动态分辨率的载体照常挂着"
+        );
     }
 
     #[test]

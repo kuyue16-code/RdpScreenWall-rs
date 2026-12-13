@@ -26,10 +26,11 @@ const HELP: &str = "\
   cargo run --release -p rdp_wall_rdp --example probe_connect -- --host <IP>
         [--port 3389] [-u administrator] [-p \"\"] [-W 1280] [-H 1024]
         [--seconds 6] [--resize 1024x768] [-o <输出.bmp>]
-        [--quality 流畅|高清|超清|原画|自动] [--no-compression]
+        [--quality 流畅|高清|超清|原画|自动] [--no-compression] [--no-audio]
 
   --quality         连接时请求的画质档位，默认「自动」（按往返延迟选）。
   --no-compression  不向服务端协商线路压缩，用来对照压缩前后的带宽与画面。
+  --no-audio        不把目标机的声音搬到本机播放（默认搬过来，在本机的默认设备上放）。
 ";
 
 fn main() -> anyhow::Result<()> {
@@ -49,6 +50,7 @@ fn main() -> anyhow::Result<()> {
     let mut output = String::from("probe-out.bmp");
     let mut quality = QualityChoice::Auto;
     let mut compression = true;
+    let mut audio = true;
 
     while let Some(arg) = args.next() {
         let mut take = || args.next().ok_or_else(|| anyhow::anyhow!("{arg} 缺少参数"));
@@ -77,6 +79,7 @@ fn main() -> anyhow::Result<()> {
                 };
             }
             "--no-compression" => compression = false,
+            "--no-audio" => audio = false,
             "--resize" => {
                 let text = take()?;
                 let (w, h) = text
@@ -112,6 +115,7 @@ fn main() -> anyhow::Result<()> {
         accept_invalid_certificate: true,
         quality,
         compression,
+        audio,
         ..SessionParams::default()
     })?;
 

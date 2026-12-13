@@ -270,6 +270,7 @@ impl Live {
             color_depth_cap: u16::try_from(profile.color_depth).unwrap_or(32),
             refresh: refresh_of(settings.refresh_rate, settings.fixed_frame_rate),
             compression: true,
+            audio: settings.audio_playback,
         };
         // 帧通道按主机复用，重连后拿到的还是同一条，这里只是确保本端订阅过。
         let receiver = self.engine.frames(&profile.id);

@@ -6,7 +6,8 @@ rust-version.workspace = true
 
 [dependencies]
 # session：活动阶段；displaycontrol：动态分辨率（MS-RDPEDISP）；dvc：动态通道的载体；
-# cliprdr：剪贴板重定向（MS-RDPECLIP）；svc：静态虚拟通道，剪贴板帧要由它编码。
+# cliprdr：剪贴板重定向（MS-RDPECLIP）；svc：静态虚拟通道，剪贴板与声音的数据包要由它编解码；
+# rdpsnd：远程声音（MS-RDPEA）的协议状态机。
 ironrdp = { version = "0.17.0", features = [
     "connector",
     "session",
@@ -16,7 +17,11 @@ ironrdp = { version = "0.17.0", features = [
     "dvc",
     "cliprdr",
     "svc",
+    "rdpsnd",
 ] }
+# 远程声音的播放（audio/player.rs）：Windows 上走 WASAPI，纯 Rust。协议库自带的播放后端建好数据流
+# 之后从不启动，设备收不到声音，所以播放端是本工程自己写的，直接用音频库。
+cpal = "0.17"
 # 会话任务跑在 tokio 上：服务端来包与 UI 指令用 select! 平等竞争，鼠标动一下就能立刻发出去。
 ironrdp-tokio = "0.10"
 # 线路压缩（MPPC）的解压器。会话库在连接建立时会自己建一个，但动态分辨率触发的重新激活
