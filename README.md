@@ -1,28 +1,41 @@
-# RdpScreenWall-rs
+# RdpScreenWall
 
-多主机 Windows 远程桌面「屏幕墙」：把若干台主机的远程桌面嵌进同一张网格里，集中连接、集中查看、双击放大。
+把若干台 Windows 主机的远程桌面嵌进**同一张网格**里：集中连接、集中查看、双击放大。
+每格实时显示延迟 / 帧率 / 带宽，选中即直接操作远端。
 
-本项目用**纯 Rust 的 RDP 协议栈**（[IronRDP](https://github.com/IronRDP/ironrdp)）和 [egui](https://github.com/emilk/egui) 界面重写，
-画面渲染、缩放、动态分辨率全部自己控制，不再依赖系统自带的 `mstscax.dll` ActiveX。
+用**纯 Rust 的 RDP 协议栈**（[IronRDP](https://github.com/IronRDP/ironrdp)）与 [egui](https://github.com/emilk/egui)
+自研渲染路径重写——画面、缩放、动态分辨率全部握在自己手里，不再依赖系统自带的 `mstscax.dll` ActiveX。
 
 ![CI](https://github.com/kuyue16-code/RdpScreenWall-rs/actions/workflows/ci.yml/badge.svg)
 ![License MIT](https://img.shields.io/badge/license-MIT-green.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4.svg)
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)
-![Tests](https://img.shields.io/badge/unit%20tests-266-brightgreen.svg)
+![Tests](https://img.shields.io/badge/unit%20tests-268-brightgreen.svg)
 
 > **状态：开发中。** [RdpScreenWall](https://github.com/kuyue16-code/RdpScreenWall)（C# / WinForms）仍是日常使用的发布版本；
-> 本仓库按子项目逐项对齐它的功能，目前**单台主机已完整可用**（连接、画面、键鼠、剪贴板、动态分辨率）。
+> 本仓库按子项目逐项对齐它的功能，目前**单台主机已完整可用**（连接、画面、键鼠、剪贴板、动态分辨率），
+> 多路并发与性能优化在子项目 3。
 
 ## 界面
 
-![主界面](docs/screenshots/main.png)
+![主界面：每行三台的屏幕墙](docs/screenshots/main.png)
 
 | 添加 / 编辑主机 | 设置 |
 | --- | --- |
 | ![添加主机](docs/screenshots/add-host.png) | ![设置](docs/screenshots/settings.png) |
 
-截图里是示例主机（地址取文档专用网段 `192.0.2.0/24`），不含真实环境信息。
+截图里是示例主机（地址取文档专用网段 `192.0.2.0/24`），不含真实环境信息；版本角标以仓库当前 tag 为准。
+
+## 亮点
+
+- **纯 Rust，无 ActiveX**：协议栈、解码、渲染、缩放全在进程内，不拉起 `mstsc` 控件，也不受它的显示怪癖牵连。
+- **一屏看多台**：每行 1–20 台、16:9 / 4:3、随窗口自适应；一格一个会话线程，互不拖累。
+- **每格实时指标**：TCP 往返延迟（RTT）、帧率、上下行带宽，网络惯例 `Mbps` 与文件单位 `MB/s` 一键切换。
+- **选中即操作**：鼠标停在画面上就直接控制那一台（移动 / 左键 / 中键 / 侧键）；双击画面是远端里的双击，双击标题才放大。
+- **动态分辨率**：窗口多大，远端桌面就调多大，带三重节流避免反复重新激活造成的卡顿。
+- **剪贴板与文件**：文本 / 图片双向；本地复制的文件可直接粘贴进远端，或把文件从桌面拖进某一格。
+- **画质与带宽**：流畅 / 高清 / 超清 / 原画 / 自动可选，刷新率上限与固定帧率可调，支持线路压缩与只传变化区域。
+- **密码不出本机**：Windows DPAPI（CurrentUser）加密落盘，换机或换用户即无法解密。
 
 ## 为什么要重写
 
@@ -49,7 +62,7 @@ C# 版把远程桌面托管在 `mstscax` ActiveX 里，显示质量长期受宿�
 | 连接：TCP → TLS 1.2/1.3 →（NLA / CredSSP：NTLM） | ✅ 真机验证 |
 | 画面渲染、键鼠输入、滚轮、指针坐标换算 | ✅ 真机验证 |
 | 剪贴板重定向（MS-RDPECLIP，文本 / 图片） | ✅ 通道已协商 |
-| 文件剪贴板转发 v1（本桌 Ctrl+C 文件 → 远端 Ctrl+V；文件拖到某格直接送达） | 🚧 0.9.4 修了卡死与拖拽两处根因，端到端待真机 |
+| 文件剪贴板转发 v1（本桌 Ctrl+C 文件 → 远端 Ctrl+V；文件拖到某格直接送达） | ✅ 后端独占线程 + 组合键修正后真机可用 |
 | 动态分辨率（MS-RDPEDISP） | ✅ 带三重节流 |
 | 画质：流畅 / 高清 / 超清 / 原画 / 自动（颜色深度、桌面特效随档位） | ✅ 参数换算有单测，观感待真机 |
 | 画面刷新率上限：30 / 60 / 144 / 240 / 360 Hz / 自动，可选固定帧率 | ✅ 节拍有单测，效果待真机 |
@@ -141,7 +154,7 @@ UI 线程：每发布一帧被唤醒一次 → 只把变化的那一块搬上纹
 ## 配置与兼容
 
 - 读写结构与 C# 版一致（`Profiles` / `Settings`，PascalCase 键），旧配置直接可用。
-- 0.10.0 新增四个设置键：`PictureQuality`（画质）、`RefreshRate`（画面刷新率）、`FixedFrameRate`、`HardwareAcceleration`。旧配置里没有它们时按默认值读取（自动 / 自动 / 关 / 开），无需迁移。
+- 0.10.0 新增四个设置键：`PictureQuality`（画质）、`RefreshRate`（画面刷新率）、`FixedFrameRate`、`HardwareAcceleration`；0.9.0 新增 `BandwidthUnit`。旧配置里没有它们时按默认值读取（自动 / 自动 / 关 / 开 / Mbps），无需迁移。
 - 目录解析：`%AppData%\RdpScreenWall` → 程序目录 `RdpScreenWallData` → `%LocalAppData%\RdpScreenWall` → 临时目录；不可写时自动迁移并保留原数据。
 - 密码用 **Windows DPAPI（CurrentUser）** 加密，不以明文落盘；配置文件复制到另一台机器或另一个 Windows 用户后无法解密，需要重录。
 - 每次写入维护 `data.json.bak`，主文件损坏时可回退。
@@ -155,6 +168,7 @@ UI 线程：每发布一帧被唤醒一次 → 只把变化的那一块搬上纹
 | 画质、刷新率、固定帧率改了要重连才生效 | 颜色深度与桌面特效在连接建立时一次谈定，会话中途改不了。刷新率与固定帧率是本程序自己的出帧节拍，本可以中途更换，这里与画质保持同一规则 |
 | 硬件加速只管界面渲染 | 画面解码始终在处理器上做（IronRDP 不支持用显卡解码） |
 | 硬件加速关掉后没有软件渲染器可用 | 个别机器上可能没有软件渲染器（Windows 自带的 WARP）。此时程序改用显卡启动，并把这个开关写回「开启」 |
+| 文件转发 v1 只处理普通文件 | 文件夹需要额外子流协议；远端 → 本地的文件下载也未实现（文本方向已可用） |
 | 没有音频重定向 | 未启用 RDPSND |
 | `Esc` / `F11` 只作用于本地，不转发远端 | 放大视图必须随时有一个能退出的键 |
 | 键盘只在放大视图里发给远端，且要先点一下画面 | 屏幕墙的键盘留给本地快捷键和搜索框；放大视图里标题行会写明「键盘已发往远端」还是「未发往远端」 |
