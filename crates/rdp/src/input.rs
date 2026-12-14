@@ -7,8 +7,8 @@
 //! 状态机（[`Database`]）会记住按键与鼠标位置，因此「重复的按下」「原地移动」这类不会产生
 //! PDU 的事件会返回空列表，会话任务据此跳过发送。
 
-use ironrdp::input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
-use ironrdp::pdu::input::fast_path::FastPathInputEvent;
+use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
+use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 
 use crate::input::PointerButton::{Left, Middle, Right, X1, X2};
 
@@ -148,9 +148,9 @@ pub fn apply_keyboard(database: &mut Database, event: KeyboardEvent) -> Vec<Fast
 mod tests {
     use super::*;
 
-    use ironrdp::pdu::input::MousePdu;
-    use ironrdp::pdu::input::fast_path::KeyboardFlags;
-    use ironrdp::pdu::input::mouse::PointerFlags;
+    use ironrdp_pdu::input::MousePdu;
+    use ironrdp_pdu::input::fast_path::KeyboardFlags;
+    use ironrdp_pdu::input::mouse::PointerFlags;
 
     fn viewport(draw: (f32, f32), desktop: (u16, u16)) -> Viewport {
         Viewport {
@@ -299,13 +299,32 @@ mod tests {
         };
         assert!(
             ex.flags
-                .contains(ironrdp::pdu::input::mouse_x::PointerXFlags::DOWN)
+                .contains(ironrdp_pdu::input::mouse_x::PointerXFlags::DOWN)
         );
     }
 
     #[test]
     fn one_wheel_notch_is_one_hundred_and_twenty_rotation_units() {
         let mut database = Database::new();
+        let events = apply_pointer(
+            &mut database,
+            PointerEvent::Wheel {
+                vertical: true,
+                notches: 1,
+            },
+        );
+        assert_eq!(
+            events,
+            vec![FastPathInputEvent::MouseEvent(MousePdu {
+                flags: PointerFlags::VERTICAL_WHEEL,
+                number_of_wheel_rotation_units: 120,
+                x_position: 0,
+                y_position: 0,
+            })]
+        );
+
+        // 新版协议库把「一次事件里滚了 3 格」的 360 夹到 wire 的 9 位有符号范围
+        // (-256..=255)：滚轮单次最多 2 格多一点，再大就按 255 送。
         assert_eq!(
             apply_pointer(
                 &mut database,
@@ -316,7 +335,7 @@ mod tests {
             ),
             vec![FastPathInputEvent::MouseEvent(MousePdu {
                 flags: PointerFlags::VERTICAL_WHEEL,
-                number_of_wheel_rotation_units: 360,
+                number_of_wheel_rotation_units: 255,
                 x_position: 0,
                 y_position: 0,
             })]

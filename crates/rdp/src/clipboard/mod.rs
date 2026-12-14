@@ -26,11 +26,11 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ironrdp::cliprdr::backend::{
+use ironrdp_cliprdr::backend::{
     ClipboardError, ClipboardMessage, ClipboardMessageProxy, CliprdrBackend, CliprdrBackendFactory,
 };
-use ironrdp::cliprdr::{CliprdrClient, CliprdrSvcMessages};
-use ironrdp::session::{ActiveStage, ActiveStageOutput};
+use ironrdp_cliprdr::{CliprdrClient, CliprdrSvcMessages};
+use ironrdp_session::{ActiveStage, ActiveStageOutput};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{LPARAM, SetLastError, WAIT_FAILED, WIN32_ERROR, WPARAM};
@@ -441,7 +441,7 @@ pub(crate) fn drive_timeouts(stage: &mut ActiveStage) -> Vec<ActiveStageOutput> 
 /// 把 SVC 消息编码成一帧。空帧不发，避免在连接上写一个零长度包。
 fn encode(
     stage: &mut ActiveStage,
-    messages: CliprdrSvcMessages<ironrdp::cliprdr::Client>,
+    messages: CliprdrSvcMessages<ironrdp_cliprdr::Client>,
 ) -> Vec<ActiveStageOutput> {
     match stage.process_svc_processor_messages(messages) {
         Ok(frame) if !frame.is_empty() => vec![ActiveStageOutput::ResponseFrame(frame)],
@@ -463,7 +463,7 @@ fn create_lock() -> MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ironrdp::cliprdr::pdu::ClipboardFormatId;
+    use ironrdp_cliprdr::pdu::ClipboardFormatId;
 
     /// 后端每抛一条消息，会话循环那一头就必须收到一条，顺序也要一致。
     #[test]

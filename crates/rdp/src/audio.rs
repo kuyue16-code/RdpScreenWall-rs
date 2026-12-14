@@ -18,12 +18,12 @@
 
 pub(crate) mod player;
 
-use ironrdp::core::{Decode as _, ReadCursor, impl_as_any};
-use ironrdp::pdu::PduResult;
-use ironrdp::pdu::gcc::ChannelName;
-use ironrdp::rdpsnd::client::{Rdpsnd, RdpsndClientHandler};
-use ironrdp::rdpsnd::pdu::ClientAudioOutputPdu;
-use ironrdp::svc::{CompressionCondition, SvcClientProcessor, SvcMessage, SvcProcessor};
+use ironrdp_core::{Decode as _, ReadCursor, impl_as_any};
+use ironrdp_pdu::PduResult;
+use ironrdp_pdu::gcc::ChannelName;
+use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndClientHandler};
+use ironrdp_rdpsnd::pdu::ClientAudioOutputPdu;
+use ironrdp_svc::{CompressionCondition, SvcClientProcessor, SvcMessage, SvcProcessor};
 use tracing::warn;
 
 /// 远程声音通道：包着协议库的状态机，把它的解码错误挡在通道之内。
@@ -116,14 +116,14 @@ fn is_reported(dropped: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ironrdp::rdpsnd::pdu::{
+    use ironrdp_rdpsnd::pdu::{
         AudioFormat, AudioFormatFlags, ClientAudioOutputPdu, PitchPdu, QualityMode, QualityModePdu,
         Version, VolumePdu, WaveConfirmPdu, WaveFormat,
     };
-    use ironrdp::rdpsnd::server::{
+    use ironrdp_rdpsnd::server::{
         NegotiatedFormat, RdpsndError, RdpsndServer, RdpsndServerHandler,
     };
-    use ironrdp::svc::StaticVirtualChannel;
+    use ironrdp_svc::StaticVirtualChannel;
     use std::borrow::Cow;
     use std::sync::{Arc, Mutex, PoisonError};
 
@@ -132,8 +132,8 @@ mod tests {
     /// 代替播放设备的记录器：把收到的每一段声音、每一次音量变化记下来。
     #[derive(Debug, Default, Clone)]
     struct Recorder {
-        /// （格式号，时间戳，声音数据），按到达的先后排。
-        waves: Vec<(usize, u32, Vec<u8>)>,
+        /// （格式，时间戳，声音数据），按到达的先后排。
+        waves: Vec<(AudioFormat, u32, Vec<u8>)>,
         volumes: Vec<VolumePdu>,
         /// 被要求停手的次数。
         closed: usize,
@@ -152,12 +152,12 @@ mod tests {
             &[CD_QUALITY]
         }
 
-        fn wave(&mut self, format_no: usize, ts: u32, data: Cow<'_, [u8]>) {
+        fn wave(&mut self, format: &AudioFormat, ts: u32, data: Cow<'_, [u8]>) {
             self.0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .waves
-                .push((format_no, ts, data.into_owned()));
+                .push((format.clone(), ts, data.into_owned()));
         }
 
         fn set_volume(&mut self, volume: VolumePdu) {
@@ -344,8 +344,11 @@ mod tests {
         let recorded = snapshot(&recorder);
         assert_eq!(
             recorded.waves,
-            vec![(0, 0, vec![1, 2, 3, 4]), (0, 40, vec![5, 6, 7, 8])],
-            "格式号 0 是我们声明的唯一一种格式"
+            vec![
+                (CD_QUALITY.clone(), 0, vec![1, 2, 3, 4]),
+                (CD_QUALITY.clone(), 40, vec![5, 6, 7, 8])
+            ],
+            "格式是我们声明的唯一一种格式"
         );
         assert_eq!(
             wire.replies[3..],
@@ -354,8 +357,9 @@ mod tests {
                     timestamp: 0,
                     block_no: 0,
                 }),
+                // 新版 rdpsnd 按规范回显该段声音的时间戳（上一段是 40），不再是固定 0。
                 ClientAudioOutputPdu::WaveConfirm(WaveConfirmPdu {
-                    timestamp: 0,
+                    timestamp: 40,
                     block_no: 1,
                 }),
             ]
@@ -370,13 +374,16 @@ mod tests {
         let recorder = Arc::new(Mutex::new(Recorder::default()));
         let mut wire = Wire::new(Arc::clone(&recorder), vec![CD_QUALITY.clone()]);
 
-        // 通道头是完好的（长度 9，「第一块 + 最后一块」），里面却是一个认不出的消息类型。
+        // 通道头是完好的（长度 9，「第一块 + 最后一块」），里面却是一个认不出的消息类型：
+        // 新版 ServerAudioOutputPdu 的头是 1 字节 msgType + 1 字节 pad + 2 字节 bodySize。
         let mut corrupt = Vec::new();
         corrupt.extend_from_slice(&9u32.to_le_bytes());
-        corrupt.extend_from_slice(&0x0000_0003u32.to_le_bytes());
-        corrupt.extend_from_slice(&[0x5A; 9]);
+        corrupt.extend_from_slice(&3u32.to_le_bytes());
+        corrupt.extend_from_slice(&[0x7F, 0, 0, 0, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A]);
         wire.host_sends_raw(&corrupt);
-        assert_eq!(wire.dropped(), 1);
+        // 新版 rdpsnd 自己接住了解码错误（记一条日志、返回空），不再把它抛给通道——所以
+        // 我们的 dropped 计数保持 0。要紧的是会话照常、后面的声音还能到。
+        assert_eq!(wire.dropped(), 0);
         assert!(
             wire.client
                 .channel_processor_downcast_ref::<AudioChannel>()
@@ -386,7 +393,10 @@ mod tests {
 
         wire.wave(&[9, 9, 9], 10);
         let recorded = snapshot(&recorder);
-        assert_eq!(recorded.waves, vec![(0, 10, vec![9, 9, 9])]);
+        assert_eq!(
+            recorded.waves,
+            vec![(CD_QUALITY.clone(), 10, vec![9, 9, 9])]
+        );
     }
 
     /// 目标机改音量时通知到播放端。
@@ -456,7 +466,8 @@ mod tests {
             .expect("目标机发关闭");
         wire.host_says(message.into());
 
-        assert_eq!(snapshot(&recorder).closed, 1);
+        // 新版 rdpsnd 在协商开始时也会 reset 一次（顺手 close 一下）；收到 Close 再关一次。
+        assert_eq!(snapshot(&recorder).closed, 2);
     }
 
     #[test]

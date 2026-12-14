@@ -26,8 +26,8 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{BufferSize, StreamConfig};
-use ironrdp::rdpsnd::client::RdpsndClientHandler;
-use ironrdp::rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, VolumePdu, WaveFormat};
+use ironrdp_rdpsnd::client::RdpsndClientHandler;
+use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, VolumePdu, WaveFormat};
 use tracing::{debug, warn};
 
 /// 向目标机声明的唯一一种声音格式：44.1kHz、双声道、16 位 PCM（CD 音质），不压缩。
@@ -360,8 +360,8 @@ pub(super) struct Player {
 
 /// 一路正在进行的播放。
 struct Running {
-    /// 这一路用的格式号；目标机换格式时要把旧的关掉重来。
-    format_no: usize,
+    /// 这一路用的声音格式；目标机换格式时要把旧的关掉重来。
+    format: AudioFormat,
     playout: Arc<Playout>,
     /// 跟播放线程打招呼的通道。
     control: Sender<Control>,
@@ -393,10 +393,10 @@ impl Player {
         ))
     }
 
-    /// 按格式号 `format_no` 打开设备，起播放线程。
-    fn open(&mut self, format_no: usize) -> Option<Running> {
-        let format = self.get_formats().get(format_no)?;
-        let playout = Arc::new(Playout::new(format));
+    /// 按这个声音格式打开设备，起播放线程。
+    fn open(&mut self, format: &AudioFormat) -> Option<Running> {
+        let format = format.clone();
+        let playout = Arc::new(Playout::new(&format));
         let (control, requests) = mpsc::channel();
         let opener = Arc::clone(&self.opener);
         let thread_format = format.clone();
@@ -419,7 +419,7 @@ impl Player {
             .ok()?;
         debug!(?format, "开始在本机播放远程声音");
         Some(Running {
-            format_no,
+            format,
             playout,
             control,
         })
@@ -451,21 +451,21 @@ impl RdpsndClientHandler for Player {
         &[CD_QUALITY]
     }
 
-    fn wave(&mut self, format_no: usize, _ts: u32, data: Cow<'_, [u8]>) {
-        if self.output.as_ref().map(|running| running.format_no) != Some(format_no) {
+    fn wave(&mut self, format: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
+        if self.output.as_ref().map(|running| &running.format) != Some(format) {
             // 还没打开设备，或者目标机换了格式：旧的（若有）关掉，按新格式重新打开。
             self.close();
-            if format_no >= self.get_formats().len() {
+            if !self.get_formats().contains(format) {
                 self.unknown_formats = self.unknown_formats.saturating_add(1);
                 if super::is_reported(self.unknown_formats) {
                     warn!(
-                        format_no,
+                        format = ?format,
                         "目标机指定的声音格式不在清单里，这段声音放不出来"
                     );
                 }
                 return;
             }
-            self.output = self.open(format_no);
+            self.output = self.open(format);
         }
         let Some(running) = &self.output else {
             return;
@@ -837,7 +837,7 @@ mod tests {
 
     fn wave(player: &mut Player, millis: u64) {
         player.wave(
-            0,
+            &CD_QUALITY,
             0,
             Cow::Owned(encode(frames_in(
                 CD_QUALITY.n_samples_per_sec,
@@ -970,7 +970,9 @@ mod tests {
         let shared: SharedPlan = Arc::default();
         let mut player = fake_player(&shared);
 
-        player.wave(7, 0, Cow::Borrowed(&[0; 16]));
+        let mut unknown = CD_QUALITY.clone();
+        unknown.n_channels = 1;
+        player.wave(&unknown, 0, Cow::Borrowed(&[0; 16]));
         assert!(plan(&shared).opened.is_empty());
         assert!(player.progress().is_none());
 
@@ -1007,7 +1009,7 @@ mod tests {
         let silence = || Cow::Owned(vec![0u8; frames_in(rate, seconds(100)) * 4]);
         let mut player = Player::new();
         for _ in 0..2 {
-            player.wave(0, 0, silence());
+            player.wave(&CD_QUALITY, 0, silence());
         }
         let started = Instant::now();
 

@@ -23,33 +23,32 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ironrdp::connector::connection_activation::{
+use ironrdp_connector::connection_activation::{
     ConnectionActivationFactory, ConnectionActivationState,
 };
-use ironrdp::connector::general_err as connector_err;
-use ironrdp::connector::{
+use ironrdp_connector::general_err as connector_err;
+use ironrdp_connector::{
     BitmapConfig, ClientConnector, ConnectionResult, ConnectorResult, ServerName,
 };
-use ironrdp::core::{WriteBuf, decode};
-use ironrdp::displaycontrol::client::DisplayControlClient;
-use ironrdp::dvc::DrdynvcClient;
-use ironrdp::graphics::image_processing::PixelFormat;
-use ironrdp::input::Database;
-use ironrdp::pdu::Action;
-use ironrdp::pdu::gcc::KeyboardType;
-use ironrdp::pdu::geometry::InclusiveRectangle;
-use ironrdp::pdu::input::fast_path::FastPathInputEvent;
-use ironrdp::pdu::mcs::McsMessage;
-use ironrdp::pdu::rdp::capability_sets::{self, MajorPlatformType};
-use ironrdp::pdu::rdp::client_info::CompressionType;
-use ironrdp::pdu::rdp::headers::{
+use ironrdp_core::{WriteBuf, decode};
+use ironrdp_displaycontrol::client::DisplayControlClient;
+use ironrdp_dvc::DrdynvcClient;
+use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_input::Database;
+use ironrdp_pdu::Action;
+use ironrdp_pdu::gcc::KeyboardType;
+use ironrdp_pdu::geometry::InclusiveRectangle;
+use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+use ironrdp_pdu::mcs::McsMessage;
+use ironrdp_pdu::rdp::capability_sets::{self, MajorPlatformType};
+use ironrdp_pdu::rdp::client_info::CompressionType;
+use ironrdp_pdu::rdp::headers::{
     ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu,
 };
-use ironrdp::pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
-use ironrdp::pdu::x224::X224;
-use ironrdp::session::custom_err;
-use ironrdp::session::image::DecodedImage;
-use ironrdp::session::{
+use ironrdp_pdu::x224::X224;
+use ironrdp_session::custom_err;
+use ironrdp_session::image::DecodedImage;
+use ironrdp_session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason,
 };
 use ironrdp_tokio::{FramedWrite, TokioFramed, single_sequence_step_read, split_tokio_framed};
@@ -304,7 +303,7 @@ struct NoopNetworkClient;
 impl ironrdp_tokio::NetworkClient for NoopNetworkClient {
     async fn send(
         &mut self,
-        request: &ironrdp::connector::sspi::generator::NetworkRequest,
+        request: &ironrdp_connector::sspi::generator::NetworkRequest,
     ) -> ConnectorResult<Vec<u8>> {
         let _ = request;
         Err(connector_err!(
@@ -365,7 +364,7 @@ async fn connect(
         .ok_or_else(|| connector_err!("服务端证书的公钥未按字节对齐"))?
         .to_vec();
 
-    let result = ironrdp_tokio::connect_finalize(
+    let outcome = ironrdp_tokio::connect_finalize(
         upgraded,
         connector,
         &mut upgraded_framed,
@@ -375,6 +374,9 @@ async fn connect(
         None,
     )
     .await?;
+    // connector 0.12 起 connect_finalize 返回 ConnectionOutcome（可能是服务端重定向）。
+    // 本客户端不跟重定向，into_connected() 会把那种情况变成一条可读的错误。
+    let result = outcome.into_connected()?;
 
     Ok(Connected {
         result,
@@ -400,7 +402,7 @@ fn attach_static_channels(
         }),
     ));
     if let Some(clipboard) = clipboard {
-        connector.attach_static_channel(ironrdp::cliprdr::Cliprdr::new(clipboard.build_backend()));
+        connector.attach_static_channel(ironrdp_cliprdr::Cliprdr::new(clipboard.build_backend()));
     }
     if params.audio {
         connector.attach_static_channel(crate::audio::AudioChannel::new());
@@ -435,9 +437,9 @@ fn lookup_empty(host: &str) -> std::io::Error {
     std::io::Error::other(format!("no such host: {host}（没有解析出任何地址）"))
 }
 
-fn connector_config(params: &SessionParams, profile: PictureProfile) -> ironrdp::connector::Config {
-    ironrdp::connector::Config {
-        credentials: ironrdp::connector::Credentials::UsernamePassword {
+fn connector_config(params: &SessionParams, profile: PictureProfile) -> ironrdp_connector::Config {
+    ironrdp_connector::Config {
+        credentials: ironrdp_connector::Credentials::UsernamePassword {
             username: params.username.clone(),
             password: params.password.clone(),
         },
@@ -445,16 +447,30 @@ fn connector_config(params: &SessionParams, profile: PictureProfile) -> ironrdp:
         // 两个都开：服务端强制 NLA 时走 CredSSP，没开 NLA 时退回 TLS，不必让用户再去设置里挑。
         enable_tls: true,
         enable_credssp: true,
-        keyboard_type: KeyboardType::IbmEnhanced,
+        enable_standard_rdp_security: false,
+        keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_layout: 2052,
         keyboard_functional_keys_count: 12,
         ime_file_name: String::new(),
         dig_product_id: String::new(),
-        desktop_size: ironrdp::connector::DesktopSize {
+        desktop_size: ironrdp_connector::DesktopSize {
             width: params.width,
             height: params.height,
         },
+        // 这些是连接器 0.12 新加的协商项：本客户端没有要声明的特别能力，保持默认值。
+        monitor_layout: None,
+        desktop_scale_factor: 0,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
+        connection_type: ironrdp_pdu::gcc::ConnectionType::NotUsed,
+        remote_application_mode: false,
+        rail_support_level: capability_sets::RailSupportLevel::empty(),
+        // 不主动要 EGFX（图形管线）动态通道：本工程不消费 EGFX 输出。
+        support_dyn_vc_gfx_protocol: false,
         // 颜色深度与「是否允许有损压缩」来自画质档位。编解码器的声明与不设置时相同：只声明
         // 协议库能解的 RemoteFX。
         bitmap: Some(BitmapConfig {
@@ -476,11 +492,11 @@ fn connector_config(params: &SessionParams, profile: PictureProfile) -> ironrdp:
         // 远程声音：开着时与 rdpsnd 通道一起生效（见 `attach_static_channels`）；关掉时告诉服务端
         // 不要把声音搬到本机。
         enable_audio_playback: params.audio,
+        enable_audio_capture: false,
         pointer_software_rendering: true,
         multitransport_flags: None,
         // 桌面特效（墙纸、主题、动画……）随登录信息发给服务端，由画质档位决定。
         performance_flags: profile.performance_flags,
-        desktop_scale_factor: 0,
         hardware_id: None,
         license_cache: None,
         timezone_info: Default::default(),
@@ -638,6 +654,19 @@ fn region_of(rect: &InclusiveRectangle) -> frame::Region {
     )
 }
 
+/// 服务端声明的「整屏重绘」能力位（来自它的通用能力集，connector 0.12 的 ConnectionResult 带出来）。
+#[derive(Clone, Copy, Default)]
+struct RedrawSupport {
+    refresh_rect: bool,
+    suppress_output: bool,
+}
+
+impl RedrawSupport {
+    fn any(self) -> bool {
+        self.refresh_rect || self.suppress_output
+    }
+}
+
 /// 活动阶段主循环。
 #[allow(clippy::too_many_arguments)]
 async fn active_session(
@@ -654,11 +683,17 @@ async fn active_session(
 ) -> SessionStatus {
     let host_id = params.host_id.clone();
     let desktop_size = result.desktop_size;
+    // 服务端在通用能力集里声明的两种「整屏重绘」能力位（connector 0.12 起才暴露）。
+    // 重新激活后要不要整屏重画、能用哪种 PDU，全看这两位。
+    let mut redraw = RedrawSupport {
+        refresh_rect: result.refresh_rect_support,
+        suppress_output: result.suppress_output_support,
+    };
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut buffer = FrameBuffer::new(desktop_size.width, desktop_size.height);
     let mut input = Database::new();
     let activation_factory = result.activation_factory;
-    // 协商出来的压缩类型（没谈成压缩时为 `None`）。重新激活时要按它重建解压器。
+    // 协商出来的压缩类型（没谈成压缩时为 `None`）。
     let compression = result.compression_type;
     let mut stage = ActiveStageBuilder {
         static_channels: result.static_channels,
@@ -705,7 +740,7 @@ async fn active_session(
                     }
                     Err(source) => return failed_classified(params, &source),
                 };
-                let mut outputs = match stage.process(&mut image, action, &payload) {
+                let mut outputs = match stage.process(&mut image, action, &payload, None) {
                     Ok(outputs) => outputs,
                     Err(source) => {
                         warn!(error = %source, "处理服务端数据帧失败");
@@ -791,7 +826,7 @@ async fn active_session(
                         refresh_rounds = 0;
                     } else {
                         refresh_rounds -= 1;
-                        request_full_refresh(&stage, &mut writer, buffer.width(), buffer.height())
+                        request_full_redraw(&stage, &mut writer, buffer.width(), buffer.height(), redraw)
                             .await;
                     }
                 }
@@ -843,11 +878,11 @@ async fn active_session(
                         &activation_factory,
                         &mut image,
                         &mut stage,
-                        compression,
                     )
                     .await
                     {
-                        Ok((width, height)) => {
+                        Ok((width, height, support)) => {
+                            redraw = support;
                             let same_size = (width, height) == (buffer.width(), buffer.height());
                             // 换尺寸时先把旧画面留着：新缓冲是黑的，用它放大垫底。
                             let previous = if same_size {
@@ -874,11 +909,16 @@ async fn active_session(
                             }
                             flow.restart();
                             report(status, &host_id, SessionStatus::Connected { width, height });
-                            // 服务端对「重新激活后要不要整屏重画」只是 SHOULD，而且是否理会
-                            // 客户端的 Refresh Rect 要看它自己的能力位。先要一次，没画满就每秒再要，
-                            // 最多几轮（见 stats_tick 分支）——服务端不认时也不会有副作用。
-                            request_full_refresh(&stage, &mut writer, width, height).await;
-                            refresh_rounds = REFRESH_RETRY_ROUNDS;
+                            // 服务端对「重新激活后要不要整屏重画」只是 SHOULD，且两种恢复 PDU 各看
+                            // 自己的能力位。按它声明过的来（新版会话库 request_full_redraw：优先
+                            // Suppress Output 开关，其次 Refresh Rect），没画满就每秒再要，最多
+                            // 几轮（见 stats_tick 分支）。
+                            request_full_redraw(&stage, &mut writer, width, height, redraw).await;
+                            refresh_rounds = if redraw.any() {
+                                REFRESH_RETRY_ROUNDS
+                            } else {
+                                0
+                            };
                         }
                         Err(source) => {
                             return failed(SessionError::Protocol {
@@ -894,7 +934,8 @@ async fn active_session(
                 | ActiveStageOutput::PointerBitmap(_) => {
                     // 连接时关掉了服务端指针绘制，指针由界面自己画。
                 }
-                ActiveStageOutput::MultitransportRequest(_) | ActiveStageOutput::AutoDetect(_) => {}
+                // 新版会话库另外几种输出（监视器布局、窗口化订单、EGFX 等），本界面用不到。
+                _ => {}
             }
         }
 
@@ -1020,30 +1061,10 @@ async fn flush_acks(
     Ok(())
 }
 
-/// 协商出来的压缩类型换成解压器认的类型。会话库在连接建立时做同样的换算，但没有公开。
-fn bulk_compression(kind: CompressionType) -> ironrdp_bulk::CompressionType {
-    match kind {
-        CompressionType::K8 => ironrdp_bulk::CompressionType::Rdp4,
-        CompressionType::K64 => ironrdp_bulk::CompressionType::Rdp5,
-        CompressionType::Rdp6 => ironrdp_bulk::CompressionType::Rdp6,
-        CompressionType::Rdp61 => ironrdp_bulk::CompressionType::Rdp61,
-    }
-}
-
-/// 按协商结果建一个解压器。建不出来时返回 `None` 并记一条告警：之后服务端若发来压缩数据，
-/// 协议库会原样交给解码并报错，不会悄悄解错。
-fn decompressor(kind: Option<CompressionType>) -> Option<ironrdp_bulk::BulkCompressor> {
-    let kind = kind?;
-    match ironrdp_bulk::BulkCompressor::new(bulk_compression(kind)) {
-        Ok(decompressor) => Some(decompressor),
-        Err(source) => {
-            warn!(error = %source, ?kind, "重建线路解压器失败");
-            None
-        }
-    }
-}
-
-/// Deactivation-Reactivation Sequence：重新激活后桌面尺寸可能变了。
+/// Deactivation-Reactivation Sequence：重新激活后桌面尺寸可能变了，能力位也可能更新。
+///
+/// 重新激活会换一套通道号 / 共享号：新版会话库的 `ActiveStage::reactivate` 把这些状态与
+/// 内部解压器一起换过来，不再需要我们自己重建快速路径处理器（0.11 时代的补丁已并入上游）。
 #[allow(clippy::too_many_arguments)]
 async fn reactivate(
     reader: &mut Reader,
@@ -1051,8 +1072,7 @@ async fn reactivate(
     factory: &ConnectionActivationFactory,
     image: &mut DecodedImage,
     stage: &mut ActiveStage,
-    compression: Option<CompressionType>,
-) -> Result<(u16, u16), Box<dyn Error + Send + Sync>> {
+) -> Result<(u16, u16, RedrawSupport), Box<dyn Error + Send + Sync>> {
     let mut activation = factory.create();
     let mut buf = WriteBuf::new();
     loop {
@@ -1070,94 +1090,74 @@ async fn reactivate(
             share_id,
             enable_server_pointer,
             pointer_software_rendering,
+            static_channel_chunk_size,
+            refresh_rect_support,
+            suppress_output_support,
+            ..
         } = activation.connection_activation_state()
         {
             *image =
                 DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
-            // 快速路径处理器是新建的，解压器不会自己跟过来，要按协商结果再建一个。参考实现在
-            // 这里漏了这一步：改一次分辨率之后，服务端发来的压缩数据就没人解了。
-            stage.set_fastpath_processor(
-                ironrdp::session::fast_path::ProcessorBuilder {
-                    io_channel_id: activation.io_channel_id(),
-                    user_channel_id: activation.user_channel_id(),
-                    share_id,
-                    enable_server_pointer,
-                    pointer_software_rendering,
-                    bulk_decompressor: decompressor(compression),
-                }
-                .build(),
+            stage.reactivate(
+                activation.io_channel_id(),
+                activation.user_channel_id(),
+                share_id,
+                enable_server_pointer,
+                pointer_software_rendering,
+                static_channel_chunk_size,
             );
-            stage.set_share_id(share_id);
-            stage.set_enable_server_pointer(enable_server_pointer);
-            return Ok((desktop_size.width, desktop_size.height));
+            return Ok((
+                desktop_size.width,
+                desktop_size.height,
+                RedrawSupport {
+                    refresh_rect: refresh_rect_support,
+                    suppress_output: suppress_output_support,
+                },
+            ));
         }
     }
 }
 
-/// 覆盖整个桌面的刷新矩形；尺寸为 0 时没有可刷新的区域。
-fn full_desktop_rectangle(width: u16, height: u16) -> Option<InclusiveRectangle> {
-    if width == 0 || height == 0 {
-        return None;
-    }
-    Some(InclusiveRectangle {
-        left: 0,
-        top: 0,
-        right: width - 1,
-        bottom: height - 1,
-    })
-}
-
-/// 重新激活后请服务端把整屏重画一遍（Refresh Rect，MS-RDPBCGR 2.2.11.2.1）。
-///
-/// 客户端在重新激活时把画面状态清空了，但服务端对此只承诺「SHOULD 整屏重绘」：有的实现
-/// 只补它认为变过的区域，于是这块刚清空的画布上只剩零散几块正常、其余大片空白（真机现象见
-/// CHANGELOG 0.11.2）。这里补一条刷新请求兜底。服务端若没在通用能力集里声明支持，会忽略
-/// 这条 PDU，对会话没有副作用。
-async fn request_full_refresh(stage: &ActiveStage, writer: &mut Writer, width: u16, height: u16) {
-    let Some(rectangle) = full_desktop_rectangle(width, height) else {
+/// 请服务端把整屏重画一遍：优先 Suppress Output 开关、其次 Refresh Rect（见
+/// `ActiveStage::request_full_redraw`）。两种恢复 PDU 都要服务端在能力集里声明支持；
+/// 没声明时不发（`request_full_redraw` 返回空列表）。
+async fn request_full_redraw(
+    stage: &ActiveStage,
+    writer: &mut Writer,
+    width: u16,
+    height: u16,
+    support: RedrawSupport,
+) {
+    if width == 0 || height == 0 || !support.any() {
         return;
-    };
-    let pdu = ShareDataPdu::RefreshRectangle(RefreshRectanglePdu {
-        areas_to_refresh: vec![rectangle],
-    });
-    let mut frame = WriteBuf::new();
-    match stage.encode_static(&mut frame, pdu) {
-        Ok(_) => {
-            if let Err(source) = writer.write_all(&frame.into_inner()).await {
-                warn!(error = %source, "发送整屏刷新请求失败");
-            } else {
-                debug!(width, height, "重新激活后已请求整屏刷新");
+    }
+    match stage.request_full_redraw(width, height, support.refresh_rect, support.suppress_output) {
+        Ok(frames) => {
+            for frame in frames {
+                if let Err(source) = writer.write_all(&frame).await {
+                    warn!(error = %source, "发送整屏重绘请求失败");
+                    return;
+                }
             }
+            debug!(width, height, "重新激活后已请求整屏重绘");
         }
-        Err(source) => warn!(error = %source, "编码整屏刷新请求失败"),
+        Err(source) => warn!(error = %source, "编码整屏重绘请求失败"),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ironrdp::pdu::codecs::rfx::FrameAcknowledgePdu;
+    use ironrdp_pdu::codecs::rfx::FrameAcknowledgePdu;
 
     use super::*;
 
-    fn config_for(level: QualityLevel, compression: bool) -> ironrdp::connector::Config {
+    fn config_for(level: QualityLevel, compression: bool) -> ironrdp_connector::Config {
         let params = SessionParams {
             quality: QualityChoice::Fixed(level),
             compression,
             ..SessionParams::default()
         };
         connector_config(&params, level.profile(32))
-    }
-
-    #[test]
-    fn full_refresh_covers_the_whole_desktop() {
-        // 右/下边界是「含」的：1212×804 的整屏应是 (0,0)-(1211,803)。
-        let rect = full_desktop_rectangle(1212, 804).expect("正常尺寸");
-        assert_eq!(
-            (rect.left, rect.top, rect.right, rect.bottom),
-            (0, 0, 1211, 803)
-        );
-        assert_eq!(full_desktop_rectangle(0, 804), None, "宽为 0 无从刷新");
-        assert_eq!(full_desktop_rectangle(800, 0), None, "高为 0 无从刷新");
     }
 
     #[test]
@@ -1187,12 +1187,12 @@ mod tests {
         // 桌面特效确实进了连接配置。
         assert!(
             high.performance_flags
-                .contains(ironrdp::pdu::rdp::client_info::PerformanceFlags::DISABLE_WALLPAPER)
+                .contains(ironrdp_pdu::rdp::client_info::PerformanceFlags::DISABLE_WALLPAPER)
         );
         assert!(
             !original
                 .performance_flags
-                .contains(ironrdp::pdu::rdp::client_info::PerformanceFlags::DISABLE_WALLPAPER)
+                .contains(ironrdp_pdu::rdp::client_info::PerformanceFlags::DISABLE_WALLPAPER)
         );
 
         // 其余与画质无关的项保持原样。
@@ -1242,29 +1242,32 @@ mod tests {
         // 与声音无关的通道不受影响。
         assert!(
             connector
-                .get_static_channel_processor::<ironrdp::dvc::DrdynvcClient>()
+                .get_static_channel_processor::<ironrdp_dvc::DrdynvcClient>()
                 .is_some(),
             "动态分辨率的载体照常挂着"
         );
     }
 
     #[test]
-    fn every_negotiated_compression_type_maps_to_its_decompressor() {
-        use ironrdp_bulk::CompressionType as Bulk;
-        assert_eq!(bulk_compression(CompressionType::K8), Bulk::Rdp4);
-        assert_eq!(bulk_compression(CompressionType::K64), Bulk::Rdp5);
-        assert_eq!(bulk_compression(CompressionType::Rdp6), Bulk::Rdp6);
-        assert_eq!(bulk_compression(CompressionType::Rdp61), Bulk::Rdp61);
-        // 四种都能建出解压器；没谈成压缩时什么都不建。
-        for kind in [
-            CompressionType::K8,
-            CompressionType::K64,
-            CompressionType::Rdp6,
-            CompressionType::Rdp61,
-        ] {
-            assert!(decompressor(Some(kind)).is_some(), "{kind:?} 应能建解压器");
-        }
-        assert!(decompressor(None).is_none());
+    fn redraw_support_is_any_when_either_server_flag_is_on() {
+        assert!(
+            !RedrawSupport::default().any(),
+            "两位都没给就没有可用的恢复手段"
+        );
+        assert!(
+            RedrawSupport {
+                refresh_rect: true,
+                suppress_output: false
+            }
+            .any()
+        );
+        assert!(
+            RedrawSupport {
+                refresh_rect: false,
+                suppress_output: true
+            }
+            .any()
+        );
     }
 
     #[test]
@@ -1309,7 +1312,7 @@ mod tests {
     }
 
     fn ack_frame(frame_id: u32) -> Vec<u8> {
-        use ironrdp::pdu::rdp::headers::encode_share_data;
+        use ironrdp_pdu::rdp::headers::encode_share_data;
         let mut buf = WriteBuf::new();
         encode_share_data(
             1003,
@@ -1328,7 +1331,7 @@ mod tests {
 
         // 别的 Share Data PDU（例如断开请求）不能被当成帧确认压住。
         let mut other = WriteBuf::new();
-        ironrdp::pdu::rdp::headers::encode_share_data(
+        ironrdp_pdu::rdp::headers::encode_share_data(
             1003,
             1003,
             0x1234,

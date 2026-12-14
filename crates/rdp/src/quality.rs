@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use ironrdp::pdu::rdp::client_info::PerformanceFlags;
+use ironrdp_pdu::rdp::client_info::PerformanceFlags;
 
 /// 一个确定的画质档位（不含「自动」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

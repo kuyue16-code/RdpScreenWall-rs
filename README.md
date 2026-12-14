@@ -71,7 +71,7 @@ C# 版把远程桌面托管在 `mstscax` ActiveX 里，显示质量长期受宿�
 | 配置读写与 C# 版兼容、DPAPI 密码加密 | ✅ |
 | 多路并发与性能（10 台） | 🚧 子项目 3 |
 | 声音重定向（MS-RDPEA）：远程主机上播放的声音在本机出声，可在设置里关掉 | ✅ 协商与收声有单测，本机播放设备确实按实时速度取走声音数据；远程主机送来的声音待真机 |
-| 图形管线（GFX：ClearCodec、渐进式 RemoteFX 等） | ❌ 上游 IronRDP 0.17 尚未支持；客户端现在通告的是 RemoteFX（非渐进式），实际用哪种编码由服务端决定 |
+| 图形管线（GFX：ClearCodec、渐进式 RemoteFX 等） | ❌ 本版本还没接：升级后的 session 已带 EGFX 客户端，但客户端仍不通告 EGFX（`support_dyn_vc_gfx_protocol=false`）；现在通告的是 RemoteFX（非渐进式），实际用哪种编码由服务端决定 |
 
 ## 快速开始
 
@@ -98,7 +98,7 @@ cargo build --release
 ### 测试
 
 ```powershell
-cargo test --release --workspace   # 292 项：core 42 / rdp 149 / ui 101（另有 3 条默认跳过的用例：2 条会动本机剪贴板（见 CHANGELOG 0.9.4），1 条会打开本机播放设备（见 CHANGELOG 0.12.0））
+cargo test --release --workspace   # 299 项：core 42 / rdp 155 / ui 102（另有 3 条默认跳过的用例：2 条会动本机剪贴板（见 CHANGELOG 0.9.4），1 条会打开本机播放设备（见 CHANGELOG 0.12.0））
 cargo clippy --workspace --all-targets --release -- -D warnings
 cargo fmt --all --check
 ```
