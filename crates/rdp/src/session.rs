@@ -45,6 +45,7 @@ use ironrdp::pdu::rdp::client_info::CompressionType;
 use ironrdp::pdu::rdp::headers::{
     ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu,
 };
+use ironrdp::pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
 use ironrdp::pdu::x224::X224;
 use ironrdp::session::custom_err;
 use ironrdp::session::image::DecodedImage;
@@ -831,10 +832,19 @@ async fn active_session(
                     .await
                     {
                         Ok((width, height)) => {
-                            // 画面是一张新的空白图，尺寸也可能变了：帧缓冲和节奏都从头来。
-                            buffer = FrameBuffer::new(width, height);
+                            // 重新激活后解码图是一张清零的新画布。尺寸没变时保留已有像素，
+                            // 屏幕上不闪黑；尺寸变了才换一块新缓冲。
+                            if (width, height) == (buffer.width(), buffer.height()) {
+                                buffer.invalidate();
+                            } else {
+                                buffer = FrameBuffer::new(width, height);
+                            }
                             flow.restart();
-                            report(status, &host_id, SessionStatus::Connected { width, height })
+                            report(status, &host_id, SessionStatus::Connected { width, height });
+                            // 服务端对「重新激活后要不要整屏重画」只是 SHOULD：有的实现只补它
+                            // 认为变过的区域，客户端这块刚清空的画布就会留成大片黑块（真机
+                            // 现象见 CHANGELOG 0.11.2）。主动要一次整屏刷新，别指望它自觉。
+                            request_full_refresh(&stage, &mut writer, width, height).await;
                         }
                         Err(source) => {
                             return failed(SessionError::Protocol {
@@ -1050,6 +1060,45 @@ async fn reactivate(
     }
 }
 
+/// 覆盖整个桌面的刷新矩形；尺寸为 0 时没有可刷新的区域。
+fn full_desktop_rectangle(width: u16, height: u16) -> Option<InclusiveRectangle> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(InclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: width - 1,
+        bottom: height - 1,
+    })
+}
+
+/// 重新激活后请服务端把整屏重画一遍（Refresh Rect，MS-RDPBCGR 2.2.11.2.1）。
+///
+/// 客户端在重新激活时把画面状态清空了，但服务端对此只承诺「SHOULD 整屏重绘」：有的实现
+/// 只补它认为变过的区域，于是这块刚清空的画布上只剩零散几块正常、其余大片空白（真机现象见
+/// CHANGELOG 0.11.2）。这里补一条刷新请求兜底。服务端若没在通用能力集里声明支持，会忽略
+/// 这条 PDU，对会话没有副作用。
+async fn request_full_refresh(stage: &ActiveStage, writer: &mut Writer, width: u16, height: u16) {
+    let Some(rectangle) = full_desktop_rectangle(width, height) else {
+        return;
+    };
+    let pdu = ShareDataPdu::RefreshRectangle(RefreshRectanglePdu {
+        areas_to_refresh: vec![rectangle],
+    });
+    let mut frame = WriteBuf::new();
+    match stage.encode_static(&mut frame, pdu) {
+        Ok(_) => {
+            if let Err(source) = writer.write_all(&frame.into_inner()).await {
+                warn!(error = %source, "发送整屏刷新请求失败");
+            } else {
+                debug!(width, height, "重新激活后已请求整屏刷新");
+            }
+        }
+        Err(source) => warn!(error = %source, "编码整屏刷新请求失败"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ironrdp::pdu::codecs::rfx::FrameAcknowledgePdu;
@@ -1063,6 +1112,18 @@ mod tests {
             ..SessionParams::default()
         };
         connector_config(&params, level.profile(32))
+    }
+
+    #[test]
+    fn full_refresh_covers_the_whole_desktop() {
+        // 右/下边界是「含」的：1212×804 的整屏应是 (0,0)-(1211,803)。
+        let rect = full_desktop_rectangle(1212, 804).expect("正常尺寸");
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (0, 0, 1211, 803)
+        );
+        assert_eq!(full_desktop_rectangle(0, 804), None, "宽为 0 无从刷新");
+        assert_eq!(full_desktop_rectangle(800, 0), None, "高为 0 无从刷新");
     }
 
     #[test]

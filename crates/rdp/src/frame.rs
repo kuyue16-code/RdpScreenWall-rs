@@ -9,8 +9,20 @@
 //! 只通知「最新一帧」：界面跟不上时旧的通知会被覆盖，会话任务不会因为界面而堆积。
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+/// 帧缓冲的「代际号」计数器。
+///
+/// 一次重新激活（动态分辨率）会重建 [`FrameBuffer`]，它的帧号从 0 重新开始，而界面记着的却是
+/// 上一代的帧号。若只比帧号，界面会以为「这个我见过」或「比我记的还旧」，于是跳过更新——
+/// 表现为画面冻住。给每一代配一个号，界面发现代际变了就丢掉旧纹理整幅重建。
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn next_epoch() -> u64 {
+    NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
 
 /// 整帧同步的最长间隔。
 ///
@@ -101,6 +113,9 @@ pub struct Picture {
     width: u16,
     height: u16,
     pixels: Vec<u8>,
+    /// 这一块缓冲属于第几代（重建 [`FrameBuffer`] 就换一代）。帧号每代都从 0 起算，
+    /// 界面要连它一起比，才知道眼前这帧是不是「自己记着的那一帧」。
+    epoch: u64,
     /// 从会话启动开始递增的帧号，界面用它判断有没有新画面。
     seq: u64,
     /// 这一帧相对上一帧（帧号减一）变化的区域。第一帧是整幅。
@@ -118,6 +133,11 @@ impl Picture {
 
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    /// 这一块缓冲的「代际号」：重建缓冲（重新激活）后就会变。
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// 这一帧相对上一帧变化的区域。
@@ -189,6 +209,7 @@ impl Frame {
                 width,
                 height,
                 pixels: Vec::new(),
+                epoch: next_epoch(),
                 seq: 0,
                 dirty: Region::full(u32::from(width), u32::from(height)),
                 history: VecDeque::new(),
@@ -252,6 +273,12 @@ pub struct FrameBuffer {
     pending: Dirty,
     /// 上一次整帧同步的时刻。
     last_full: Option<Instant>,
+    /// 当前这一代里，服务端是否**真的**报过一整屏的改动。
+    ///
+    /// 周期性整帧同步要拿解码图当权威来抄整幅；只有确认服务端画满过整屏，解码图才是完整的。
+    /// 重新激活后解码图是清零的新画布，此时若做整帧同步，就会把还没被重绘的区域刷成黑色
+    /// （真机「大片黑块」的由来）。所以没画满之前，只做局部同步。
+    covered: bool,
 }
 
 impl FrameBuffer {
@@ -263,6 +290,7 @@ impl FrameBuffer {
             frame: Arc::new(Frame::new(width, height)),
             pending: None,
             last_full: None,
+            covered: false,
         }
     }
 
@@ -285,7 +313,20 @@ impl FrameBuffer {
 
     /// 记下画面上刚被改写的区域；发布时只把这些地方抄进缓冲。
     pub fn note_dirty(&mut self, region: Region) {
+        // 服务端报来的「整屏」才算数：这一刻解码图对整幅画面才是权威的。
+        if region.is_full(u32::from(self.width), u32::from(self.height)) {
+            self.covered = true;
+        }
         grow(&mut self.pending, region);
+    }
+
+    /// 重新激活把解码图清零了：像素不可信，但缓冲里的旧像素还能先用着。
+    ///
+    /// 尺寸没变时调用它：保留已画好的内容（界面上不会闪黑），只把「解码图是否权威」拉回
+    /// 未确认，等下一次真正的整屏重绘再恢复周期性整帧同步。
+    pub fn invalidate(&mut self) {
+        self.covered = false;
+        self.pending = None;
     }
 
     /// 有记下但还没发布的改动。
@@ -327,10 +368,13 @@ impl FrameBuffer {
         }
 
         let (full_width, full_height) = (u32::from(width), u32::from(height));
-        let full = (width, height) != (self.width, self.height)
-            || self
-                .last_full
-                .is_none_or(|at| now.saturating_duration_since(at) >= FULL_SYNC_PERIOD);
+        let size_changed = (width, height) != (self.width, self.height);
+        // 周期性整帧同步只有当解码图被确认是完整的时候才做（见 `covered`）。
+        let periodic = self
+            .last_full
+            .is_some_and(|at| now.saturating_duration_since(at) >= FULL_SYNC_PERIOD)
+            && self.covered;
+        let full = size_changed || self.last_full.is_none() || periodic;
         // 整帧同步时按整幅报，界面会跟着整幅重传。
         let region = if full {
             Some(Region::full(full_width, full_height))
@@ -663,6 +707,84 @@ mod tests {
         let picture = frame.picture();
         assert_eq!(picture.seq(), 1);
         assert!(picture.pixels().iter().all(|&b| b == 0x33));
+    }
+
+    /// 每块缓冲有独立的代际号，发布不会换代：界面靠它在重新激活后丢掉旧纹理。
+    #[test]
+    fn each_buffer_gets_its_own_epoch_and_publishing_keeps_it() {
+        let a = FrameBuffer::new(W, H);
+        let b = FrameBuffer::new(W, H);
+        let epoch = a.shared().picture().epoch();
+        assert_ne!(
+            epoch,
+            b.shared().picture().epoch(),
+            "两块缓冲的代际号应不同"
+        );
+
+        let mut buf = FrameBuffer::new(W, H);
+        let epoch = buf.shared().picture().epoch();
+        buf.note_dirty(FULL);
+        let frame = buf
+            .publish(W, H, &solid(W, H, 3), tick(0))
+            .expect("尺寸相符")
+            .expect("有帧");
+        assert_eq!(frame.picture().epoch(), epoch, "发布不换代");
+        assert_eq!(buf.shared().picture().epoch(), epoch);
+    }
+
+    /// 服务端没画满整屏之前，周期性整帧同步必须关掉：解码图里没被重绘的地方是黑的，
+    /// 拿它抄整幅就会把已经画好的区域刷掉（真机上表现为大片黑块）。
+    #[test]
+    fn periodic_full_sync_waits_until_the_whole_screen_was_painted() {
+        let image = solid(W, H, 0);
+        let mut buf = FrameBuffer::new(W, H);
+        // 首帧只报一小块：按尺寸初次同步，但解码图不算「完整」。
+        let small = Region::new(2, 2, 6, 6);
+        buf.note_dirty(small);
+        buf.publish(W, H, &image, tick(0)).expect("尺寸相符");
+
+        // 过了整帧同步周期再来一小块：仍只做局部，不整幅。
+        let later = Region::new(10, 10, 12, 12);
+        buf.note_dirty(later);
+        let long = FULL_SYNC_PERIOD.as_millis() as u64 + 1;
+        let frame = buf
+            .publish(W, H, &image, tick(long))
+            .expect("尺寸相符")
+            .expect("有改动");
+        assert_eq!(frame.picture().dirty(), later, "没确认画满前不该做整帧同步");
+
+        // 服务端报来整屏后，周期性整帧同步才恢复。
+        buf.note_dirty(Region::full(u32::from(W), u32::from(H)));
+        let whole = buf
+            .publish(W, H, &image, tick(long + 1))
+            .expect("尺寸相符")
+            .expect("有改动");
+        assert!(whole.picture().dirty().is_full(u32::from(W), u32::from(H)));
+    }
+
+    /// `invalidate` 保留旧像素（不闪黑），但把「解码图权威」拉回未确认。
+    #[test]
+    fn invalidate_keeps_pixels_but_blocks_full_sync() {
+        let image = solid(W, H, 0x11);
+        let mut buf = warmed(&image);
+        buf.invalidate();
+
+        let patch = Region::new(1, 1, 3, 3);
+        let mut updated = image.clone();
+        paint(&mut updated, patch, 0x22);
+        buf.note_dirty(patch);
+        let long = FULL_SYNC_PERIOD.as_millis() as u64 + 5;
+        let frame = buf
+            .publish(W, H, &updated, tick(long))
+            .expect("尺寸相符")
+            .expect("有改动");
+        let picture = frame.picture();
+        assert_eq!(picture.dirty(), patch, "失效后只做局部同步");
+        assert_eq!(
+            pixels_of(&picture, Region::new(0, 0, 1, 1)),
+            vec![0x11; 4],
+            "没被重绘的旧像素要留着"
+        );
     }
 
     #[test]

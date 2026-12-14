@@ -179,10 +179,12 @@ pub fn format_bitrate(bytes_per_sec: u64, unit: BitrateUnit) -> String {
 /// 一路会话在界面侧的纹理。
 ///
 /// 尺寸变了必须重建纹理：`TextureHandle::set` / `set_partial` 只能原地改同尺寸的内容，而
-/// 动态分辨率会改尺寸。
+/// 动态分辨率会改尺寸。重新激活还会让帧号从头数，所以重建的判断要连代际号一起比。
 struct Picture {
     /// 纹理上已经是第几帧的画面；下一帧只需上传从这一帧之后变过的区域。
     seq: u64,
+    /// 这张纹理属于第几代帧缓冲。代际一变就整幅重建，避免跨代的帧号把更新判成「没有新画面」。
+    epoch: u64,
     texture: egui::TextureHandle,
 }
 
@@ -422,14 +424,17 @@ fn upload(
     }
     let (width, height) = picture.size();
     let seq = picture.seq();
+    let epoch = picture.epoch();
     let resolution = [usize::from(width), usize::from(height)];
     let linear = egui::TextureOptions::LINEAR;
 
     match pictures.get_mut(host_id) {
         // 纹理上已经是这一帧。
-        Some(existing) if existing.seq == seq => false,
-        // 尺寸没变：只重传从纹理上那一帧之后变过的区域。
-        Some(existing) if existing.texture.resolution() == resolution => {
+        Some(existing) if existing.epoch == epoch && existing.seq == seq => false,
+        // 同一次激活、尺寸没变：只重传从纹理上那一帧之后变过的区域。
+        Some(existing)
+            if existing.epoch == epoch && existing.texture.resolution() == resolution =>
+        {
             let Some(region) = picture.changes_since(existing.seq) else {
                 return false;
             };
@@ -455,7 +460,7 @@ fn upload(
             }
             true
         }
-        // 第一帧，或者远端改了分辨率：整幅上传成一张新纹理。
+        // 第一帧、远端改了分辨率，或重新激活换了代：整幅上传成一张新纹理。
         _ => {
             let pixels = picture.pixels().to_vec();
             drop(picture);
@@ -464,7 +469,14 @@ fn upload(
                 egui::ColorImage::from_rgba_unmultiplied(resolution, &pixels),
                 linear,
             );
-            pictures.insert(host_id.to_owned(), Picture { seq, texture });
+            pictures.insert(
+                host_id.to_owned(),
+                Picture {
+                    seq,
+                    epoch,
+                    texture,
+                },
+            );
             true
         }
     }
@@ -921,6 +933,47 @@ mod tests {
         assert_eq!(updates[0].1.resolution(), [10, 4]);
 
         // 收尾：纹理句柄丢弃时还会登记一条「释放」，同样要清掉才能丢下纹理管理器。
+        drop(pictures);
+        drop(texture);
+        drop(new_texture);
+        ctx.tex_manager().write().take_delta().clear();
+    }
+
+    /// 重新激活会换一代帧缓冲、帧号从头数：界面必须整幅重建，而不是因为「帧号比记的小」
+    /// 就把新画面当成旧画面丢掉（真机上表现为画面冻住）。
+    #[test]
+    fn a_new_epoch_rebuilds_the_texture_even_at_the_same_resolution() {
+        let ctx = egui::Context::default();
+        let (width, height) = (6u16, 4u16);
+        let mut pictures = HashMap::new();
+        let mut scratch = Vec::new();
+
+        let mut first_buffer = FrameBuffer::new(width, height);
+        let image_a = solid(width, height, 0x21);
+        let full = Region::full(u32::from(width), u32::from(height));
+        let first = send(&mut first_buffer, &image_a, full);
+        assert!(upload(&mut pictures, &mut scratch, &ctx, "host", &first));
+        let texture = pictures["host"].texture.clone();
+
+        // 模拟重新激活：新的帧缓冲，代际不同、帧号从 1 起，尺寸一样。
+        let mut second_buffer = FrameBuffer::new(width, height);
+        let image_b = solid(width, height, 0x42);
+        let second = send(&mut second_buffer, &image_b, full);
+        assert!(
+            upload(&mut pictures, &mut scratch, &ctx, "host", &second),
+            "换代必须更新纹理"
+        );
+
+        let new_texture = pictures["host"].texture.clone();
+        assert_ne!(new_texture.id(), texture.id(), "换代要换一张新纹理");
+        let updates = pending_updates(&ctx, &new_texture);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0, None, "换代是整幅上传");
+        assert_eq!(
+            updates[0].1,
+            egui::ColorImage::from_rgba_unmultiplied([6, 4], &image_b)
+        );
+
         drop(pictures);
         drop(texture);
         drop(new_texture);
