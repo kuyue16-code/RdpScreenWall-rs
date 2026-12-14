@@ -508,7 +508,7 @@ fn collect_tiles(app: &App) -> Vec<Tile> {
                 endpoint: profile.endpoint(),
                 resolution: format!("{}×{}", resolution.0, resolution.1),
                 dot: live::status_dot_color(status),
-                hint: hint_for(status).to_owned(),
+                hint: hint_for(status),
                 desktop,
                 display_mode: profile.display_mode,
                 stats: app.live.stats(&profile.id).copied(),
@@ -519,14 +519,16 @@ fn collect_tiles(app: &App) -> Vec<Tile> {
         .collect()
 }
 
-/// 没有画面时格子里显示的那句话。
-fn hint_for(status: Option<&SessionStatus>) -> &'static str {
+/// 没有画面时格子里显示的那句话；连接失败时把原因和错误码直接写在这里，不必去翻弹窗。
+fn hint_for(status: Option<&SessionStatus>) -> String {
     match status {
-        None => "未连接",
-        Some(SessionStatus::Connecting) => "连接中…",
-        Some(SessionStatus::Connected { .. }) => "等待画面…",
-        Some(SessionStatus::Closed) => "已结束",
-        Some(SessionStatus::Failed(_)) => "连接失败",
+        None => "未连接".to_owned(),
+        Some(SessionStatus::Connecting) => "连接中…".to_owned(),
+        Some(SessionStatus::Connected { .. }) => "等待画面…".to_owned(),
+        Some(SessionStatus::Closed) => "已结束".to_owned(),
+        Some(SessionStatus::Failed(detail)) => {
+            format!("连接失败：{}（{}）", detail.message, detail.code)
+        }
     }
 }
 

@@ -87,7 +87,7 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    /// 把队列里能启动的都启动起来（同时只启动一台，避免批量连接把网络和目标机打满）。
+    /// 把队列里待启动的连接一次全部启动（「全部连接」不再逐台排队）。
     fn pump(&self) {
         loop {
             // 锁必须在这一条语句结束就放开：edition 2024 会把 if/while 条件里的临时值延长到整个
@@ -223,7 +223,7 @@ impl Engine {
         }
     }
 
-    /// 请求连接一台主机。已经连接或正在连接的主机重复请求会被拒绝，批量请求按队列逐个启动。
+    /// 请求连接一台主机。已经连接或正在连接的主机重复请求会被拒绝，批量请求一次全部发出。
     pub fn connect(&self, params: SessionParams) -> Result<(), ConnectError> {
         let host_id = params.host_id.clone();
         {

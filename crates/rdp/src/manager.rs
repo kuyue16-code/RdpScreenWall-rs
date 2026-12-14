@@ -1,4 +1,4 @@
-//! 会话登记与连接队列：一台主机最多一个会话，批量连接排队逐个发起。
+//! 会话登记与连接队列：一台主机最多一个会话；「全部连接」的请求一次全部发起。
 //!
 //! 这里只做记账，不碰网络也不碰 tokio：真正的连接由调用方按 `next_to_start`
 //! 的指示发起，并把结果用 `mark_*` 回报回来。这样单机连接和「全部连接」走同一条路。
@@ -58,11 +58,10 @@ impl SessionManager {
         Ok(())
     }
 
-    /// 当前没有正在建立的连接时，取出下一个待连主机并开始它。
+    /// 取出下一个待连主机并开始它。
+    ///
+    /// 不等前面的连接建好：批量连接要一次全部发起（`pump` 会把队列里所有主机取走）。
     pub fn next_to_start(&mut self) -> Option<String> {
-        if !self.connecting.is_empty() {
-            return None;
-        }
         let id = self.queue.pop_front()?;
         self.connecting.insert(id.clone());
         Some(id)
@@ -142,21 +141,23 @@ mod tests {
     }
 
     #[test]
-    fn batch_connect_starts_one_host_at_a_time() {
+    fn batch_connect_starts_every_queued_host_at_once() {
         let mut m = SessionManager::new();
         for id in ["a", "b", "c"] {
             m.request_connect(id).expect("批量登记应被接受");
         }
 
         assert_eq!(m.next_to_start().as_deref(), Some("a"));
-        assert_eq!(m.next_to_start(), None, "a 还在连接中，不应该同时发起 b");
-
-        m.mark_connected("a");
         assert_eq!(
             m.next_to_start().as_deref(),
             Some("b"),
-            "a 连上后再发起下一台"
+            "批量连接要一次全发，不再等上一台连上"
         );
+        assert_eq!(m.next_to_start().as_deref(), Some("c"));
+        assert_eq!(m.next_to_start(), None, "队列取完就没了");
+
+        m.mark_connected("a");
+        assert!(m.is_connected("a"));
     }
 
     #[test]

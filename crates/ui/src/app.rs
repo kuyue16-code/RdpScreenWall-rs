@@ -163,7 +163,7 @@ impl App {
         };
     }
 
-    /// 连接列表里的全部主机。引擎按队列逐台发起，不会一口气把网络和目标机打满。
+    /// 连接列表里的全部主机：引擎把请求一次全部发出，不用等上一台连上。
     pub fn connect_all(&mut self) {
         let settings = self.data.settings.clone();
         let profiles = self.data.profiles.clone();
@@ -181,7 +181,7 @@ impl App {
         self.status = match (requested, skipped) {
             (0, 0) => "没有需要连接的主机（地址为空的已跳过）".to_owned(),
             (0, _) => "这些主机都已经连接或正在连接".to_owned(),
-            (requested, 0) => format!("已发起 {requested} 台主机的连接，按队列逐台进行"),
+            (requested, 0) => format!("已发起 {requested} 台主机的连接，几台会同时连"),
             (requested, skipped) => {
                 format!("已发起 {requested} 台主机的连接，{skipped} 台已在连接中已跳过")
             }
@@ -249,12 +249,18 @@ impl App {
 
     /// 每帧开头取走会话状态与画面，并把状态变化写进状态栏 / 失败详情对话框。
     fn pump_sessions(&mut self, ctx: &egui::Context) {
+        let mut failures = Vec::new();
         for update in self.live.pump(ctx) {
             let name = self.display_name_of(&update.host_id);
             self.status = live::status_text(&name, &update.status);
             if let SessionStatus::Failed(detail) = update.status {
-                self.failure = Some(Failure { name, detail });
+                failures.push(Failure { name, detail });
             }
+        }
+        // 单独点一台失败：弹详情窗。批量连接一次多台失败：不弹窗打断，失败原因写在格子上
+        // （见 `wall::hint_for`），否则要连关好几个窗。
+        if failures.len() == 1 {
+            self.failure = Some(failures.remove(0));
         }
     }
 
