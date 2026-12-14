@@ -61,6 +61,17 @@ pub fn describe(error: &SessionError) -> FailureDetail {
                     suggestion: "先 ping 一次目标地址，确认本机网络与目标网段互通；挂了 VPN 时先确认路由。",
                 }
             }
+            // 对方接到 TCP 后没按 RDP 协议回一句就断开了（读超时/EOF）。常见于该主机没开
+            // 远程桌面，或那个端口根本不是远程桌面服务——不能把底层英文原文透给用户。
+            std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted => FailureDetail {
+                code: "NET-CLOSED",
+                message: format!(
+                    "{host}:{port} 没有按远程桌面协议应答就断开了连接——多半是该主机没有开启远程桌面，或这个端口不是远程桌面服务。"
+                ),
+                suggestion: "确认目标机已开启「远程桌面」且服务正在运行；确认端口号（默认 3389）对的是远程桌面服务。",
+            },
             _ => FailureDetail {
                 code: "NET-OTHER",
                 message: format!("连接 {host}:{port} 失败：{source}"),
@@ -231,6 +242,29 @@ mod tests {
             detail.suggestion.contains("网络"),
             "实际：{}",
             detail.suggestion
+        );
+    }
+
+    /// 对方接到 TCP 后没按 RDP 协议应答就断开（读超时/EOF）：要说人话，不能透出
+    /// 底层英文原文（如 not enough bytes）。
+    #[test]
+    fn a_peer_that_closes_without_an_rdp_answer_reads_as_chinese() {
+        let detail = describe(&SessionError::Tcp {
+            host: "192.168.200.103".to_owned(),
+            port: 3389,
+            source: io_err(std::io::ErrorKind::UnexpectedEof),
+        });
+
+        assert_eq!(detail.code, "NET-CLOSED");
+        assert!(
+            detail.message.contains("没有按远程桌面协议应答"),
+            "实际：{}",
+            detail.message
+        );
+        assert!(
+            !detail.message.contains("not enough bytes"),
+            "不能把底层英文原文透给用户：{}",
+            detail.message
         );
     }
 

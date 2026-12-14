@@ -98,7 +98,7 @@ cargo build --release
 ### 测试
 
 ```powershell
-cargo test --release --workspace   # 299 项：core 42 / rdp 155 / ui 102（另有 3 条默认跳过的用例：2 条会动本机剪贴板（见 CHANGELOG 0.9.4），1 条会打开本机播放设备（见 CHANGELOG 0.12.0））
+cargo test --release --workspace   # 300 项：core 42 / rdp 156 / ui 102（另有 3 条默认跳过的用例：2 条会动本机剪贴板（见 CHANGELOG 0.9.4），1 条会打开本机播放设备（见 CHANGELOG 0.12.0））
 cargo clippy --workspace --all-targets --release -- -D warnings
 cargo fmt --all --check
 ```

@@ -526,9 +526,7 @@ fn hint_for(status: Option<&SessionStatus>) -> String {
         Some(SessionStatus::Connecting) => "连接中…".to_owned(),
         Some(SessionStatus::Connected { .. }) => "等待画面…".to_owned(),
         Some(SessionStatus::Closed) => "已结束".to_owned(),
-        Some(SessionStatus::Failed(detail)) => {
-            format!("连接失败：{}（{}）", detail.message, detail.code)
-        }
+        Some(SessionStatus::Failed(detail)) => format!("连接失败：{}", detail.message),
     }
 }
 
