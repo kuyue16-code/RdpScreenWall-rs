@@ -5,6 +5,36 @@
 看得见的东西升次版本号；**修一个小 bug 也升一次号，走补丁位（`0.2.0` → `0.2.1`）**，让「这次到底
 改了什么」在角标上就能看出来。
 
+## 0.13.0 — 2026-12-14
+
+### 变更
+
+- **升级 IronRDP 到最新子 crate**：元包 `ironrdp 0.17` 把子 crate 钉在旧版（connector 0.10 /
+  session 0.11）。现改为直接依赖子 crate：connector 0.12、session 0.14、pdu 0.11.1、core 0.3.1、
+  graphics 0.11.1、input 0.9.0、svc 0.10.1、dvc 0.10.1、displaycontrol 0.11.0、cliprdr 0.9.1、
+  cliprdr-native 0.9.1、rdpsnd 0.11.1、tokio 0.12.0（async 0.12）、sspi 0.23。
+  （新依赖顺带带进 EGFX / rdpei 等 crate，本版本未启用。）
+- **用服务端声明的能力位决定整屏重绘手段（黑块的最终正解）**：connector 0.12 的 `ConnectionResult`
+  自带 `refresh_rect_support` / `suppress_output_support`；重新激活后改调 session 0.14 的
+  `ActiveStage::request_full_redraw` —— 按官方文档**优先 Suppress Output 开关**（对 Microsoft
+  服务器更有效的「整屏重画」手段：暂停输出→恢复输出，服务端会整屏重绘），其次 Refresh Rect；
+  服务端没声明相应能力就不发。0.12.1 / 0.12.2 盲发的 Refresh Rect 之所以没效，就是服务端不认。
+- session 0.14 自带 `ActiveStage::reactivate`：删掉我们自建的 fastpath-processor 重建与
+  ironrdp-bulk 解压器那一段（上游已合并我们的补丁）；`connect_finalize` 改回 `ConnectionOutcome`
+  经 `into_connected()` 取 `ConnectionResult`；`stage.process` 多一个 `received_at` 参数；
+  connector `Config` 的十余个新字段按默认填写；`KeyboardType::IBM_ENHANCED` 改名。
+- 适配新库行为：rdpsnd 0.11 的 `wave(&AudioFormat)`（不再是格式号）、WaveConfirm 回显时间戳、
+  协商起点也会 `close()` 一次、解码错误由库自己吞掉；input 0.9 把滚轮单次旋转量夹到 9 位
+  有符号范围（3 格 360 → 255）。
+- 0.12.1/0.12.2 的遮蔽兜底保留：换尺寸时上一帧放大垫底、覆盖度门控的周期整帧同步、代际号。
+
+### 验证
+
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace`（299 项：core 42 / rdp 155 / ui 102；几条测试按新库行为更新期望：
+  WaveConfirm 时间戳回显、协商起点 close、wheel clamp、坏包由库内消化）全绿，release 构建通过。
+- 真机待验：动态分辨率改尺寸后黑块应不再出现（Suppress Output 开关让服务端整屏重绘）。
+
 ## 0.12.2 — 2026-12-14
 
 ### 修复
