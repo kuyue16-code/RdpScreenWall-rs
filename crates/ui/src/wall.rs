@@ -309,10 +309,14 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                     egui::Stroke::new(1.0, theme::BORDER_SOFT),
                     egui::StrokeKind::Inside,
                 );
+                let placeholder = match &tile.detail {
+                    Some(detail) => format!("{}：{}", tile.hint, detail),
+                    None => tile.hint.clone(),
+                };
                 painter.text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    &tile.hint,
+                    &placeholder,
                     egui::FontId::proportional(theme::size::SUBHEAD),
                     theme::TEXT_FAINT,
                 );
@@ -476,6 +480,8 @@ struct Tile {
     picture: Option<egui::TextureHandle>,
     /// 没有画面时在格子里显示的那句话。
     hint: String,
+    /// 「连接失败」时另起一行小字显示的原因（其它状态为 `None`）。
+    detail: Option<String>,
     /// 远程画面尺寸，鼠标坐标换算要用。
     desktop: Option<(u16, u16)>,
     display_mode: DisplayMode,
@@ -502,13 +508,23 @@ fn collect_tiles(app: &App) -> Vec<Tile> {
                 Some(SessionStatus::Connected { width, height }) => (*width, *height),
                 _ => (profile.desktop_width as u16, profile.desktop_height as u16),
             };
+            let (hint, detail) = hint_for(status);
+            // 失败原因前面常带「host:port」——标题栏第二行已经写了地址，这里去掉重复的前缀。
+            let detail = detail.map(|text| {
+                let prefix = format!("{}:{}", profile.host, profile.port);
+                match text.strip_prefix(&prefix).map(str::trim_start) {
+                    Some(rest) if !rest.is_empty() => rest.to_owned(),
+                    _ => text,
+                }
+            });
             Tile {
                 id: profile.id.clone(),
                 name: profile.display_name(),
                 endpoint: profile.endpoint(),
                 resolution: format!("{}×{}", resolution.0, resolution.1),
                 dot: live::status_dot_color(status),
-                hint: hint_for(status),
+                hint,
+                detail,
                 desktop,
                 display_mode: profile.display_mode,
                 stats: app.live.stats(&profile.id).copied(),
@@ -519,14 +535,19 @@ fn collect_tiles(app: &App) -> Vec<Tile> {
         .collect()
 }
 
-/// 没有画面时格子里显示的那句话；连接失败时把原因和错误码直接写在这里，不必去翻弹窗。
-fn hint_for(status: Option<&SessionStatus>) -> String {
+/// 没有画面时格子里显示的那句话。
+///
+/// 连接失败时拆成两段：标题「连接失败」+ 另一行小字的原因（`detail`）——一句话塞不下会折出
+/// 「面）」这种孤字换行，很难看，拆开分别排版更好看。
+fn hint_for(status: Option<&SessionStatus>) -> (String, Option<String>) {
     match status {
-        None => "未连接".to_owned(),
-        Some(SessionStatus::Connecting) => "连接中…".to_owned(),
-        Some(SessionStatus::Connected { .. }) => "等待画面…".to_owned(),
-        Some(SessionStatus::Closed) => "已结束".to_owned(),
-        Some(SessionStatus::Failed(detail)) => format!("连接失败：{}", detail.message),
+        None => ("未连接".to_owned(), None),
+        Some(SessionStatus::Connecting) => ("连接中…".to_owned(), None),
+        Some(SessionStatus::Connected { .. }) => ("等待画面…".to_owned(), None),
+        Some(SessionStatus::Closed) => ("已结束".to_owned(), None),
+        Some(SessionStatus::Failed(detail)) => {
+            ("连接失败".to_owned(), Some(detail.message.clone()))
+        }
     }
 }
 
@@ -791,17 +812,48 @@ fn tile_widget(
                     .max_rect(body.shrink(4.0))
                     .layout(egui::Layout::top_down(egui::Align::Center)),
             );
-            // 只有状态文字时那一组约 17px 高，多了个按钮就是 48px 上下：居中位置差得多。
-            let group = if tile.connect.is_some() { 48.0 } else { 18.0 };
+            // 一句状态 ≈18px；失败时「标题 + 小字原因 + 按钮」≈86px：居中前先扣掉这一组的高度。
+            let group = match (&tile.detail, tile.connect) {
+                (Some(_), Some(_)) => 86.0,
+                (Some(_), None) => 52.0,
+                (None, Some(_)) => 48.0,
+                (None, None) => 18.0,
+            };
             body_ui.add_space((body.height() / 2.0 - group / 2.0).max(0.0));
-            body_ui.add(
-                egui::Label::new(
-                    egui::RichText::new(&tile.hint)
-                        .size(theme::size::SUBHEAD)
-                        .color(theme::TEXT_FAINT),
-                )
-                .selectable(false),
-            );
+            match &tile.detail {
+                Some(detail) => {
+                    // 失败：第一行「连接失败」用粗体说结论，第二行小字说原因，层次分明不折行。
+                    body_ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&tile.hint)
+                                .strong()
+                                .family(theme::bold_family())
+                                .size(theme::size::SUBHEAD)
+                                .color(theme::TEXT_DIM),
+                        )
+                        .selectable(false),
+                    );
+                    body_ui.add_space(4.0);
+                    body_ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(detail)
+                                .size(theme::size::CAPTION)
+                                .color(theme::TEXT_FAINT),
+                        )
+                        .selectable(false),
+                    );
+                }
+                None => {
+                    body_ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&tile.hint)
+                                .size(theme::size::SUBHEAD)
+                                .color(theme::TEXT_FAINT),
+                        )
+                        .selectable(false),
+                    );
+                }
+            }
             if let Some(label) = tile.connect {
                 body_ui.add_space(6.0);
                 // 按钮自己吃掉点击：点它只会发起连接，不会顺带选中或放大这一格。
