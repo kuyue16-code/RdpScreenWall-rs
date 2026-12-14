@@ -67,10 +67,8 @@ pub fn describe(error: &SessionError) -> FailureDetail {
             | std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::ConnectionAborted => FailureDetail {
                 code: "NET-CLOSED",
-                message: format!(
-                    "{host}:{port} 没有按远程桌面协议应答就断开了连接——多半是该主机没有开启远程桌面，或这个端口不是远程桌面服务。"
-                ),
-                suggestion: "确认目标机已开启「远程桌面」且服务正在运行；确认端口号（默认 3389）对的是远程桌面服务。",
+                message: format!("{host}:{port} 没有应答（可能没开远程桌面）"),
+                suggestion: "确认目标机已开启「远程桌面」；端口（默认 3389）要对应远程桌面服务。",
             },
             _ => FailureDetail {
                 code: "NET-OTHER",
@@ -245,8 +243,8 @@ mod tests {
         );
     }
 
-    /// 对方接到 TCP 后没按 RDP 协议应答就断开（读超时/EOF）：要说人话，不能透出
-    /// 底层英文原文（如 not enough bytes）。
+    /// 对方接到 TCP 后没按 RDP 协议应答就断开（读超时/EOF）：要说人话、而且要短，
+    /// 不能透出底层英文原文（如 not enough bytes）。
     #[test]
     fn a_peer_that_closes_without_an_rdp_answer_reads_as_chinese() {
         let detail = describe(&SessionError::Tcp {
@@ -257,8 +255,13 @@ mod tests {
 
         assert_eq!(detail.code, "NET-CLOSED");
         assert!(
-            detail.message.contains("没有按远程桌面协议应答"),
+            detail.message.contains("没有应答"),
             "实际：{}",
+            detail.message
+        );
+        assert!(
+            detail.message.chars().count() <= 40,
+            "要精简易懂：{}",
             detail.message
         );
         assert!(
