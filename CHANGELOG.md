@@ -5,6 +5,26 @@
 看得见的东西升次版本号；**修一个小 bug 也升一次号，走补丁位（`0.2.0` → `0.2.1`）**，让「这次到底
 改了什么」在角标上就能看出来。
 
+## 0.13.1 — 2026-12-14
+
+### 变更
+
+- **「全部连接」一次全部发起**：`SessionManager::next_to_start` 不再要求「当前没有正在建立的
+  连接」（原来 connecting 非空就返回 None，导致 1→2→3→4→5→6 逐台排队）。现在六台会同时
+  进入「连接中」。
+- **连接失败的原因直接写在格子上**：`连接失败：<说明>（<错误码>）`，不再只有「连接失败」四个字；
+  批量连接里多台同时失败时不再逐台弹失败详情窗（只有单独一台失败才弹，详情仍可复制）。
+- 说明（非代码）：卡巴斯基报的 `VHO:Trojan.Win32.Sdum.gen` 是误报，对象是
+  `target\release\build\cpal\<hash>\out\build_script_build.exe` —— 音频库 cpal 的构建脚本
+  被 Cargo 编译出的临时 exe（其 build.rs 只有 8 行：读环境变量）。把项目 `target` 目录加入
+  杀软排除即可；`cargo clean` 会删掉它（下次构建又生成）。
+
+### 验证
+
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace`（299 项；把「批量一次只起一台」的旧用例改成「一次全发」）全绿，
+  release 构建通过。
+
 ## 0.13.0 — 2026-12-14
 
 ### 变更
