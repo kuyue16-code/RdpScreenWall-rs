@@ -236,6 +236,31 @@ impl std::fmt::Debug for Frame {
     }
 }
 
+/// 把一段 RGBA 画面用最近邻缩放到新尺寸。
+///
+/// 重新激活换尺寸时，服务端不保证把整屏重画过来；先把上一帧放大垫在新画布上，用户看到的
+/// 是「略糊但完整」的旧画面，而不是大片纯黑，随后到达的真实像素再把对应区域盖掉。
+/// 最近邻够用：它只当临时底图，几百毫秒后就被真实内容替换。
+pub fn scale_nearest(src: &[u8], src_w: u16, src_h: u16, dst_w: u16, dst_h: u16) -> Vec<u8> {
+    let (sw, sh) = (usize::from(src_w), usize::from(src_h));
+    let (dw, dh) = (usize::from(dst_w), usize::from(dst_h));
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * 4 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(dw * dh * 4);
+    for y in 0..dh {
+        // 目标行对应的源行（向下取整；放大时每个源行铺满若干目标行）。
+        let sy = (y * sh / dh).min(sh - 1);
+        let row = sy * sw * 4;
+        for x in 0..dw {
+            let sx = (x * sw / dw).min(sw - 1);
+            let at = row + sx * 4;
+            out.extend_from_slice(&src[at..at + 4]);
+        }
+    }
+    out
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum FrameError {
     SizeMismatch {
@@ -327,6 +352,51 @@ impl FrameBuffer {
     pub fn invalidate(&mut self) {
         self.covered = false;
         self.pending = None;
+    }
+
+    /// 拷出当前整帧像素，供换尺寸时放大垫底；还没有画面时返回 `None`。
+    pub fn snapshot_pixels(&self) -> Option<(u16, u16, Vec<u8>)> {
+        let picture = self.frame.picture();
+        if picture.pixels.is_empty() {
+            return None;
+        }
+        Some((picture.width, picture.height, picture.pixels.clone()))
+    }
+
+    /// 用上一帧（缩放后）给新画布垫底。
+    ///
+    /// 只在换尺寸后调用：新缓冲是黑的，而服务端可能只补局部。垫上缩放的旧画面能让界面立刻
+    /// 有内容可显示；帧号置 1、并把这一帧当作「已同步」，后续真实像素按局部增量覆盖上来。
+    pub fn seed_scaled(&mut self, src: &[u8], src_width: u16, src_height: u16, now: Instant) {
+        let expected = usize::from(self.width) * usize::from(self.height) * 4;
+        let scaled = scale_nearest(src, src_width, src_height, self.width, self.height);
+        if scaled.len() != expected {
+            return;
+        }
+        {
+            let mut picture = self.frame.picture();
+            picture.pixels = scaled;
+            picture.seq = 1;
+            let full = Region::full(u32::from(self.width), u32::from(self.height));
+            picture.dirty = full;
+            picture.history.clear();
+            picture.history.push_back((1, full));
+        }
+        self.seq = 1;
+        // 置 `last_full` 为现在：下一次真实更新按「局部」走，不去覆盖刚垫好的底图。
+        self.last_full = Some(now);
+        self.covered = false;
+        self.pending = None;
+    }
+
+    /// 当前帧的共享句柄：垫底之后要让界面立刻拿到这张图。
+    pub fn shared_frame(&self) -> Arc<Frame> {
+        Arc::clone(&self.frame)
+    }
+
+    /// 是否已确认服务端画满过整屏。是的话周期性整帧同步才可用，也就不必再催刷新了。
+    pub fn is_covered(&self) -> bool {
+        self.covered
     }
 
     /// 有记下但还没发布的改动。
@@ -785,6 +855,57 @@ mod tests {
             vec![0x11; 4],
             "没被重绘的旧像素要留着"
         );
+    }
+
+    /// 最近邻放大：每格颜色来自对应的源像素，尺寸正确。
+    #[test]
+    fn scaling_repeats_source_pixels_into_the_new_size() {
+        // 2×2 → 4×4：每个源像素铺成 2×2 的小块。
+        let src = vec![
+            1u8, 1, 1, 255, 2, 2, 2, 255, // 上排
+            3, 3, 3, 255, 4, 4, 4, 255, // 下排
+        ];
+        let out = scale_nearest(&src, 2, 2, 4, 4);
+        assert_eq!(out.len(), 4 * 4 * 4);
+        // 左上 2×2 全是 1，右上 2×2 全是 2，依此类推。
+        let pixel = |x: usize, y: usize| out[(y * 4 + x) * 4];
+        assert_eq!((pixel(0, 0), pixel(1, 1)), (1, 1));
+        assert_eq!((pixel(2, 0), pixel(3, 1)), (2, 2));
+        assert_eq!((pixel(0, 2), pixel(1, 3)), (3, 3));
+        assert_eq!((pixel(2, 2), pixel(3, 3)), (4, 4));
+    }
+
+    #[test]
+    fn scaling_rejects_degenerate_inputs() {
+        assert!(scale_nearest(&[], 0, 0, 4, 4).is_empty());
+        assert!(scale_nearest(&[0u8; 16], 2, 2, 0, 4).is_empty());
+        // 源数据比声明的尺寸短：宁可不缩放，也不读越界。
+        assert!(scale_nearest(&[0u8; 4], 2, 2, 4, 4).is_empty());
+    }
+
+    /// 换尺寸时用上一帧垫底：新缓冲立刻有内容（不是全黑），帧号置 1，且后续真实更新按局部走。
+    #[test]
+    fn seeding_a_new_size_keeps_the_old_picture_as_a_backdrop() {
+        let mut buf = FrameBuffer::new(2, 2);
+        // 四个通道都给 9：便于整块逐字节比对（真实画面里 alpha 是 255，这里不关心）。
+        let src = vec![9u8; 2 * 2 * 4];
+        buf.seed_scaled(&src, 2, 2, tick(0));
+        let (width, height, pixels) = buf.snapshot_pixels().expect("垫底后有画面");
+        assert_eq!((width, height), (2, 2));
+        assert!(pixels.iter().all(|&b| b == 9), "垫底像素来自上一帧");
+
+        // 紧接着来一小块真实更新：只做局部，不能把垫底图整幅刷掉。
+        let mut image = solid(2, 2, 9);
+        paint(&mut image, Region::new(0, 0, 1, 1), 0x33);
+        buf.note_dirty(Region::new(0, 0, 1, 1));
+        let frame = buf
+            .publish(2, 2, &image, tick(1))
+            .expect("尺寸相符")
+            .expect("有改动");
+        let picture = frame.picture();
+        assert_eq!(picture.dirty(), Region::new(0, 0, 1, 1), "垫底后只做局部");
+        assert_eq!(pixels_of(&picture, Region::new(1, 1, 2, 2)), vec![9; 4]);
+        assert_eq!(pixels_of(&picture, Region::new(0, 0, 1, 1)), vec![0x33; 4]);
     }
 
     #[test]

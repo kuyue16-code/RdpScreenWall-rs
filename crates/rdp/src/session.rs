@@ -143,6 +143,10 @@ pub(crate) const COMMAND_CHANNEL_CAPACITY: usize = 512;
 /// 一次 drain 最多取多少条指令，避免界面狂发时把服务端堵死。
 const COMMAND_BATCH_LIMIT: usize = 64;
 
+/// 重新激活后补发整屏刷新请求的轮数：每秒一次。超过几轮还没补齐的，多半是服务端不理会
+/// 这条 PDU，再要也没有意义；画面已由「上一帧放大垫底」保证不是黑的。
+const REFRESH_RETRY_ROUNDS: u8 = 3;
+
 type BoxedStream = Box<dyn AsyncReadWrite + Unpin + Send + Sync>;
 type Reader = TokioFramed<tokio::io::ReadHalf<BoxedStream>>;
 type Writer = TokioFramed<tokio::io::WriteHalf<BoxedStream>>;
@@ -668,6 +672,8 @@ async fn active_session(
     }
     .build();
     let mut flow = FrameFlow::new(params.refresh);
+    // 重新激活后还要补发几次整屏刷新请求：`stats_tick`（每秒）扣一次，扣到 0 为止。
+    let mut refresh_rounds: u8 = 0;
 
     report(
         status,
@@ -779,6 +785,16 @@ async fn active_session(
                     publish_frame(&mut buffer, &image, frames, &mut sampler, hooks, now);
                     flow.published(now);
                 }
+                // 重新激活后没画满整屏就再要一次：每秒一次、最多几轮；一旦确认画满就停。
+                if refresh_rounds > 0 {
+                    if buffer.is_covered() {
+                        refresh_rounds = 0;
+                    } else {
+                        refresh_rounds -= 1;
+                        request_full_refresh(&stage, &mut writer, buffer.width(), buffer.height())
+                            .await;
+                    }
+                }
                 (Vec::new(), None, false)
             }
 
@@ -832,19 +848,37 @@ async fn active_session(
                     .await
                     {
                         Ok((width, height)) => {
-                            // 重新激活后解码图是一张清零的新画布。尺寸没变时保留已有像素，
-                            // 屏幕上不闪黑；尺寸变了才换一块新缓冲。
-                            if (width, height) == (buffer.width(), buffer.height()) {
+                            let same_size = (width, height) == (buffer.width(), buffer.height());
+                            // 换尺寸时先把旧画面留着：新缓冲是黑的，用它放大垫底。
+                            let previous = if same_size {
+                                None
+                            } else {
+                                buffer.snapshot_pixels()
+                            };
+                            if same_size {
+                                // 尺寸没变：保留已有像素，屏幕上不闪黑。
                                 buffer.invalidate();
                             } else {
                                 buffer = FrameBuffer::new(width, height);
+                                if let Some((src_width, src_height, pixels)) = previous {
+                                    buffer.seed_scaled(
+                                        &pixels,
+                                        src_width,
+                                        src_height,
+                                        Instant::now(),
+                                    );
+                                    // 立刻把垫底图交给界面：别等下一次真实更新才建纹理。
+                                    let _ = frames.send(Some(buffer.shared_frame()));
+                                    hooks.wake();
+                                }
                             }
                             flow.restart();
                             report(status, &host_id, SessionStatus::Connected { width, height });
-                            // 服务端对「重新激活后要不要整屏重画」只是 SHOULD：有的实现只补它
-                            // 认为变过的区域，客户端这块刚清空的画布就会留成大片黑块（真机
-                            // 现象见 CHANGELOG 0.11.2）。主动要一次整屏刷新，别指望它自觉。
+                            // 服务端对「重新激活后要不要整屏重画」只是 SHOULD，而且是否理会
+                            // 客户端的 Refresh Rect 要看它自己的能力位。先要一次，没画满就每秒再要，
+                            // 最多几轮（见 stats_tick 分支）——服务端不认时也不会有副作用。
                             request_full_refresh(&stage, &mut writer, width, height).await;
+                            refresh_rounds = REFRESH_RETRY_ROUNDS;
                         }
                         Err(source) => {
                             return failed(SessionError::Protocol {
