@@ -584,6 +584,7 @@ mod tests {
                 color_depth: 24,
                 compression: true,
             },
+            timings: rdp_wall_rdp::stats::StageTimings::default(),
         }
     }
 

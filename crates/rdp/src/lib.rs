@@ -19,4 +19,4 @@ pub use frame::Frame;
 pub use pacing::Refresh;
 pub use quality::{QualityChoice, QualityLevel};
 pub use session::{SessionParams, SessionStatus, StatusUpdate};
-pub use stats::{SessionStats, StatsUpdate};
+pub use stats::{SessionStats, StageTimings, StatsUpdate, Timing};

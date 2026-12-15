@@ -67,7 +67,7 @@ use crate::frame::{self, Dirty, Frame, FrameBuffer};
 use crate::input::{apply_keyboard, apply_pointer};
 use crate::pacing::{Due, Refresh};
 use crate::quality::{PictureProfile, QualityChoice, QualityLevel};
-use crate::stats::{self, LinkSetup, Sampler, StatsUpdate};
+use crate::stats::{self, LinkSetup, Sampler, SharedTiming, StatsUpdate};
 
 /// 一次连接需要的参数。密码由界面解出后传入，本模块不负责凭据存储。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +261,7 @@ async fn attempt(
         }
         Ok(connected) => {
             let (reader, writer) = split_tokio_framed(connected.framed);
+            let input_timing = Arc::new(SharedTiming::default());
             let sampler = Sampler::new(
                 params.host_id.clone(),
                 stats,
@@ -271,6 +272,7 @@ async fn attempt(
                     color_depth: u8::try_from(connected.profile.color_depth).unwrap_or(u8::MAX),
                     compression: params.compression,
                 },
+                input_timing,
             );
             active_session(
                 params,
@@ -629,6 +631,20 @@ fn publish_frame(
     hooks: &Hooks,
     now: Instant,
 ) -> bool {
+    let started = Instant::now();
+    let published = publish_frame_inner(buffer, image, frames, sampler, hooks, now);
+    sampler.record_publish(started.elapsed());
+    published
+}
+
+fn publish_frame_inner(
+    buffer: &mut FrameBuffer,
+    image: &DecodedImage,
+    frames: &watch::Sender<Option<Arc<Frame>>>,
+    sampler: &mut Sampler,
+    hooks: &Hooks,
+    now: Instant,
+) -> bool {
     match buffer.publish(image.width(), image.height(), image.data(), now) {
         Ok(Some(frame)) => {
             sampler.count_frame();
@@ -740,6 +756,7 @@ async fn active_session(
                     }
                     Err(source) => return failed_classified(params, &source),
                 };
+                let decode_started = Instant::now();
                 let mut outputs = match stage.process(&mut image, action, &payload, None) {
                     Ok(outputs) => outputs,
                     Err(source) => {
@@ -747,6 +764,7 @@ async fn active_session(
                         return failed(SessionError::Protocol { reason: source.to_string() });
                     }
                 };
+                sampler.record_decode(decode_started.elapsed());
                 let ack = take_frame_ack(action, &mut outputs);
                 (outputs, ack, false)
             }

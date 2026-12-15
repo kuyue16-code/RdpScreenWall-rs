@@ -9,6 +9,8 @@
 //! 卡住若干秒后取到的仍是最新一段的数。
 
 use std::os::windows::io::AsSocket;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
@@ -26,6 +28,79 @@ fn this_process() -> HANDLE {
 /// 指标采样周期：一秒一次足够看出趋势，再快界面也只是多画几帧。
 pub const STATS_INTERVAL: Duration = Duration::from_secs(1);
 
+/// 一段耗时在一个窗口里的平均与最大值（微秒）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Timing {
+    pub avg_us: u32,
+    pub max_us: u32,
+}
+
+/// 会话线程一侧的耗时累计：同线程读写，不需要原子量。
+#[derive(Debug, Default)]
+pub struct TimingWindow {
+    sum_us: u64,
+    count: u64,
+    max_us: u64,
+}
+
+impl TimingWindow {
+    pub fn record(&mut self, elapsed: Duration) {
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.sum_us = self.sum_us.saturating_add(micros);
+        self.count = self.count.saturating_add(1);
+        self.max_us = self.max_us.max(micros);
+    }
+
+    /// 结算并清空；没有样本时两个数都是 0。
+    pub fn take(&mut self) -> Timing {
+        let timing = Timing {
+            avg_us: u32::try_from(self.sum_us.checked_div(self.count).unwrap_or(0))
+                .unwrap_or(u32::MAX),
+            max_us: u32::try_from(self.max_us).unwrap_or(u32::MAX),
+        };
+        *self = Self::default();
+        timing
+    }
+}
+
+/// 写循环与会话循环分处两处，这一格用原子量累计。
+#[derive(Debug, Default)]
+pub struct SharedTiming {
+    sum_us: AtomicU64,
+    count: AtomicU64,
+    max_us: AtomicU64,
+}
+
+impl SharedTiming {
+    pub fn record(&self, elapsed: Duration) {
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.sum_us.fetch_add(micros, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.max_us.fetch_max(micros, Ordering::Relaxed);
+    }
+
+    pub fn take(&self) -> Timing {
+        let sum = self.sum_us.swap(0, Ordering::Relaxed);
+        let count = self.count.swap(0, Ordering::Relaxed);
+        let max = self.max_us.swap(0, Ordering::Relaxed);
+        Timing {
+            avg_us: u32::try_from(sum.checked_div(count).unwrap_or(0)).unwrap_or(u32::MAX),
+            max_us: u32::try_from(max).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// 一个窗口里各段的耗时。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StageTimings {
+    /// 协议库解一包画面的耗时。
+    pub decode: Timing,
+    /// 从决定发布到把快照交给界面。
+    pub publish: Timing,
+    /// 输入事件从界面产生到写进连接。
+    pub input: Timing,
+}
+
 /// 一段采样窗口末了上，这一路会话的指标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionStats {
@@ -39,6 +114,8 @@ pub struct SessionStats {
     pub tx_bps: u64,
     /// 这次连接实际使用的画质与线路设置。
     pub setup: LinkSetup,
+    /// 这一秒各段的耗时。
+    pub timings: StageTimings,
 }
 
 /// 这次连接实际使用的画质与线路设置。
@@ -111,6 +188,9 @@ pub struct Sampler {
     since: Instant,
     /// 原样带进每一条指标里。
     setup: LinkSetup,
+    decode: TimingWindow,
+    publish: TimingWindow,
+    input: Arc<SharedTiming>,
 }
 
 impl Sampler {
@@ -120,6 +200,7 @@ impl Sampler {
         probe: Option<TcpProbe>,
         started_at: Instant,
         setup: LinkSetup,
+        input: Arc<SharedTiming>,
     ) -> Self {
         Self {
             host_id,
@@ -129,7 +210,20 @@ impl Sampler {
             last: None,
             since: started_at,
             setup,
+            decode: TimingWindow::default(),
+            publish: TimingWindow::default(),
+            input,
         }
+    }
+
+    /// 记一次解码耗时。
+    pub fn record_decode(&mut self, elapsed: Duration) {
+        self.decode.record(elapsed);
+    }
+
+    /// 记一次发布耗时。
+    pub fn record_publish(&mut self, elapsed: Duration) {
+        self.publish.record(elapsed);
     }
 
     /// 点一格「向界面送出了一帧」。
@@ -157,6 +251,11 @@ impl Sampler {
             rx_bps,
             tx_bps,
             setup: self.setup,
+            timings: StageTimings {
+                decode: self.decode.take(),
+                publish: self.publish.take(),
+                input: self.input.take(),
+            },
         };
         self.last = info.map(|info| WireTotals {
             bytes_in: info.BytesIn,
@@ -258,6 +357,7 @@ mod tests {
                 color_depth: 24,
                 compression: true,
             },
+            Arc::new(SharedTiming::default()),
         );
         (sampler, receiver, started)
     }
@@ -379,5 +479,70 @@ mod tests {
     fn per_second_handles_a_counter_that_went_backwards() {
         assert_eq!(per_second(10, 20, Duration::from_secs(1)), 0);
         assert_eq!(per_second(0, 0, Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn a_timing_window_averages_and_keeps_the_maximum() {
+        let mut window = TimingWindow::default();
+        window.record(Duration::from_micros(100));
+        window.record(Duration::from_micros(300));
+        assert_eq!(
+            window.take(),
+            Timing {
+                avg_us: 200,
+                max_us: 300
+            }
+        );
+        assert_eq!(window.take(), Timing::default(), "结算后要清空");
+    }
+
+    #[test]
+    fn an_empty_timing_window_reports_zero() {
+        assert_eq!(TimingWindow::default().take(), Timing::default());
+    }
+
+    #[test]
+    fn a_shared_timing_survives_being_recorded_from_another_thread() {
+        let timing = Arc::new(SharedTiming::default());
+        let other = Arc::clone(&timing);
+        std::thread::spawn(move || other.record(Duration::from_micros(500)))
+            .join()
+            .expect("线程");
+        assert_eq!(
+            timing.take(),
+            Timing {
+                avg_us: 500,
+                max_us: 500
+            }
+        );
+        assert_eq!(timing.take(), Timing::default());
+    }
+
+    #[test]
+    fn stage_timings_reach_the_published_stats() {
+        let (mut sampler, mut receiver, started) = sampler(None);
+        sampler.record_decode(Duration::from_micros(800));
+        sampler.record_publish(Duration::from_micros(200));
+        sampler.publish(started + Duration::from_secs(1));
+        let update = receiver.try_recv().expect("采样要广播出去");
+        assert_eq!(
+            update.stats.timings.decode,
+            Timing {
+                avg_us: 800,
+                max_us: 800
+            }
+        );
+        assert_eq!(
+            update.stats.timings.publish,
+            Timing {
+                avg_us: 200,
+                max_us: 200
+            }
+        );
+        assert_eq!(
+            update.stats.timings.input,
+            Timing::default(),
+            "还没有输入样本"
+        );
     }
 }
