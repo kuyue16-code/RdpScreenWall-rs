@@ -66,7 +66,8 @@
 - **解码通路只在系统自带的软件解码器 MFT 上跑过，硬件路径仍未执行**：开发机上没有注册硬件
   H.264 解码器 MFT（`MFT_ENUM_FLAG_HARDWARE` 枚举为 0），但系统自带软件 H.264 解码器 MFT。
   新增的非 ignored 测试（`whatever_h264_decoder_mft_is_installed_survives_drain_and_flush`，
-  通过 `MfBackend::with_flags` 任选本机解码器 MFT）在本机实测了：喂夹具码流、`ProcessOutput`
+  通过 `MfBackend::with_flags` 任选本机解码器 MFT；没有解码器 MFT 或没有 D3D11 设备的机器上
+  这条测试会跳过）在本机实测了：喂夹具码流、`ProcessOutput`
   （含 `STREAM_CHANGE` 后重设 NV12 输出类型并重读流信息）、软件 MFT 压着帧到 `DRAIN` 才吐、
   `DRAIN` 之后第一个样本带 discontinuity 再喂、`Lock2DSize` 读 NV12 并换算 RGBA、`discard`
   发 `FLUSH` 后再喂关键帧仍能解出画面。因此喂码流、取输出、读 NV12、换算、DRAIN / FLUSH
