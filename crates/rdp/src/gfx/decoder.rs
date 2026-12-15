@@ -40,10 +40,7 @@ pub(crate) struct RawFrame {
 }
 
 /// 一次提交的结果：出来了，还是解码器还压着它。
-///
-/// 任务 3 的后端接进来之前，只有测试里的假后端会造这两个变体。
 #[derive(Debug)]
-#[allow(dead_code)]
 pub(crate) enum Decoded {
     Frame(RawFrame),
     Withheld,

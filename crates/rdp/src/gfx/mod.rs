@@ -1,12 +1,14 @@
 //! 图形管线（MS-RDPEGFX）：客户端装配。
 //!
 //! 解码器在独立的线程里跑（见 `decoder`），管线在有结果待取时由会话主循环定期取回。
-//! 任务 3 接入 Media Foundation 之前，后端故意起不来：管线于是不宣告任何 AVC 能力集，
+//! 后端是 Media Foundation 硬解（见 `mf`）；它起不来时管线不宣告任何 AVC 能力集，
 //! 服务端退回 ClearCodec / progressive，行为与没有解码器时一致。
 
 pub(crate) mod budget;
+pub(crate) mod convert;
 pub(crate) mod decoder;
 pub(crate) mod handler;
+pub(crate) mod mf;
 
 use std::sync::Arc;
 
@@ -15,11 +17,11 @@ use ironrdp_egfx::decode::DecoderFactory;
 
 use crate::stats::SharedTiming;
 
-use self::decoder::BackendFactory;
+use self::decoder::{Backend, BackendFactory};
 
-/// 任务 3 之前的后端：起不来。
+/// 每条码流各建一个硬解后端。
 fn backend_factory() -> BackendFactory {
-    Arc::new(|| Err("尚未接入 Media Foundation 硬解".to_owned()))
+    Arc::new(|| mf::MfBackend::new().map(|backend| Box::new(backend) as Box<dyn Backend>))
 }
 
 /// 这一路会话的图形管线客户端。
