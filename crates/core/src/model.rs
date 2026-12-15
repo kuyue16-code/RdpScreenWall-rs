@@ -427,7 +427,8 @@ pub struct AppSettings {
     /// 本机用显卡解码；关掉即回到一期的传统位图路径。改动后重连才生效。
     #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub graphics_pipeline: bool,
-    /// 同时最多允许几路会话占用显卡硬解。超出的那一路自动退回软件解码，不会把显卡拖垮。
+    /// 同时最多允许几路会话占用显卡硬解。超出的那一路不宣告 AVC，服务端退回 ClearCodec / progressive
+    /// （由本机软件解码）；本工程不做 H.264 软解，限住名额才不会把显卡拖垮。
     #[serde(
         default = "default_hardware_decode_limit",
         deserialize_with = "de_null_hardware_decode_limit"

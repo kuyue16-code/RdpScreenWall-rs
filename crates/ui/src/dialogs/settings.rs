@@ -453,7 +453,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.add_space(4.0);
                         ui.label(caption(concat!(
                             "让远端用显卡把画面编成 H.264、本机用显卡解码，延迟更低、占用更少。",
-                            "远端没有显卡或本机硬解不可用时自动退回软件解码；改动后重连才生效。"
+                            "远端没有显卡或本机硬解不可用时这一路不宣告 AVC，服务端退回 ClearCodec / progressive（由本机软件解码）；改动后重连才生效。"
                         )));
                         ui.add_space(10.0);
                         ui.separator();
@@ -461,7 +461,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         setting(
                             ui,
                             "硬解路数上限",
-                            "同时最多几路会话用显卡解码；超出的那一路自动退回软件解码。改动后重连才生效。",
+                            "同时最多几路会话用显卡解码；超出的那一路不宣告 AVC，服务端退回 ClearCodec / progressive（由本机软件解码）。改动后重连才生效。",
                             |ui| {
                                 if ui
                                     .add(egui::Slider::new(
