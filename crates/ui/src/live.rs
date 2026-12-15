@@ -295,6 +295,9 @@ impl Live {
         self.receivers.entry(profile.id.clone()).or_insert(receiver);
         self.resizes.remove(&profile.id);
         self.stats_of.remove(&profile.id);
+        // 新会话从零开始计时：上一条连接留下的上屏耗时不该挂在这条新连接上。
+        self.uploads.remove(&profile.id);
+        self.upload_of.remove(&profile.id);
         self.engine.connect(params)
     }
 
@@ -317,6 +320,8 @@ impl Live {
     }
 
     /// 这一路最近一帧从取快照到纹理上传完成的耗时。
+    ///
+    /// 没有新画面的那一帧不更新它：画面静止时提示里的「上屏」要保持上一次的数，而不是闪成 `--`。
     pub fn upload_timing(&self, host_id: &str) -> Option<Timing> {
         self.upload_of.get(host_id).copied()
     }
@@ -408,6 +413,8 @@ impl Live {
 
         let mut painted = false;
         for (host_id, receiver) in self.receivers.iter_mut() {
+            // 表要在取快照之前起：上屏耗时按设计文档的定义是「界面取帧到纹理上传完成」，取帧本身算在内。
+            let started = std::time::Instant::now();
             let Some(snapshot) = receiver.take() else {
                 continue;
             };
@@ -420,18 +427,14 @@ impl Live {
                 receiver.request_full();
                 continue;
             }
-            let started = std::time::Instant::now();
             let updated = upload(&mut self.pictures, ctx, host_id, &snapshot);
-            self.uploads
-                .entry(host_id.clone())
-                .or_default()
-                .record(started.elapsed());
+            // 只在这一帧真的上传了才结算：没有新画面的帧保留上一次的值，否则提示里的「上屏」会闪成 `--`。
+            let window = self.uploads.entry(host_id.clone()).or_default();
+            window.record(started.elapsed());
+            self.upload_of.insert(host_id.clone(), window.take());
             if updated {
                 painted = true;
             }
-        }
-        for (host_id, window) in self.uploads.iter_mut() {
-            self.upload_of.insert(host_id.clone(), window.take());
         }
         if painted {
             ctx.request_repaint();
@@ -506,8 +509,8 @@ mod tests {
     use super::status_dot_color;
     use super::status_text;
     use super::{
-        BitrateUnit, connect_label, format_bitrate, format_latency, metrics_text, metrics_tooltip,
-        quality_of, refresh_of, upload,
+        BitrateUnit, Live, connect_label, format_bitrate, format_latency, metrics_text,
+        metrics_tooltip, quality_of, refresh_of, upload,
     };
     use crate::layout::MetricsLevel;
     use crate::theme;
@@ -1058,5 +1061,74 @@ mod tests {
         let text = metrics_tooltip(&stats, None, BitrateUnit::Megabits);
         assert!(text.contains("解码 --"), "{text}");
         assert!(text.contains("上屏 --"), "{text}");
+    }
+
+    /// 画面静止的那几帧没有新快照：上屏耗时要保持上一次的值，不能被空窗口结算成 0
+    /// （`format_timing` 会把 0 显示成 `--`，提示里的「上屏」就会一闪一闪）。
+    #[test]
+    fn a_frame_without_a_new_snapshot_keeps_the_last_upload_timing() {
+        let ctx = egui::Context::default();
+        let mut live = Live::new(&ctx);
+        let sink = FrameSink::new();
+        live.receivers.insert("host".to_owned(), sink.subscribe());
+
+        // 画面取大一些：一次整幅上传要真的花掉几微秒，断言「有样本」才不会撞上时钟精度。
+        let (width, height) = (256u16, 256u16);
+        let mut buffer = FrameBuffer::new(width, height);
+        let image = solid(width, height, 0x10);
+        let _ = send(
+            &mut buffer,
+            &sink,
+            &image,
+            Region::full(u32::from(width), u32::from(height)),
+        );
+
+        live.pump(&ctx);
+        let uploaded = live
+            .upload_timing("host")
+            .expect("这一帧真的上传了，应当记下耗时");
+        assert!(uploaded.max_us > 0, "上屏耗时应当有样本：{uploaded:?}");
+
+        // 槽里已经没有新快照：这一帧不能再往「最近一帧」里写空值。
+        live.pump(&ctx);
+        assert_eq!(
+            live.upload_timing("host"),
+            Some(uploaded),
+            "没有新画面的帧要保留上一次的上屏耗时"
+        );
+
+        drop(live);
+        ctx.tex_manager().write().take_delta().clear();
+    }
+
+    /// 只有真的上传了才记：换代或换尺寸却只拿到一小块时这一帧不画，也就不该留下一个空的「上屏」。
+    #[test]
+    fn a_frame_that_uploads_nothing_records_no_timing() {
+        let ctx = egui::Context::default();
+        let mut live = Live::new(&ctx);
+        let sink = FrameSink::new();
+        live.receivers.insert("host".to_owned(), sink.subscribe());
+
+        let (width, height) = (16u16, 12u16);
+        let mut buffer = FrameBuffer::new(width, height);
+        let mut image = solid(width, height, 0x20);
+        // 先把整幅同步进缓冲并取走（不让它和下一块并成整幅），再只发一小块。
+        let full = Region::full(u32::from(width), u32::from(height));
+        let _ = send(&mut buffer, &sink, &image, full);
+        assert!(take(&sink).is_full(), "第一帧是整幅");
+        let patch = Region::new(1, 1, 4, 4);
+        paint(&mut image, width, patch, 0x99);
+        let _ = send(&mut buffer, &sink, &image, patch);
+
+        // 界面上还没有纹理，只拿到一小块不能画：这一帧要请会话线程补整幅，不上传。
+        live.pump(&ctx);
+        assert_eq!(
+            live.upload_timing("host"),
+            None,
+            "没有上传的帧不该记上屏耗时"
+        );
+
+        drop(live);
+        ctx.tex_manager().write().take_delta().clear();
     }
 }
