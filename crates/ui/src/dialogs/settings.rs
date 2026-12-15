@@ -452,6 +452,25 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             "让远端用显卡把画面编成 H.264、本机用显卡解码，延迟更低、占用更少。",
                             "远端没有显卡或本机硬解不可用时自动退回软件解码；改动后重连才生效。"
                         )));
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        setting(
+                            ui,
+                            "硬解路数上限",
+                            "同时最多几路会话用显卡解码；超出的那一路自动退回软件解码。改动后重连才生效。",
+                            |ui| {
+                                if ui
+                                    .add(egui::Slider::new(
+                                        &mut app.data.settings.hardware_decode_limit,
+                                        1..=32,
+                                    ))
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            },
+                        );
                         ui.add_space(8.0);
                         ui.label(caption("画质在连接时谈定，刷新率随连接一起生效；改动后重连才生效。"));
                     });

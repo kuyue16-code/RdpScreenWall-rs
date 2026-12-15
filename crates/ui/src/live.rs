@@ -301,9 +301,7 @@ impl Live {
             compression: true,
             audio: settings.audio_playback,
             graphics_pipeline: settings.graphics_pipeline,
-            // 设置里还没有「硬解名额」这一项，先按 `SessionParams::default()` 的值给；
-            // 以后接上设置时只需要改这一处。
-            hardware_decode_limit: 8,
+            hardware_decode_limit: settings.hardware_decode_limit,
         };
         // 帧通道按主机复用，重连后拿到的还是同一条，这里只是确保本端订阅过。
         let receiver = self.engine.frames(&profile.id);

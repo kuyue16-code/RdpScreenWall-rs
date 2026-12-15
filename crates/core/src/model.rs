@@ -175,6 +175,9 @@ fn default_true() -> bool {
 fn default_sidebar_width() -> u32 {
     292
 }
+fn default_hardware_decode_limit() -> u32 {
+    8
+}
 fn default_bandwidth_unit() -> String {
     BANDWIDTH_UNIT_MBPS.to_string()
 }
@@ -216,6 +219,11 @@ null_tolerant_with_default!(de_null_window_height, u32, default_window_height);
 null_tolerant_with_default!(de_null_true, bool, default_true);
 null_tolerant_with_default!(de_null_sidebar_width, u32, default_sidebar_width);
 null_tolerant_with_default!(de_null_bandwidth_unit, String, default_bandwidth_unit);
+null_tolerant_with_default!(
+    de_null_hardware_decode_limit,
+    u32,
+    default_hardware_decode_limit
+);
 
 /// `DisplayMode`：缺失 / `null` → `Dynamic`；未知字符串 → `Fit`（与 C# Normalize 一致）。
 fn de_display_mode<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DisplayMode, D::Error> {
@@ -419,6 +427,12 @@ pub struct AppSettings {
     /// 本机用显卡解码；关掉即回到一期的传统位图路径。改动后重连才生效。
     #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub graphics_pipeline: bool,
+    /// 同时最多允许几路会话占用显卡硬解。超出的那一路自动退回软件解码，不会把显卡拖垮。
+    #[serde(
+        default = "default_hardware_decode_limit",
+        deserialize_with = "de_null_hardware_decode_limit"
+    )]
+    pub hardware_decode_limit: u32,
 }
 
 impl Default for AppSettings {
@@ -443,6 +457,7 @@ impl Default for AppSettings {
             hardware_acceleration: true,
             audio_playback: true,
             graphics_pipeline: true,
+            hardware_decode_limit: default_hardware_decode_limit(),
         }
     }
 }
@@ -467,6 +482,7 @@ impl AppSettings {
         if !(200..=600).contains(&self.sidebar_width) {
             self.sidebar_width = default_sidebar_width();
         }
+        self.hardware_decode_limit = self.hardware_decode_limit.clamp(1, 32);
     }
 }
 
@@ -582,7 +598,7 @@ mod tests {
         assert!(text.contains("\"EncryptedPassword\""));
         assert!(text.contains("\"SidebarWidth\""));
 
-        // 逐键断言全部 31 个持久化键名（用解析后的 JSON 键集合，避免被子串误匹配）。
+        // 逐键断言全部 32 个持久化键名（用解析后的 JSON 键集合，避免被子串误匹配）。
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         let keys = |v: &serde_json::Value| -> Vec<String> {
             let mut ks: Vec<String> = v
@@ -625,6 +641,7 @@ mod tests {
             "FixedFrameRate",
             "GraphicsPipeline",
             "HardwareAcceleration",
+            "HardwareDecodeLimit",
             "LowBandwidthMode",
             "PictureQuality",
             "RefreshRate",
@@ -849,6 +866,31 @@ mod tests {
         let off: AppSettings =
             serde_json::from_str(r#"{"GraphicsPipeline":false}"#).expect("显式关闭");
         assert!(!off.graphics_pipeline);
+    }
+
+    /// 硬解上限超出范围时夹回 1..=32；缺项与 null 都回到默认的 8 路。
+    #[test]
+    fn the_hardware_decode_limit_is_clamped_and_defaults_to_eight() {
+        let missing: AppSettings = serde_json::from_str("{}").expect("空对象");
+        assert_eq!(missing.hardware_decode_limit, 8);
+
+        let null: AppSettings =
+            serde_json::from_str(r#"{"HardwareDecodeLimit":null}"#).expect("显式 null");
+        assert_eq!(null.hardware_decode_limit, 8);
+
+        let mut too_small = AppSettings {
+            hardware_decode_limit: 0,
+            ..AppSettings::default()
+        };
+        too_small.normalize();
+        assert_eq!(too_small.hardware_decode_limit, 1);
+
+        let mut too_big = AppSettings {
+            hardware_decode_limit: 999,
+            ..AppSettings::default()
+        };
+        too_big.normalize();
+        assert_eq!(too_big.hardware_decode_limit, 32);
     }
 
     #[test]
