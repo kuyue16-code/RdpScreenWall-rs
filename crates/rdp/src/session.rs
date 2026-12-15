@@ -1008,6 +1008,15 @@ async fn active_session(
                                     host_id: params.host_id.clone(),
                                 });
                             redraw = support;
+                            // 与输出循环之后那段「图形管线 ResetGraphics 改尺寸」的处理看着几乎
+                            // 一样，差异是刻意的，别顺手合并或互抄：这条路还要兜住「尺寸没变」的
+                            // 重新激活（保留像素、只作废缓冲），并且必须按服务端声明过的能力去要整屏
+                            // 重画（`request_full_redraw`，外加 `refresh_rounds` 的补要几轮）——
+                            // 重新激活之后服务端可能根本不重画；那条路只在尺寸真的变了时触发，且
+                            // ResetGraphics 之后画面由图形管线自己推、会话库还会把第一条图形更新扩
+                            // 成整屏，再发 Refresh Rect / Suppress Output 只会多出几轮无用重绘。这段
+                            // 是一期代码，还没在真实服务端上验证过，合并会连带改掉它的行为，风险大于
+                            // 重复本身。
                             let same_size = (width, height) == (buffer.width(), buffer.height());
                             // 换尺寸时先把旧画面留着：新缓冲是黑的，用它放大垫底。
                             let previous = if same_size {
@@ -1072,6 +1081,13 @@ async fn active_session(
         // 图形管线的 ResetGraphics 会直接改解码图的尺寸，这是重新激活之外第二条改尺寸的路。
         // 缓冲与解码图尺寸不一致时 `FrameBuffer::publish` 会一直报「帧尺寸与画面不符」，
         // 所以这里换一块缓冲，用旧画面放大垫底。
+        // 与上面 `DeactivateAll` 重新激活分支里那段换缓冲的处理看着几乎一样，差异是刻意的，别
+        // 顺手合并或互抄：那里还要兜住「尺寸没变」的重新激活，并按服务端声明过的能力去要整屏
+        // 重画（`request_full_redraw`，外加 `refresh_rounds` 的补要几轮），因为重新激活之后
+        // 服务端可能根本不重画；这里只在尺寸真的变了时触发，且 ResetGraphics 之后画面由图形管线
+        // 自己推、会话库还会把第一条图形更新扩成整屏，再发 Refresh Rect / Suppress Output 只会
+        // 多出几轮无用重绘。上面那段是一期代码，还没在真实服务端上验证过，合并会连带改掉它的
+        // 行为，风险大于重复本身。
         if (image.width(), image.height()) != (buffer.width(), buffer.height()) {
             let (width, height) = (image.width(), image.height());
             let previous = buffer.snapshot_pixels();
