@@ -24,7 +24,7 @@ use rdp_wall_rdp::manager::{ConnectError, DisconnectOutcome};
 use rdp_wall_rdp::pacing::Refresh;
 use rdp_wall_rdp::quality::{QualityChoice, QualityLevel};
 use rdp_wall_rdp::session::{SessionParams, SessionStatus, StatusUpdate};
-use rdp_wall_rdp::stats::{SessionStats, Timing, TimingWindow};
+use rdp_wall_rdp::stats::{SessionStats, Timing};
 
 use crate::layout::MetricsLevel;
 
@@ -76,12 +76,25 @@ pub fn metrics_text(stats: &SessionStats, level: MetricsLevel, unit: BitrateUnit
     }
 }
 
-/// 一段耗时在提示里的写法：没有样本时是 `--`。
-fn format_timing(timing: Timing) -> String {
+/// 会话线程那边结算出来的一段耗时：那一秒里一帧都没有时两个数都是 0，显示成占位符。
+///
+/// 这三个字段没有 `Option` 包着，「0」在这里只能是「窗口里没有帧」，不是「量到了 0」。
+fn format_stage_timing(timing: Timing) -> String {
     if timing.max_us == 0 {
         "--".to_owned()
     } else {
         format_latency(Some(timing.avg_us))
+    }
+}
+
+/// 界面上量到的这一帧上屏耗时：`None` 才是「这一路还没有任何上传样本」。
+///
+/// `Some` 一律按数值显示——不足 1 微秒会被整微秒截成 0，那是量到的数，不是「没量到」；
+/// 把两者都写成 `--` 会让一次真实的上传把上一帧的数冲掉。
+fn format_upload_timing(timing: Option<Timing>) -> String {
+    match timing {
+        None => "--".to_owned(),
+        Some(timing) => format_latency(Some(timing.avg_us)),
     }
 }
 
@@ -101,10 +114,10 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
         } else {
             "已关闭"
         },
-        format_timing(stats.timings.decode),
-        format_timing(stats.timings.publish),
-        format_timing(stats.timings.input),
-        format_timing(upload.unwrap_or_default()),
+        format_stage_timing(stats.timings.decode),
+        format_stage_timing(stats.timings.publish),
+        format_stage_timing(stats.timings.input),
+        format_upload_timing(upload),
     )
 }
 
@@ -238,8 +251,6 @@ pub struct Live {
     pictures: HashMap<String, Picture>,
     /// 动态分辨率的节流状态：已经请求过的尺寸不再重复发。
     resizes: HashMap<String, ResizeWatch>,
-    /// 每帧上传耗时的累计（按主机）。
-    uploads: HashMap<String, TimingWindow>,
     /// 最近一帧的上传耗时，指标提示里显示。
     upload_of: HashMap<String, Timing>,
 }
@@ -261,7 +272,6 @@ impl Live {
             receivers: HashMap::new(),
             pictures: HashMap::new(),
             resizes: HashMap::new(),
-            uploads: HashMap::new(),
             upload_of: HashMap::new(),
         }
     }
@@ -296,7 +306,6 @@ impl Live {
         self.resizes.remove(&profile.id);
         self.stats_of.remove(&profile.id);
         // 新会话从零开始计时：上一条连接留下的上屏耗时不该挂在这条新连接上。
-        self.uploads.remove(&profile.id);
         self.upload_of.remove(&profile.id);
         self.engine.connect(params)
     }
@@ -321,7 +330,8 @@ impl Live {
 
     /// 这一路最近一帧从取快照到纹理上传完成的耗时。
     ///
-    /// 没有新画面的那一帧不更新它：画面静止时提示里的「上屏」要保持上一次的数，而不是闪成 `--`。
+    /// 没有真的上传的帧不更新它：画面静止、或纹理上已经是这一帧时，提示里的「上屏」要保持上一次的数，
+    /// 而不是闪成占位符。`Some` 里即使两个数都是 0（不足 1 微秒被整微秒截断）也是量到的结果。
     pub fn upload_timing(&self, host_id: &str) -> Option<Timing> {
         self.upload_of.get(host_id).copied()
     }
@@ -394,7 +404,6 @@ impl Live {
                 self.resizes.remove(&update.host_id);
                 // 指标同理：连接都没了还在跳「12ms · 24fps」，那是骗人的。
                 self.stats_of.remove(&update.host_id);
-                self.uploads.remove(&update.host_id);
                 self.upload_of.remove(&update.host_id);
             }
             // 服务端报回新尺寸，说明上一次请求已经落地，可以接受下一次了。
@@ -428,12 +437,18 @@ impl Live {
                 continue;
             }
             let updated = upload(&mut self.pictures, ctx, host_id, &snapshot);
-            // 只在这一帧真的上传了才结算：没有新画面的帧保留上一次的值，否则提示里的「上屏」会闪成 `--`。
-            let window = self.uploads.entry(host_id.clone()).or_default();
-            window.record(started.elapsed());
-            self.upload_of.insert(host_id.clone(), window.take());
             if updated {
                 painted = true;
+                // 只在这一帧真的上传了才结算：没有新画面的帧、纹理上已经是这一帧的帧都保留上一次的值，
+                // 否则提示里的「上屏」会闪成占位符。这一帧只有一次采样，平均与最大是同一个数。
+                let micros = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
+                self.upload_of.insert(
+                    host_id.clone(),
+                    Timing {
+                        avg_us: micros,
+                        max_us: micros,
+                    },
+                );
             }
         }
         if painted {
@@ -1063,8 +1078,19 @@ mod tests {
         assert!(text.contains("上屏 --"), "{text}");
     }
 
-    /// 画面静止的那几帧没有新快照：上屏耗时要保持上一次的值，不能被空窗口结算成 0
-    /// （`format_timing` 会把 0 显示成 `--`，提示里的「上屏」就会一闪一闪）。
+    /// 上传耗时是整微秒截断的，一次真的上传完全可能量出 0：`Some` 里装着的是量到的数，
+    /// 只有 `None` 才是「这一路还没有上传过」。两者都写成占位符，真实的上传就会把上一帧的数冲掉。
+    #[test]
+    fn an_upload_faster_than_a_microsecond_is_still_a_measurement() {
+        let stats = stats(Some(1_200), 30, 375_000, 125_000);
+        let text = metrics_tooltip(&stats, Some(Timing::default()), BitrateUnit::Megabits);
+        assert!(text.contains("上屏 0.0ms"), "{text}");
+        assert!(!text.contains("上屏 --"), "{text}");
+        // 会话线程那三段没有 `Option` 包着，0 仍然只表示「这一秒没有帧」。
+        assert!(text.contains("解码 --"), "{text}");
+    }
+
+    /// 画面静止的那几帧没有新快照：上屏耗时要保持上一次的值，不能被这一帧冲掉。
     #[test]
     fn a_frame_without_a_new_snapshot_keeps_the_last_upload_timing() {
         let ctx = egui::Context::default();
@@ -1127,6 +1153,73 @@ mod tests {
             None,
             "没有上传的帧不该记上屏耗时"
         );
+
+        drop(live);
+        ctx.tex_manager().write().take_delta().clear();
+    }
+
+    /// 纹理上已经是这一帧时 `upload(...)` 返回 `false`：这一帧没有真的上传，既不该记耗时，
+    /// 更不该把上一帧保留的值冲掉。
+    #[test]
+    fn a_frame_the_texture_already_has_records_no_timing() {
+        let ctx = egui::Context::default();
+        let mut live = Live::new(&ctx);
+        let sink = FrameSink::new();
+        live.receivers.insert("host".to_owned(), sink.subscribe());
+
+        // 画面取大一些：一次整幅上传要真的花掉几微秒，保留的值才和「不上传的那一帧」量得出来的东西分得开。
+        let (width, height) = (256u16, 256u16);
+        let mut buffer = FrameBuffer::new(width, height);
+        let image = solid(width, height, 0x10);
+        let full = Region::full(u32::from(width), u32::from(height));
+        let _ = send(&mut buffer, &sink, &image, full);
+
+        live.pump(&ctx);
+        let uploaded = live
+            .upload_timing("host")
+            .expect("这一帧真的上传了，应当记下耗时");
+        assert!(uploaded.max_us > 0, "上屏耗时应当有样本：{uploaded:?}");
+
+        // 会话线程把同一幅画面（代际与帧号都没变）又发了一遍：界面上纹理已经是这一帧，不上传。
+        let _ = sink.publish(buffer.picture(), full);
+        live.pump(&ctx);
+        assert_eq!(
+            live.upload_timing("host"),
+            Some(uploaded),
+            "没有真的上传的帧不能冲掉上一次的上屏耗时"
+        );
+
+        drop(live);
+        ctx.tex_manager().write().take_delta().clear();
+    }
+
+    /// 一帧真的上传了就要留下样本，提示里不能是占位符——哪怕这次上传快到量出来是 0。
+    #[test]
+    fn a_real_upload_always_leaves_a_sample() {
+        let ctx = egui::Context::default();
+        let mut live = Live::new(&ctx);
+        let sink = FrameSink::new();
+        live.receivers.insert("host".to_owned(), sink.subscribe());
+
+        // 画面取到最小：整幅上传几乎不花时间，量到的耗时很可能被整微秒截成 0。
+        let (width, height) = (2u16, 2u16);
+        let mut buffer = FrameBuffer::new(width, height);
+        let image = solid(width, height, 0x30);
+        let _ = send(
+            &mut buffer,
+            &sink,
+            &image,
+            Region::full(u32::from(width), u32::from(height)),
+        );
+
+        live.pump(&ctx);
+        let timing = live.upload_timing("host").expect("真的上传了就要留下样本");
+        let text = metrics_tooltip(
+            &stats(Some(1_200), 30, 375_000, 125_000),
+            Some(timing),
+            BitrateUnit::Megabits,
+        );
+        assert!(!text.contains("上屏 --"), "{text}");
 
         drop(live);
         ctx.tex_manager().write().take_delta().clear();
