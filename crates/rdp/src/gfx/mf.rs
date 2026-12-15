@@ -14,17 +14,17 @@ use tracing::debug;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
-    MFVideoFormat_NV12,
+    IMF2DBuffer2, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
+    IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_FRAME_SIZE,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION, MF2DBuffer_LockFlags_Read,
+    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::core::{Error, GUID, IUnknown, Interface};
@@ -55,7 +55,9 @@ fn create_device() -> Result<ID3D11Device, String> {
             None,
             D3D_DRIVER_TYPE_HARDWARE,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_FLAG(0),
+            // 设备管理器要拿这块设备走 DXVA：少了 VIDEO_SUPPORT 标志，`ID3D11VideoDevice` 可能
+            // 根本拿不到，解码器随后在显卡表面上起步就失败。
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             None,
             D3D11_SDK_VERSION,
             Some(&mut device),
@@ -108,10 +110,22 @@ fn create_hardware_decoder() -> Result<IMFTransform, String> {
     .map_err(|error| format!("枚举硬件 H.264 解码器失败：{error}"))?;
 
     if count == 0 || activates.is_null() {
+        // 枚举不到也不代表没有分配：数组可能已经建好了只是空的，照样要还回去。
+        if !activates.is_null() {
+            // SAFETY: 数组由 `MFTEnumEx` 分配，调用方负责用 `CoTaskMemFree` 归还。
+            unsafe { CoTaskMemFree(Some(activates as *const core::ffi::c_void)) };
+        }
         return Err("这台机器没有硬件 H.264 解码器".to_owned());
     }
-    // SAFETY: 枚举结果是一段 `count` 个 `IMFActivate` 的数组；只取第一个，用完整段还给系统。
-    let activate = unsafe { (*activates).clone() };
+    // SAFETY: 枚举结果是一段 `count` 个 `IMFActivate` 的数组，数组本身由调用方归还。
+    let entries = unsafe { core::slice::from_raw_parts_mut(activates, count as usize) };
+    // 先把要用的那一个克隆出来（克隆自己加一次引用），之后清空数组才不会连它一起放掉。
+    let activate = entries.first().cloned().flatten();
+    // 数组里的每个引用都要自己 Release：`CoTaskMemFree` 只还内存，不动引用计数。
+    for entry in entries.iter_mut() {
+        *entry = None;
+    }
+    // SAFETY: 数组由 `MFTEnumEx` 分配，用完还给系统。
     unsafe { CoTaskMemFree(Some(activates as *const core::ffi::c_void)) };
 
     let activate = activate.ok_or_else(|| "枚举结果里没有可用的解码器".to_owned())?;
@@ -141,6 +155,21 @@ fn nv12_output_type(transform: &IMFTransform) -> Result<IMFMediaType, String> {
         }
     }
     Err("解码器没有提供 NV12 输出格式".to_owned())
+}
+
+/// `MFT_OUTPUT_DATA_BUFFER` 的 `pSample` / `pEvents` 是 `ManuallyDrop`：解码器写进去的那份引用
+/// 归调用方还。漏一次就漏一个样本，连带漏掉它背后的显存表面，几秒钟就能把解码器的表面池耗光，
+/// 而 `NEED_MORE_INPUT` 与输出类型变化那两条提前返回的路同样要还。
+struct OutputBuffers([MFT_OUTPUT_DATA_BUFFER; 1]);
+
+impl Drop for OutputBuffers {
+    fn drop(&mut self) {
+        // SAFETY: 两个槽位在 `pull` 的整个作用域内有效；取出来之后由 `Option` 自己 Release。
+        unsafe {
+            ManuallyDrop::drop(&mut self.0[0].pSample);
+            ManuallyDrop::drop(&mut self.0[0].pEvents);
+        }
+    }
 }
 
 /// 硬件 H.264 解码器。
@@ -264,30 +293,34 @@ impl MfBackend {
     fn pull(&mut self) -> Result<Decoded, String> {
         // 输出类型变了（码流换了分辨率）时要重新设一次；只重试一次，避免来回抖动。
         for attempt in 0..2 {
-            let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(None),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            }];
-            if !self.provides_samples {
-                // SAFETY: 自己分配一个空样本交给解码器填；大小按它声明的来。
+            // 解码器不自己出样本时，得先给它一个空的；大小按它声明的来。
+            let provided = if self.provides_samples {
+                None
+            } else {
+                // SAFETY: 这三个对象都由本函数创建；挂上样本之后由 `OutputBuffers` 负责释放。
                 unsafe {
                     let sample = MFCreateSample().map_err(describe)?;
                     let buffer =
                         MFCreateMemoryBuffer(self.output_buffer_size.max(1)).map_err(describe)?;
                     sample.AddBuffer(&buffer).map_err(describe)?;
-                    buffers[0].pSample = ManuallyDrop::new(Some(sample));
+                    Some(sample)
                 }
-            }
+            };
+            let mut buffers = OutputBuffers([MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(provided),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            }]);
             let mut status = 0u32;
-            // SAFETY: 数组长度与传入一致；`status` 是调用方提供的输出变量。
-            let outcome = unsafe { self.transform.ProcessOutput(0, &mut buffers, &mut status) };
+            // SAFETY: 数组长度与传入一致；`status` 是调用方提供的输出变量。`buffers` 离开作用域时
+            // 会把数组里的样本与事件引用一并还回去。
+            let outcome = unsafe { self.transform.ProcessOutput(0, &mut buffers.0, &mut status) };
             match outcome {
                 Ok(()) => {
                     // `pSample` 由解码器填好；`ManuallyDrop` 的解引用是安全的，克隆出来的样本
                     // 自己持有一份引用，不受 `buffers` 生命周期约束。
-                    let sample = (*buffers[0].pSample)
+                    let sample = (*buffers.0[0].pSample)
                         .clone()
                         .ok_or_else(|| "解码器没有给出样本".to_owned())?;
                     return Ok(Decoded::Frame(self.read_nv12(&sample)?));
@@ -311,56 +344,28 @@ impl MfBackend {
 
     /// 把样本里的 NV12 画面读成 RGBA。
     fn read_nv12(&self, sample: &IMFSample) -> Result<RawFrame, String> {
-        // SAFETY: 样本在调用期间有效；两个分支都在解锁之后才返回。
+        // SAFETY: 样本在调用期间有效；两条分支都在解锁之后才返回。
         let buffer = unsafe { sample.GetBufferByIndex(0) }.map_err(describe)?;
         let (width, height) = self.output_size()?;
         if width == 0 || height == 0 {
             return Err("解码器没有给出画面尺寸".to_owned());
         }
+        // 显卡表面的亮度平面按宏块对齐（1080p 的表面是 1088 行），色度平面紧跟在整块亮度平面
+        // 之后；可见高度是 SPS 裁剪后的值，拿它去算色度偏移会把色度读早。
+        let coded_rows = height.div_ceil(16) * 16;
 
-        let (data, stride) = match buffer.cast::<IMF2DBuffer>() {
-            Ok(two_d) => {
-                let mut scanline0: *mut u8 = null_mut();
-                let mut pitch: i32 = 0;
-                // SAFETY: 两个输出指针指向本函数里的局部变量；锁定期间只读这段内存，
-                // 读完立刻解锁。空指针与负行距都先挡掉，再按长度切片。
-                unsafe {
-                    two_d.Lock2D(&mut scanline0, &mut pitch).map_err(describe)?;
-                    let stride = usize::try_from(pitch).unwrap_or(0);
-                    let rows = height + height.div_ceil(2);
-                    if scanline0.is_null() || stride == 0 {
-                        let _ = two_d.Unlock2D();
-                        return Err("解码器给的画面指针或行距不对".to_owned());
-                    }
-                    let bytes =
-                        std::slice::from_raw_parts(scanline0 as *const u8, stride * rows).to_vec();
-                    two_d.Unlock2D().map_err(describe)?;
-                    (bytes, stride)
-                }
-            }
+        let (data, stride, luma_rows) = match read_surface(&buffer, width, coded_rows) {
+            Ok((data, stride)) => (data, stride, coded_rows),
+            // 显卡表面常常锁不出 CPU 指针：退回普通锁定，而不是把整帧丢掉。
+            // 普通缓冲里色度平面在哪里接口不说，保持按可见高度紧排的假设；
+            // 长度不够时下面的转换会整帧拒绝，不会越界。
             Err(_) => {
-                let mut pointer: *mut u8 = null_mut();
-                let mut capacity = 0u32;
-                let mut current = 0u32;
-                // SAFETY: 三个输出指针指向本函数里的局部变量；锁定期间只读这段内存，
-                // 读完立刻解锁。空指针先挡掉，再按长度切片。
-                unsafe {
-                    buffer
-                        .Lock(&mut pointer, Some(&mut capacity), Some(&mut current))
-                        .map_err(describe)?;
-                    if pointer.is_null() {
-                        let _ = buffer.Unlock();
-                        return Err("解码器给的画面指针是空的".to_owned());
-                    }
-                    let bytes =
-                        std::slice::from_raw_parts(pointer as *const u8, current as usize).to_vec();
-                    buffer.Unlock().map_err(describe)?;
-                    (bytes, width)
-                }
+                let (data, stride) = read_flat(&buffer, width, height)?;
+                (data, stride, height)
             }
         };
 
-        let rgba = convert::nv12_to_rgba(&data, stride, width, height)
+        let rgba = convert::nv12_to_rgba(&data, stride, width, height, luma_rows)
             .ok_or_else(|| "解码出来的 NV12 缓冲比画面小".to_owned())?;
         Ok(RawFrame {
             rgba,
@@ -368,6 +373,105 @@ impl MfBackend {
             height: u32::try_from(height).unwrap_or(u32::MAX),
         })
     }
+}
+
+/// 从 2D 缓冲里读出整块 NV12。优先用 `Lock2DSize`：它同时给出缓冲自己的起点与长度，
+/// 读多少字节由缓冲说了算，不靠解码器嘴里的尺寸去猜。
+fn read_surface(
+    buffer: &IMFMediaBuffer,
+    width: usize,
+    luma_rows: usize,
+) -> Result<(Vec<u8>, usize), String> {
+    let two_d = buffer.cast::<IMF2DBuffer2>().map_err(describe)?;
+    let mut scanline0: *mut u8 = null_mut();
+    let mut pitch: i32 = 0;
+    let mut start: *mut u8 = null_mut();
+    let mut length = 0u32;
+    // SAFETY: 四个输出指针都指向本函数里的局部变量；锁定期间只读这段内存，读完立刻解锁。
+    unsafe {
+        two_d
+            .Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut scanline0,
+                &mut pitch,
+                &mut start,
+                &mut length,
+            )
+            .map_err(describe)?;
+        let copied = copy_planes(scanline0, start, length, pitch, width, luma_rows);
+        // 读没读成都得解锁：锁着不放，下一帧就拿不到表面。
+        let unlocked = two_d.Unlock2D();
+        let (bytes, stride) = copied?;
+        unlocked.map_err(describe)?;
+        Ok((bytes, stride))
+    }
+}
+
+/// 2D 锁不上去时的退路：普通锁定，长度同样由缓冲自己给出。
+fn read_flat(
+    buffer: &IMFMediaBuffer,
+    width: usize,
+    luma_rows: usize,
+) -> Result<(Vec<u8>, usize), String> {
+    let pitch = i32::try_from(width).map_err(|_| "画面宽度超出范围".to_owned())?;
+    let mut pointer: *mut u8 = null_mut();
+    let mut capacity = 0u32;
+    let mut current = 0u32;
+    // SAFETY: 三个输出指针都指向本函数里的局部变量；锁定期间只读这段内存，读完立刻解锁。
+    unsafe {
+        buffer
+            .Lock(&mut pointer, Some(&mut capacity), Some(&mut current))
+            .map_err(describe)?;
+        let copied = copy_planes(pointer, pointer, current, pitch, width, luma_rows);
+        let unlocked = buffer.Unlock();
+        let (bytes, stride) = copied?;
+        unlocked.map_err(describe)?;
+        Ok((bytes, stride))
+    }
+}
+
+/// 按缓冲自己报的字节数切出整块 NV12，切片长度绝不超过缓冲声明的可用字节。
+///
+/// # Safety
+///
+/// `scanline0` 与 `start` 必须指向同一段已锁定的可读内存，`length` 是从 `start` 起的字节数。
+unsafe fn copy_planes(
+    scanline0: *mut u8,
+    start: *mut u8,
+    length: u32,
+    pitch: i32,
+    width: usize,
+    luma_rows: usize,
+) -> Result<(Vec<u8>, usize), String> {
+    if scanline0.is_null() || start.is_null() {
+        return Err("解码器给的画面指针是空的".to_owned());
+    }
+    let stride = usize::try_from(pitch).map_err(|_| "解码器给的行距是负数".to_owned())?;
+    if stride < width {
+        return Err("解码器给的行距比画面还窄".to_owned());
+    }
+    let rows = luma_rows
+        .checked_add(luma_rows.div_ceil(2))
+        .ok_or_else(|| "画面行数溢出".to_owned())?;
+    let needed = stride
+        .checked_mul(rows)
+        .ok_or_else(|| "画面字节数溢出".to_owned())?;
+    // 第一行扫描线可能落在缓冲起点之后（裁剪过的表面），可读的字节数要减掉这段偏移。
+    let offset = (scanline0 as usize)
+        .checked_sub(start as usize)
+        .ok_or_else(|| "扫描线指针落在缓冲之外".to_owned())?;
+    let available = usize::try_from(length)
+        .unwrap_or(0)
+        .checked_sub(offset)
+        .ok_or_else(|| "缓冲比扫描线还短".to_owned())?;
+    if needed > available {
+        return Err(format!(
+            "缓冲只有 {available} 字节，撑不起 {needed} 字节的 NV12 画面"
+        ));
+    }
+    // SAFETY: 上面的检查保证 `needed` 不超过缓冲自己声明的可用字节，且这段内存已锁定可读。
+    let bytes = unsafe { std::slice::from_raw_parts(scanline0 as *const u8, needed) }.to_vec();
+    Ok((bytes, stride))
 }
 
 impl Backend for MfBackend {
