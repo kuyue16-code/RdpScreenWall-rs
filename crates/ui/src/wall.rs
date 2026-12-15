@@ -7,6 +7,7 @@ use rdp_wall_rdp::SessionStatus;
 use rdp_wall_rdp::command::SessionCommand;
 use rdp_wall_rdp::input::{DesktopSize, PointerButton, PointerEvent, Viewport};
 use rdp_wall_rdp::stats::SessionStats;
+use rdp_wall_rdp::stats::Timing;
 
 use crate::app::App;
 use crate::input_map;
@@ -487,6 +488,8 @@ struct Tile {
     display_mode: DisplayMode,
     /// 最近一秒的延迟 / 帧率 / 带宽；会话没在跑时没有。
     stats: Option<SessionStats>,
+    /// 最近一帧的上屏耗时；会话没在跑时没有。
+    upload: Option<Timing>,
     /// 格子里那个连接按钮的文案；不需要按钮时为 `None`。
     connect: Option<&'static str>,
 }
@@ -528,6 +531,7 @@ fn collect_tiles(app: &App) -> Vec<Tile> {
                 desktop,
                 display_mode: profile.display_mode,
                 stats: app.live.stats(&profile.id).copied(),
+                upload: app.live.upload_timing(&profile.id),
                 connect: live::connect_label(status),
                 picture,
             }
@@ -800,7 +804,7 @@ fn tile_widget(
             );
             // 屏幕上只有一个带宽数，它是上下行之和；悬停才分得开。
             if let Some(stats) = tile.stats {
-                response.on_hover_text(live::metrics_tooltip(&stats, unit));
+                response.on_hover_text(live::metrics_tooltip(&stats, tile.upload, unit));
             }
         }
 

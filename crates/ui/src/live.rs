@@ -24,7 +24,7 @@ use rdp_wall_rdp::manager::{ConnectError, DisconnectOutcome};
 use rdp_wall_rdp::pacing::Refresh;
 use rdp_wall_rdp::quality::{QualityChoice, QualityLevel};
 use rdp_wall_rdp::session::{SessionParams, SessionStatus, StatusUpdate};
-use rdp_wall_rdp::stats::SessionStats;
+use rdp_wall_rdp::stats::{SessionStats, Timing, TimingWindow};
 
 use crate::layout::MetricsLevel;
 
@@ -76,13 +76,22 @@ pub fn metrics_text(stats: &SessionStats, level: MetricsLevel, unit: BitrateUnit
     }
 }
 
+/// 一段耗时在提示里的写法：没有样本时是 `--`。
+fn format_timing(timing: Timing) -> String {
+    if timing.max_us == 0 {
+        "--".to_owned()
+    } else {
+        format_latency(Some(timing.avg_us))
+    }
+}
+
 /// 悬停时把上下行拆开：屏幕上那一个带宽是两者之和，不说明容易被看成只有下行。
 ///
 /// 顺带报出这一路连接实际谈定的画质与线路压缩。画质在连接时一次定下、中途不变，选了「自动」
 /// 的人得有地方看到它最终选了哪一档；压缩被自动关掉（协议出错后的兜底）时也只在这里看得到。
-pub fn metrics_tooltip(stats: &SessionStats, unit: BitrateUnit) -> String {
+pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: BitrateUnit) -> String {
     format!(
-        "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{}",
+        "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{}\n解码 {} · 发布 {} · 输入 {} · 上屏 {}",
         format_bitrate(stats.rx_bps, unit),
         format_bitrate(stats.tx_bps, unit),
         stats.setup.quality,
@@ -91,7 +100,11 @@ pub fn metrics_tooltip(stats: &SessionStats, unit: BitrateUnit) -> String {
             "已开启"
         } else {
             "已关闭"
-        }
+        },
+        format_timing(stats.timings.decode),
+        format_timing(stats.timings.publish),
+        format_timing(stats.timings.input),
+        format_timing(upload.unwrap_or_default()),
     )
 }
 
@@ -225,6 +238,10 @@ pub struct Live {
     pictures: HashMap<String, Picture>,
     /// 动态分辨率的节流状态：已经请求过的尺寸不再重复发。
     resizes: HashMap<String, ResizeWatch>,
+    /// 每帧上传耗时的累计（按主机）。
+    uploads: HashMap<String, TimingWindow>,
+    /// 最近一帧的上传耗时，指标提示里显示。
+    upload_of: HashMap<String, Timing>,
 }
 
 impl Live {
@@ -244,6 +261,8 @@ impl Live {
             receivers: HashMap::new(),
             pictures: HashMap::new(),
             resizes: HashMap::new(),
+            uploads: HashMap::new(),
+            upload_of: HashMap::new(),
         }
     }
 
@@ -295,6 +314,11 @@ impl Live {
     /// 这一路最近一秒的指标；没有会话在跑时为 `None`。
     pub fn stats(&self, host_id: &str) -> Option<&SessionStats> {
         self.stats_of.get(host_id)
+    }
+
+    /// 这一路最近一帧从取快照到纹理上传完成的耗时。
+    pub fn upload_timing(&self, host_id: &str) -> Option<Timing> {
+        self.upload_of.get(host_id).copied()
     }
 
     /// 转发一条输入指令；会话不在时返回 `false`，调用方直接丢弃这次事件。
@@ -365,6 +389,8 @@ impl Live {
                 self.resizes.remove(&update.host_id);
                 // 指标同理：连接都没了还在跳「12ms · 24fps」，那是骗人的。
                 self.stats_of.remove(&update.host_id);
+                self.uploads.remove(&update.host_id);
+                self.upload_of.remove(&update.host_id);
             }
             // 服务端报回新尺寸，说明上一次请求已经落地，可以接受下一次了。
             if matches!(update.status, SessionStatus::Connected { .. }) {
@@ -394,9 +420,18 @@ impl Live {
                 receiver.request_full();
                 continue;
             }
-            if upload(&mut self.pictures, ctx, host_id, &snapshot) {
+            let started = std::time::Instant::now();
+            let updated = upload(&mut self.pictures, ctx, host_id, &snapshot);
+            self.uploads
+                .entry(host_id.clone())
+                .or_default()
+                .record(started.elapsed());
+            if updated {
                 painted = true;
             }
+        }
+        for (host_id, window) in self.uploads.iter_mut() {
+            self.upload_of.insert(host_id.clone(), window.take());
         }
         if painted {
             ctx.request_repaint();
@@ -484,6 +519,7 @@ mod tests {
     use rdp_wall_rdp::quality::{QualityChoice, QualityLevel};
     use rdp_wall_rdp::stats::LinkSetup;
     use rdp_wall_rdp::stats::SessionStats;
+    use rdp_wall_rdp::stats::Timing;
 
     #[test]
     fn an_unknown_status_shows_the_neutral_dot() {
@@ -687,12 +723,20 @@ mod tests {
     #[test]
     fn the_tooltip_splits_the_two_directions() {
         assert_eq!(
-            metrics_tooltip(&stats(None, 0, 375_000, 125_000), BitrateUnit::Megabits),
-            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启"
+            metrics_tooltip(
+                &stats(None, 0, 375_000, 125_000),
+                None,
+                BitrateUnit::Megabits
+            ),
+            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启\n解码 -- · 发布 -- · 输入 -- · 上屏 --"
         );
         assert_eq!(
-            metrics_tooltip(&stats(None, 0, 375_000, 125_000), BitrateUnit::Megabytes),
-            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启"
+            metrics_tooltip(
+                &stats(None, 0, 375_000, 125_000),
+                None,
+                BitrateUnit::Megabytes
+            ),
+            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启\n解码 -- · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 
@@ -707,8 +751,8 @@ mod tests {
             compression: false,
         };
         assert_eq!(
-            metrics_tooltip(&sample, BitrateUnit::Megabits),
-            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭"
+            metrics_tooltip(&sample, None, BitrateUnit::Megabits),
+            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭\n解码 -- · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 
@@ -977,5 +1021,42 @@ mod tests {
         drop(texture);
         drop(new_texture);
         ctx.tex_manager().write().take_delta().clear();
+    }
+
+    #[test]
+    fn the_tooltip_reports_every_stage_when_all_are_measured() {
+        let mut stats = stats(Some(1_200), 30, 375_000, 125_000);
+        stats.timings.decode = Timing {
+            avg_us: 800,
+            max_us: 1_200,
+        };
+        stats.timings.publish = Timing {
+            avg_us: 200,
+            max_us: 300,
+        };
+        stats.timings.input = Timing {
+            avg_us: 1_500,
+            max_us: 2_000,
+        };
+        let text = metrics_tooltip(
+            &stats,
+            Some(Timing {
+                avg_us: 400,
+                max_us: 600,
+            }),
+            BitrateUnit::Megabits,
+        );
+        assert!(text.contains("解码 0.8ms"), "{text}");
+        assert!(text.contains("发布 0.2ms"), "{text}");
+        assert!(text.contains("输入 1.5ms"), "{text}");
+        assert!(text.contains("上屏 0.4ms"), "{text}");
+    }
+
+    #[test]
+    fn a_stage_without_samples_shows_a_placeholder() {
+        let stats = stats(Some(1_200), 30, 375_000, 125_000);
+        let text = metrics_tooltip(&stats, None, BitrateUnit::Megabits);
+        assert!(text.contains("解码 --"), "{text}");
+        assert!(text.contains("上屏 --"), "{text}");
     }
 }
