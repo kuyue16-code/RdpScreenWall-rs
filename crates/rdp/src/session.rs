@@ -51,7 +51,7 @@ use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason,
 };
-use ironrdp_tokio::{FramedWrite, TokioFramed, single_sequence_step_read, split_tokio_framed};
+use ironrdp_tokio::{TokioFramed, single_sequence_step_read, split_tokio_framed};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -68,6 +68,7 @@ use crate::input::{apply_keyboard, apply_pointer};
 use crate::pacing::{Due, Refresh};
 use crate::quality::{PictureProfile, QualityChoice, QualityLevel};
 use crate::stats::{self, LinkSetup, Sampler, SharedTiming, StatsUpdate};
+use crate::writer::{self, WriteHandle, WriteQueue};
 
 /// 一次连接需要的参数。密码由界面解出后传入，本模块不负责凭据存储。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,13 +273,16 @@ async fn attempt(
                     color_depth: u8::try_from(connected.profile.color_depth).unwrap_or(u8::MAX),
                     compression: params.compression,
                 },
-                input_timing,
+                input_timing.clone(),
             );
+            let queue = writer::channel();
             active_session(
                 params,
                 connected.result,
                 reader,
                 writer,
+                queue,
+                input_timing,
                 commands,
                 frames,
                 status,
@@ -689,7 +693,9 @@ async fn active_session(
     params: &SessionParams,
     result: ConnectionResult,
     mut reader: Reader,
-    mut writer: Writer,
+    writer: Writer,
+    queue: WriteQueue,
+    input_timing: Arc<SharedTiming>,
     commands: &mut mpsc::Receiver<SessionCommand>,
     frames: &watch::Sender<Option<Arc<Frame>>>,
     status: &broadcast::Sender<StatusUpdate>,
@@ -723,6 +729,15 @@ async fn active_session(
     }
     .build();
     let mut flow = FrameFlow::new(params.refresh);
+    // 写循环与主循环同处一个任务：上行卡住时它停在写里，主循环照样读包、解码、发帧。
+    let WriteQueue {
+        handle: writes,
+        receiver,
+    } = queue;
+    let write_loop = writer::run(writer, receiver, input_timing);
+    tokio::pin!(write_loop);
+    // 写循环自己跑完之后不能再轮询：已经给出结局的 future 再被 poll 会 panic。
+    let mut write_loop_ended = false;
     // 重新激活后还要补发几次整屏刷新请求：`stats_tick`（每秒）扣一次，扣到 0 为止。
     let mut refresh_rounds: u8 = 0;
 
@@ -744,24 +759,34 @@ async fn active_session(
     let frame_timer = tokio::time::sleep(Duration::from_secs(3_600));
     tokio::pin!(frame_timer);
 
-    loop {
+    let status = 'session: loop {
         let (outputs, ack, flush_held) = tokio::select! {
+            outcome = &mut write_loop => {
+                write_loop_ended = true;
+                break match outcome {
+                    Err(source) => failed_classified(params, source.as_ref()),
+                    Ok(()) => failed(SessionError::SessionEnded {
+                        reason: "写出通道已结束".to_owned(),
+                    }),
+                };
+            }
+
             frame = reader.read_pdu() => {
                 let (action, payload) = match frame {
                     Ok(read) => read,
                     Err(source) if source.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        return failed(SessionError::SessionEnded {
+                        break failed(SessionError::SessionEnded {
                             reason: "与目标机的连接已中断".to_owned(),
                         });
                     }
-                    Err(source) => return failed_classified(params, &source),
+                    Err(source) => break failed_classified(params, &source),
                 };
                 let decode_started = Instant::now();
                 let mut outputs = match stage.process(&mut image, action, &payload, None) {
                     Ok(outputs) => outputs,
                     Err(source) => {
                         warn!(error = %source, "处理服务端数据帧失败");
-                        return failed(SessionError::Protocol { reason: source.to_string() });
+                        break failed(SessionError::Protocol { reason: source.to_string() });
                     }
                 };
                 sampler.record_decode(decode_started.elapsed());
@@ -772,7 +797,7 @@ async fn active_session(
             command = commands.recv() => {
                 let Some(first) = command else {
                     // 界面已放手（不再持有命令发送端），这一路没有存在意义了。
-                    return SessionStatus::Closed;
+                    break SessionStatus::Closed;
                 };
                 let mut pending = vec![first];
                 while pending.len() < COMMAND_BATCH_LIMIT {
@@ -797,10 +822,9 @@ async fn active_session(
                                 Ok(mut shutdown) => outputs.append(&mut shutdown),
                                 Err(source) => warn!(error = %source, "生成断开请求失败"),
                             }
-                            if let Err(source) = write_all(&mut writer, &outputs).await {
-                                warn!(error = %source, "发送断开请求失败");
-                            }
-                            return SessionStatus::Closed;
+                            queue_outputs(&writes, &outputs);
+                            writes.close();
+                            break 'session SessionStatus::Closed;
                         }
                     }
                 }
@@ -844,8 +868,7 @@ async fn active_session(
                         refresh_rounds = 0;
                     } else {
                         refresh_rounds -= 1;
-                        request_full_redraw(&stage, &mut writer, buffer.width(), buffer.height(), redraw)
-                            .await;
+                        request_full_redraw(&stage, &writes, buffer.width(), buffer.height(), redraw);
                     }
                 }
                 (Vec::new(), None, false)
@@ -861,13 +884,15 @@ async fn active_session(
             }
         };
 
-        if let Err(source) = write_all(&mut writer, &outputs).await {
-            return failed_classified(params, source.as_ref());
+        if !queue_outputs(&writes, &outputs) {
+            break failed(SessionError::SessionEnded {
+                reason: "写出通道已结束".to_owned(),
+            });
         }
-        if flush_held {
-            if let Err(source) = flush_acks(&mut writer, &mut flow.held_acks).await {
-                return failed_classified(params, source.as_ref());
-            }
+        if flush_held && !queue_acks(&writes, &mut flow.held_acks) {
+            break failed(SessionError::SessionEnded {
+                reason: "写出通道已结束".to_owned(),
+            });
         }
 
         // 这一包改写了画面上哪些地方：几块区域的并集。
@@ -887,12 +912,14 @@ async fn active_session(
                     debug!("收到 Deactivate All，执行重新激活");
                     // 压着的帧确认先发出去：接下来的重新激活期间，服务端在等我们的
                     // 「确认激活」，这条连接上不该夹着迟到的帧确认。
-                    if let Err(source) = flush_acks(&mut writer, &mut flow.held_acks).await {
-                        return failed_classified(params, source.as_ref());
+                    if !queue_acks(&writes, &mut flow.held_acks) {
+                        break 'session failed(SessionError::SessionEnded {
+                            reason: "写出通道已结束".to_owned(),
+                        });
                     }
                     match reactivate(
                         &mut reader,
-                        &mut writer,
+                        &writes,
                         &activation_factory,
                         &mut image,
                         &mut stage,
@@ -931,7 +958,7 @@ async fn active_session(
                             // 自己的能力位。按它声明过的来（新版会话库 request_full_redraw：优先
                             // Suppress Output 开关，其次 Refresh Rect），没画满就每秒再要，最多
                             // 几轮（见 stats_tick 分支）。
-                            request_full_redraw(&stage, &mut writer, width, height, redraw).await;
+                            request_full_redraw(&stage, &writes, width, height, redraw);
                             refresh_rounds = if redraw.any() {
                                 REFRESH_RETRY_ROUNDS
                             } else {
@@ -939,13 +966,13 @@ async fn active_session(
                             };
                         }
                         Err(source) => {
-                            return failed(SessionError::Protocol {
+                            break 'session failed(SessionError::Protocol {
                                 reason: source.to_string(),
                             });
                         }
                     }
                 }
-                ActiveStageOutput::Terminate(reason) => return terminated(&reason),
+                ActiveStageOutput::Terminate(reason) => break 'session terminated(&reason),
                 ActiveStageOutput::PointerDefault
                 | ActiveStageOutput::PointerHidden
                 | ActiveStageOutput::PointerPosition { .. }
@@ -980,12 +1007,23 @@ async fn active_session(
         // 压着——服务端收不到确认，就不会把画面发得比这里处理得快。帧结束标记单独成包时
         // （这一包没有画面、只有确认）也是如此。
         if let Some(ack) = flow.route_ack(publish_now, ack)
-            && let Err(source) = writer.write_all(&ack).await
+            && !writes.send(ack, None)
         {
-            return failed_classified(params, &source);
+            break failed(SessionError::SessionEnded {
+                reason: "写出通道已结束".to_owned(),
+            });
         }
+    };
+
+    // 收尾：把队列里剩下的帧写完（断开请求就排在里面）。写失败不改变已经定下的结局。
+    if !write_loop_ended {
+        let _ = tokio::time::timeout(WRITE_DRAIN, &mut write_loop).await;
     }
+    status
 }
+
+/// 会话结束时最多等写循环把队列清空多久。
+const WRITE_DRAIN: Duration = Duration::from_millis(500);
 
 fn failed(error: SessionError) -> SessionStatus {
     SessionStatus::Failed(error::describe(&error))
@@ -1053,30 +1091,24 @@ fn request_resize(stage: &mut ActiveStage, width: u16, height: u16) -> Vec<Activ
     }
 }
 
-async fn write_all(
-    writer: &mut Writer,
-    outputs: &[ActiveStageOutput],
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    for output in outputs {
-        if let ActiveStageOutput::ResponseFrame(frame) = output {
-            writer.write_all(frame).await?;
+/// 把这一轮的响应帧放进写队列；队列已经关掉时返回 `false`。
+///
+/// 空帧跳过：`take_frame_ack` 用空帧占位，表示「这一帧的确认另有去处」。
+fn queue_outputs(writer: &WriteHandle, outputs: &[ActiveStageOutput]) -> bool {
+    outputs.iter().all(|output| match output {
+        ActiveStageOutput::ResponseFrame(frame) if !frame.is_empty() => {
+            writer.send(frame.clone(), None)
         }
-    }
-    Ok(())
+        _ => true,
+    })
 }
 
-/// 把压着没发的帧确认按到达顺序发出去。
+/// 把压着没发的帧确认按到达顺序放进写队列。
 ///
 /// 一条都不丢：协议对「确认某一帧」是否顺带确认它前面的帧说法并不干脆，全部发出最稳——
 /// 最多也只是多几个字节。
-async fn flush_acks(
-    writer: &mut Writer,
-    held: &mut Vec<Vec<u8>>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    for ack in held.drain(..) {
-        writer.write_all(&ack).await?;
-    }
-    Ok(())
+fn queue_acks(writer: &WriteHandle, held: &mut Vec<Vec<u8>>) -> bool {
+    held.drain(..).all(|ack| writer.send(ack, None))
 }
 
 /// Deactivation-Reactivation Sequence：重新激活后桌面尺寸可能变了，能力位也可能更新。
@@ -1086,7 +1118,7 @@ async fn flush_acks(
 #[allow(clippy::too_many_arguments)]
 async fn reactivate(
     reader: &mut Reader,
-    writer: &mut Writer,
+    writer: &WriteHandle,
     factory: &ConnectionActivationFactory,
     image: &mut DecodedImage,
     stage: &mut ActiveStage,
@@ -1099,9 +1131,8 @@ async fn reactivate(
             .map_err(|source| -> Box<dyn Error + Send + Sync> {
                 Box::new(custom_err!("重新激活序列", source))
             })?;
-        if !written.is_nothing() {
-            let filled = buf.filled().to_vec();
-            writer.write_all(&filled).await?;
+        if !written.is_nothing() && !writer.send(buf.filled().to_vec(), None) {
+            return Err(Box::new(std::io::Error::other("写出通道已结束")));
         }
         if let ConnectionActivationState::Finalized {
             desktop_size,
@@ -1139,9 +1170,9 @@ async fn reactivate(
 /// 请服务端把整屏重画一遍：优先 Suppress Output 开关、其次 Refresh Rect（见
 /// `ActiveStage::request_full_redraw`）。两种恢复 PDU 都要服务端在能力集里声明支持；
 /// 没声明时不发（`request_full_redraw` 返回空列表）。
-async fn request_full_redraw(
+fn request_full_redraw(
     stage: &ActiveStage,
-    writer: &mut Writer,
+    writer: &WriteHandle,
     width: u16,
     height: u16,
     support: RedrawSupport,
@@ -1152,8 +1183,8 @@ async fn request_full_redraw(
     match stage.request_full_redraw(width, height, support.refresh_rect, support.suppress_output) {
         Ok(frames) => {
             for frame in frames {
-                if let Err(source) = writer.write_all(&frame).await {
-                    warn!(error = %source, "发送整屏重绘请求失败");
+                if !writer.send(frame, None) {
+                    warn!("发送整屏重绘请求失败：写出通道已结束");
                     return;
                 }
             }

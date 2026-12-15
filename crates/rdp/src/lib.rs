@@ -10,6 +10,7 @@ pub mod pacing;
 pub mod quality;
 pub mod session;
 pub mod stats;
+pub mod writer;
 
 mod clipboard;
 

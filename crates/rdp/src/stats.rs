@@ -10,7 +10,7 @@
 
 use std::os::windows::io::AsSocket;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
@@ -63,30 +63,27 @@ impl TimingWindow {
     }
 }
 
-/// 写循环与会话循环分处两处，这一格用原子量累计。
+/// 写循环与会话循环分处两处，这一格整窗上锁。
+///
+/// 三个数必须同窗结算：各自原子交换的话，记的一方可能刚好插在中间，结算出来的是「和」配上
+/// 另一个窗口的「个数」，平均值能凭空超过最大值。
 #[derive(Debug, Default)]
 pub struct SharedTiming {
-    sum_us: AtomicU64,
-    count: AtomicU64,
-    max_us: AtomicU64,
+    window: Mutex<TimingWindow>,
 }
 
 impl SharedTiming {
     pub fn record(&self, elapsed: Duration) {
-        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-        self.sum_us.fetch_add(micros, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.max_us.fetch_max(micros, Ordering::Relaxed);
+        self.lock().record(elapsed);
     }
 
     pub fn take(&self) -> Timing {
-        let sum = self.sum_us.swap(0, Ordering::Relaxed);
-        let count = self.count.swap(0, Ordering::Relaxed);
-        let max = self.max_us.swap(0, Ordering::Relaxed);
-        Timing {
-            avg_us: u32::try_from(sum.checked_div(count).unwrap_or(0)).unwrap_or(u32::MAX),
-            max_us: u32::try_from(max).unwrap_or(u32::MAX),
-        }
+        self.lock().take()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, TimingWindow> {
+        // 锁里只有计数运算，没有会 panic 的东西；万一被毒化了，里面的数照样是对的。
+        self.window.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -516,6 +513,43 @@ mod tests {
             }
         );
         assert_eq!(timing.take(), Timing::default());
+    }
+
+    /// 结算与记录并发时，结算出来的三个数必须出自同一个窗口。
+    #[test]
+    fn a_shared_timing_never_reports_a_torn_snapshot() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let timing = Arc::new(SharedTiming::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let producer = {
+            let timing = Arc::clone(&timing);
+            let stop = Arc::clone(&stop);
+            let ready = Arc::clone(&ready);
+            std::thread::spawn(move || {
+                ready.store(true, Ordering::Relaxed);
+                while !stop.load(Ordering::Relaxed) {
+                    timing.record(Duration::from_micros(500));
+                }
+            })
+        };
+        // 新线程要过一阵才真正跑起来：不等到它开工，结算这一侧可能一个样本都没撞上。
+        while !ready.load(Ordering::Relaxed) {
+            std::hint::spin_loop();
+        }
+
+        // 每个样本都是 500 微秒：只要和与个数取自同一窗口，平均就不可能超过最大。
+        for _ in 0..100_000 {
+            let sample = timing.take();
+            assert!(sample.avg_us <= sample.max_us, "平均超过最大：{sample:?}");
+            assert!(sample.max_us <= 500, "最大值被夸大了：{sample:?}");
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        producer.join().expect("线程");
+        let rest = timing.take();
+        assert!(rest.avg_us <= rest.max_us, "平均超过最大：{rest:?}");
     }
 
     #[test]
