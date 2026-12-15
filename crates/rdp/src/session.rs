@@ -729,15 +729,14 @@ async fn active_session(
     }
     .build();
     let mut flow = FrameFlow::new(params.refresh);
-    // 写循环与主循环同处一个任务：上行卡住时它停在写里，主循环照样读包、解码、发帧。
+    // 写循环单独成一个任务：会话任务停在任何一处时运行时都会轮询它。重新激活是锁步协议——服务端
+    // 要先收到我们的响应才发下一条激活 PDU——写循环若只由主循环的 select! 轮询，握手响应会一直
+    // 躺在队列里，而会话卡在读下一条上。
     let WriteQueue {
         handle: writes,
         receiver,
     } = queue;
-    let write_loop = writer::run(writer, receiver, input_timing);
-    tokio::pin!(write_loop);
-    // 写循环自己跑完之后不能再轮询：已经给出结局的 future 再被 poll 会 panic。
-    let mut write_loop_ended = false;
+    let mut write_loop = tokio::task::spawn(writer::run(writer, receiver, input_timing));
     // 重新激活后还要补发几次整屏刷新请求：`stats_tick`（每秒）扣一次，扣到 0 为止。
     let mut refresh_rounds: u8 = 0;
 
@@ -762,11 +761,14 @@ async fn active_session(
     let status = 'session: loop {
         let (outputs, ack, flush_held) = tokio::select! {
             outcome = &mut write_loop => {
-                write_loop_ended = true;
                 break match outcome {
-                    Err(source) => failed_classified(params, source.as_ref()),
-                    Ok(()) => failed(SessionError::SessionEnded {
+                    Ok(Err(source)) => failed_classified(params, source.as_ref()),
+                    Ok(Ok(())) => failed(SessionError::SessionEnded {
                         reason: "写出通道已结束".to_owned(),
+                    }),
+                    // 写任务被取消或 panic：连接已经不可信，按会话结束处理。
+                    Err(source) => failed(SessionError::SessionEnded {
+                        reason: format!("写出通道异常结束：{source}"),
                     }),
                 };
             }
@@ -1019,8 +1021,15 @@ async fn active_session(
     // 不管从哪条路退出都要先关队列：写循环只有收到关闭才肯收摊，否则收尾只能干等满
     // WRITE_DRAIN。断开分支已经关过的话这里再关一次是空操作，返回值不用看。
     let _ = writes.close();
-    if !write_loop_ended {
-        let _ = tokio::time::timeout(WRITE_DRAIN, &mut write_loop).await;
+    // 写循环已是独立任务：select! 那一支拿走过结局时不能再等——已完成的 JoinHandle 再 poll 会
+    // panic，所以先问一句它收摊了没有。
+    if !write_loop.is_finished()
+        && tokio::time::timeout(WRITE_DRAIN, &mut write_loop)
+            .await
+            .is_err()
+    {
+        // 上行真的卡在写里：不等了，把任务撤掉，免得旧连接的写半边一直挂着。
+        write_loop.abort();
     }
     status
 }
