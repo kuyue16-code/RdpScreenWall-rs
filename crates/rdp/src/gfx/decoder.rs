@@ -694,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn a_later_submission_waits_behind_a_withheld_one() {
+    fn withheld_submissions_wait_for_flush_and_keep_their_order() {
         let mut decoder = spawn(
             withholding(),
             Arc::new(SharedTiming::default()),
