@@ -54,7 +54,7 @@ use ironrdp_tokio::{TokioFramed, single_sequence_step_read, split_tokio_framed};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio::time::interval;
+use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, warn};
 
 use crate::clipboard;
@@ -807,6 +807,9 @@ async fn active_session(
     // 异步解码的结果要定期取：管线只在有通道数据时才顺带取一次，画面已经解完而服务端不再发包
     // 时，就只能靠这一支。
     let mut gfx_tick = interval(GFX_POLL_INTERVAL);
+    // 空闲时这一支被条件禁用，定时器的截止时间会落在后面；默认的 Burst 会在恢复后连着补发
+    // 几千次空取，把「解码」那一格的平均值拖向 0。
+    gfx_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // 图形管线要的是「进程内单调时钟的毫秒读数」，与帧节拍用的那个时间轴无关。
     let monotonic_origin = Instant::now();
 

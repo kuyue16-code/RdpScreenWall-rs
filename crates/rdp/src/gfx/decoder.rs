@@ -6,9 +6,10 @@
 //! - `discard_pending` / `reset` 之后，之前那些提交不再产出任何结果。
 //! - `flush` 要求把解码器压着的帧吐出来。
 //!
-//! 因此这里用一条带「代」的指令通道：丢弃时把代号加一并清空已到的结果，工作线程里属于旧代的
-//! 结果一律不发。队列按提交顺序填槽，只有队头填满了才往后发——后提交的那一帧解得快，也不能
-//! 抢在还压着的前一帧前面。
+//! 因此这里用一条带「代」的指令通道：丢弃时把代号加一并清空已到的结果。结果带着投递时的代号
+//! 一起回到会话线程，代号落后的在接收端丢掉——解码线程「先查代号再发结果」挡不住加一与发送
+//! 之间的那次交错，判定只能在收到结果的那一侧做。队列按提交顺序填槽，只有队头填满了才往后发——
+//! 后提交的那一帧解得快，也不能抢在还压着的前一帧前面。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,14 +55,20 @@ pub(crate) trait Backend {
     fn decode(&mut self, data: &[u8]) -> Result<Decoded, String>;
     /// 把压着的帧吐出来（管线等久了会要求）。
     fn drain(&mut self) -> Vec<Result<RawFrame, String>>;
+    /// 管线放弃了还没出结果的提交：只把还压着的帧丢掉，码流状态（参数集）留着，
+    /// 后面那一帧关键帧还指望着它——这正是它与 `reset` 的分别。
+    fn discard(&mut self);
     /// 码流结束了：丢掉内部状态，准备接下一条以关键帧开头的新码流。
     fn reset(&mut self);
 }
 
+/// 结果带着投递时的代号一起回来：接收端据此认出已经作废的那几代。
+type TaggedResult = (u64, DecoderResult<DecodedPicture>);
+
 /// 每条码流各建一个后端；建不出来就是这一路没有硬解。
 pub(crate) type BackendFactory = Arc<dyn Fn() -> Result<Box<dyn Backend>, String> + Send + Sync>;
 
-/// 一条指令带着它投递时的代号：解码线程据此判断结果还算不算数。
+/// 一条指令带着它投递时的代号：这个代号最后跟着结果回到会话线程，由接收端判断结果还算不算数。
 enum Cmd {
     Submit { generation: u64, data: Vec<u8> },
     Flush,
@@ -117,7 +124,7 @@ impl ReadyState {
 pub(crate) struct MfH264Decoder {
     /// 解码线程不可用时为 `None`。
     commands: Option<mpsc::Sender<Cmd>>,
-    results: mpsc::Receiver<DecoderResult<DecodedPicture>>,
+    results: mpsc::Receiver<TaggedResult>,
     generation: Arc<AtomicU64>,
     ready: Arc<ReadyState>,
     /// 已投递、还没取走结果的提交数。
@@ -129,7 +136,7 @@ pub(crate) struct MfH264Decoder {
 
 impl MfH264Decoder {
     fn unavailable(
-        results: mpsc::Receiver<DecoderResult<DecodedPicture>>,
+        results: mpsc::Receiver<TaggedResult>,
         generation: Arc<AtomicU64>,
         ready: Arc<ReadyState>,
     ) -> Self {
@@ -183,11 +190,10 @@ pub(crate) fn spawn(
 
     let (commands, command_rx) = mpsc::channel();
     let worker = {
-        let generation = Arc::clone(&generation);
         let ready = Arc::clone(&ready);
         std::thread::Builder::new()
             .name("h264-decode".to_owned())
-            .spawn(move || run(factory, command_rx, result_tx, generation, ready, timing))
+            .spawn(move || run(factory, command_rx, result_tx, ready, timing))
     };
 
     match worker {
@@ -211,8 +217,7 @@ pub(crate) fn spawn(
 fn run(
     factory: BackendFactory,
     commands: Receiver<Cmd>,
-    results: Sender<DecoderResult<DecodedPicture>>,
-    generation: Arc<AtomicU64>,
+    results: Sender<TaggedResult>,
     ready: Arc<ReadyState>,
     timing: Arc<SharedTiming>,
 ) {
@@ -268,23 +273,23 @@ fn run(
                 queue.clear();
                 backend.reset();
             }
-            Cmd::Discard => queue.clear(),
+            // 只清队列不够：后端里还压着的那些帧会在下一次 flush 时被当成后面提交的结果吐出来。
+            Cmd::Discard => {
+                queue.clear();
+                backend.discard();
+            }
             Cmd::Shutdown => break,
         }
 
         // 只有队头填满了才发；接收端已经收摊（解码器被丢弃）时线程跟着结束。
         while let Some(slot) = queue.front() {
-            if slot.generation != generation.load(Ordering::SeqCst) {
-                // 属于已经作废的一代：管线不会再取它，发出去只会被算到后面的提交头上。
-                queue.pop_front();
-                continue;
-            }
             if slot.result.is_none() {
                 break;
             }
             let slot = queue.pop_front().expect("队头刚检查过存在");
             let result = slot.result.expect("刚检查过有结果");
-            if results.send(result).is_err() {
+            // 代号跟着结果一起走：作废的那几代由接收端丢，线程这边先查后发挡不住交错。
+            if results.send((slot.generation, result)).is_err() {
                 debug!("解码结果没人取了，解码线程结束");
                 return;
             }
@@ -311,21 +316,24 @@ fn fill(queue: &mut VecDeque<Slot>, result: DecoderResult<DecodedPicture>) {
 impl H264Decoder for MfH264Decoder {
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
         self.submit(data)?;
-        // 每一条分支都有结局：等不到结果就是同步解码超时，不重试。
-        match self.results.recv_timeout(READY_TIMEOUT) {
-            Ok(Ok(DecodedPicture::Rgba(frame))) => {
-                self.pending = self.pending.saturating_sub(1);
-                Ok(frame)
+        let deadline = Instant::now() + READY_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.results.recv_timeout(remaining) {
+                Ok((generation, result)) => {
+                    if generation != self.generation.load(Ordering::SeqCst) {
+                        // 属于已经作废的一代：这次同步等的是刚投递的那一帧，接着等。
+                        continue;
+                    }
+                    self.pending = self.pending.saturating_sub(1);
+                    return match result {
+                        Ok(DecodedPicture::Rgba(frame)) => Ok(frame),
+                        Ok(other) => Err(DecoderError::msg(format!("只应产出 RGBA：{other:?}"))),
+                        Err(source) => Err(source),
+                    };
+                }
+                Err(_) => return Err(DecoderError::msg("同步解码等不到结果")),
             }
-            Ok(Ok(other)) => {
-                self.pending = self.pending.saturating_sub(1);
-                Err(DecoderError::msg(format!("只应产出 RGBA：{other:?}")))
-            }
-            Ok(Err(source)) => {
-                self.pending = self.pending.saturating_sub(1);
-                Err(source)
-            }
-            Err(_) => Err(DecoderError::msg("同步解码等不到结果")),
         }
     }
 
@@ -345,19 +353,25 @@ impl H264Decoder for MfH264Decoder {
     }
 
     fn poll_decoded(&mut self) -> Option<DecoderResult<DecodedPicture>> {
-        if self.pending == 0 {
-            return None;
-        }
-        match self.results.try_recv() {
-            Ok(result) => {
-                self.pending -= 1;
-                Some(result)
-            }
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                // 解码线程没了：每一次还在等的提交都要有结局，否则管线会一直等这一帧。
-                self.pending -= 1;
-                Some(Err(DecoderError::msg("解码线程已退出")))
+        loop {
+            match self.results.try_recv() {
+                Ok((generation, result)) => {
+                    if generation != self.generation.load(Ordering::SeqCst) {
+                        // 属于已经作废的一代：既不能算到还在等的提交头上，也不该攒在通道里。
+                        continue;
+                    }
+                    self.pending = self.pending.saturating_sub(1);
+                    return Some(result);
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    if self.pending == 0 {
+                        return None;
+                    }
+                    // 解码线程没了：每一次还在等的提交都要有结局，否则管线会一直等这一帧。
+                    self.pending -= 1;
+                    return Some(Err(DecoderError::msg("解码线程已退出")));
+                }
             }
         }
     }
@@ -436,6 +450,8 @@ mod tests {
             Vec::new()
         }
 
+        fn discard(&mut self) {}
+
         fn reset(&mut self) {}
     }
 
@@ -462,6 +478,10 @@ mod tests {
             std::mem::take(&mut self.held).into_iter().map(Ok).collect()
         }
 
+        fn discard(&mut self) {
+            self.held.clear();
+        }
+
         fn reset(&mut self) {
             self.held.clear();
         }
@@ -485,6 +505,8 @@ mod tests {
         fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
             Vec::new()
         }
+
+        fn discard(&mut self) {}
 
         fn reset(&mut self) {}
     }
@@ -575,7 +597,28 @@ mod tests {
         gate_tx.send(()).expect("开闸");
 
         assert_eq!(marker(&poll_until(&mut decoder)), [2, 0, 0, 0]);
+        // 这一句现在真的会去看通道：旧的那一帧若还带着当前代号留在里面，这里就会把它交出来。
         assert!(decoder.poll_decoded().is_none(), "旧的那一帧不该再有结果");
+    }
+
+    /// 丢弃必须连后端里还压着的那一帧一起丢掉：否则它会在下一次 flush 时顶掉后面提交的那一格。
+    #[test]
+    fn a_discarded_withheld_picture_never_fills_a_later_slot() {
+        let mut decoder = spawn(
+            withholding(),
+            Arc::new(SharedTiming::default()),
+            &Budget::new(),
+            PLENTY,
+        );
+        ready(&mut decoder);
+
+        decoder.submit(&[1, 0, 0, 0]).expect("投递");
+        assert!(decoder.poll_decoded().is_none(), "这一帧还压在解码器里");
+        decoder.discard_pending();
+
+        decoder.submit(&[2, 0, 0, 0]).expect("投递");
+        decoder.flush();
+        assert_eq!(marker(&poll_until(&mut decoder)), [2, 0, 0, 0]);
     }
 
     #[test]
@@ -669,6 +712,8 @@ mod tests {
         fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
             Vec::new()
         }
+
+        fn discard(&mut self) {}
 
         fn reset(&mut self) {}
     }
