@@ -1016,6 +1016,9 @@ async fn active_session(
     };
 
     // 收尾：把队列里剩下的帧写完（断开请求就排在里面）。写失败不改变已经定下的结局。
+    // 不管从哪条路退出都要先关队列：写循环只有收到关闭才肯收摊，否则收尾只能干等满
+    // WRITE_DRAIN。断开分支已经关过的话这里再关一次是空操作，返回值不用看。
+    let _ = writes.close();
     if !write_loop_ended {
         let _ = tokio::time::timeout(WRITE_DRAIN, &mut write_loop).await;
     }
