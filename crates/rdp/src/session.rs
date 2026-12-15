@@ -95,6 +95,8 @@ pub struct SessionParams {
     pub audio: bool,
     /// 是否向服务端要图形管线（MS-RDPEGFX）动态通道。
     pub graphics_pipeline: bool,
+    /// 这一路最多允许占用的硬解名额（来自设置）。
+    pub hardware_decode_limit: u32,
 }
 
 impl Default for SessionParams {
@@ -114,6 +116,7 @@ impl Default for SessionParams {
             compression: true,
             audio: true,
             graphics_pipeline: true,
+            hardware_decode_limit: 8,
         }
     }
 }
@@ -156,6 +159,9 @@ const HOLD_ACK_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// 写队列积压超过这个数就在日志里报警：正常情况下队列里只有几帧。
 const BACKLOG_WARN_THRESHOLD: usize = 64;
+
+/// 有异步解码结果在等时，隔多久去取一次。
+const GFX_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
 /// 写任务的句柄：重新激活的握手是锁步的，写半边一断会话只能干等，所以每读一步都要盯着它。
 type WriteTask = tokio::task::JoinHandle<Result<(), Box<dyn Error + Send + Sync>>>;
@@ -275,7 +281,8 @@ async fn attempt(
     clipboard: &mut Option<clipboard::SessionClipboard>,
 ) -> SessionStatus {
     let stats = stats.clone();
-    match connect(params, clipboard.as_ref()).await {
+    let hardware_decode = Arc::new(SharedTiming::default());
+    match connect(params, clipboard.as_ref(), Arc::clone(&hardware_decode)).await {
         Err(source) => {
             let detail =
                 error::describe(&error::classify(&params.host, params.port, source.as_ref()));
@@ -296,6 +303,7 @@ async fn attempt(
                     compression: params.compression,
                 },
                 input_timing.clone(),
+                hardware_decode,
             );
             let queue = writer::channel();
             active_session(
@@ -358,6 +366,7 @@ struct Connected {
 async fn connect(
     params: &SessionParams,
     clipboard: Option<&clipboard::SessionClipboard>,
+    hardware_decode: Arc<SharedTiming>,
 ) -> Result<Connected, Box<dyn Error + Send + Sync>> {
     let (stream, handshake) = open_socket(&params.host, params.port).await?;
     let client_addr = stream.local_addr()?;
@@ -371,7 +380,7 @@ async fn connect(
     let level = params.quality.resolve(Some(handshake));
     let profile = level.profile(params.color_depth_cap);
     let mut connector = ClientConnector::new(connector_config(params, profile), client_addr);
-    attach_static_channels(&mut connector, params, clipboard);
+    attach_static_channels(&mut connector, params, clipboard, hardware_decode);
 
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
 
@@ -422,6 +431,7 @@ fn attach_static_channels(
     connector: &mut ClientConnector,
     params: &SessionParams,
     clipboard: Option<&clipboard::SessionClipboard>,
+    hardware_decode: Arc<SharedTiming>,
 ) {
     let mut drdynvc =
         DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|capabilities| {
@@ -429,7 +439,11 @@ fn attach_static_channels(
             Ok(Vec::new())
         }));
     if params.graphics_pipeline {
-        drdynvc = drdynvc.with_dynamic_channel(crate::gfx::client(&params.host_id));
+        drdynvc = drdynvc.with_dynamic_channel(crate::gfx::client(
+            &params.host_id,
+            hardware_decode,
+            params.hardware_decode_limit as usize,
+        ));
     }
     connector.attach_static_channel(drdynvc);
     if let Some(clipboard) = clipboard {
@@ -790,8 +804,17 @@ async fn active_session(
     // 被压着的画面到点时唤醒。平时不参与竞争（见下面 select 的条件），有画面被压着才计时。
     let frame_timer = tokio::time::sleep(Duration::from_secs(3_600));
     tokio::pin!(frame_timer);
+    // 异步解码的结果要定期取：管线只在有通道数据时才顺带取一次，画面已经解完而服务端不再发包
+    // 时，就只能靠这一支。
+    let mut gfx_tick = interval(GFX_POLL_INTERVAL);
+    // 图形管线要的是「进程内单调时钟的毫秒读数」，与帧节拍用的那个时间轴无关。
+    let monotonic_origin = Instant::now();
 
     let status = 'session: loop {
+        let gfx_pending = stage
+            .get_dvc::<ironrdp_egfx::client::GraphicsPipelineClient>()
+            .is_some_and(|gfx| gfx.processor().has_pending_decodes());
+
         let (outputs, ack, flush_held) = tokio::select! {
             outcome = &mut write_loop => {
                 break match outcome {
@@ -923,6 +946,22 @@ async fn active_session(
                 publish_frame(&mut buffer, &image, frames, &mut sampler, hooks, now);
                 flow.published(now);
                 (Vec::new(), None, true)
+            }
+
+            _ = gfx_tick.tick(), if gfx_pending => {
+                let started = Instant::now();
+                let now = ironrdp_core::MonotonicInstant::from_millis(
+                    u64::try_from(monotonic_origin.elapsed().as_millis()).unwrap_or(u64::MAX),
+                );
+                let outputs = match stage.poll_graphics_pipeline(&mut image, now) {
+                    Ok(outputs) => outputs,
+                    Err(source) => {
+                        warn!(error = %source, "取回异步解码结果失败");
+                        break failed(SessionError::Protocol { reason: source.to_string() });
+                    }
+                };
+                sampler.record_decode(started.elapsed());
+                (outputs, None, false)
             }
         };
 
@@ -1420,7 +1459,12 @@ mod tests {
         let addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("回环地址");
 
         let mut connector = ClientConnector::new(connector_config(&params, profile), addr);
-        attach_static_channels(&mut connector, &params, None);
+        attach_static_channels(
+            &mut connector,
+            &params,
+            None,
+            Arc::new(SharedTiming::default()),
+        );
         assert!(
             connector
                 .get_static_channel_processor::<crate::audio::AudioChannel>()
@@ -1431,7 +1475,12 @@ mod tests {
 
         params.audio = false;
         let mut connector = ClientConnector::new(connector_config(&params, profile), addr);
-        attach_static_channels(&mut connector, &params, None);
+        attach_static_channels(
+            &mut connector,
+            &params,
+            None,
+            Arc::new(SharedTiming::default()),
+        );
         assert!(
             connector
                 .get_static_channel_processor::<crate::audio::AudioChannel>()

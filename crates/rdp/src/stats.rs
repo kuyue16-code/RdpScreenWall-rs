@@ -96,6 +96,8 @@ pub struct StageTimings {
     pub publish: Timing,
     /// 输入事件从界面产生到写进连接。
     pub input: Timing,
+    /// 解码线程实测的每帧硬解耗时（没有硬解、或这一秒没有解码时两个数都是 0）。
+    pub hardware_decode: Timing,
 }
 
 /// 一段采样窗口末了上，这一路会话的指标。
@@ -188,6 +190,7 @@ pub struct Sampler {
     decode: TimingWindow,
     publish: TimingWindow,
     input: Arc<SharedTiming>,
+    hardware_decode: Arc<SharedTiming>,
 }
 
 impl Sampler {
@@ -198,6 +201,7 @@ impl Sampler {
         started_at: Instant,
         setup: LinkSetup,
         input: Arc<SharedTiming>,
+        hardware_decode: Arc<SharedTiming>,
     ) -> Self {
         Self {
             host_id,
@@ -210,6 +214,7 @@ impl Sampler {
             decode: TimingWindow::default(),
             publish: TimingWindow::default(),
             input,
+            hardware_decode,
         }
     }
 
@@ -252,6 +257,7 @@ impl Sampler {
                 decode: self.decode.take(),
                 publish: self.publish.take(),
                 input: self.input.take(),
+                hardware_decode: self.hardware_decode.take(),
             },
         };
         self.last = info.map(|info| WireTotals {
@@ -354,6 +360,7 @@ mod tests {
                 color_depth: 24,
                 compression: true,
             },
+            Arc::new(SharedTiming::default()),
             Arc::new(SharedTiming::default()),
         );
         (sampler, receiver, started)
@@ -577,6 +584,32 @@ mod tests {
             update.stats.timings.input,
             Timing::default(),
             "还没有输入样本"
+        );
+        assert_eq!(
+            update.stats.timings.hardware_decode,
+            Timing::default(),
+            "还没有硬解样本"
+        );
+    }
+
+    #[test]
+    fn hardware_decode_timings_come_from_another_thread() {
+        let (mut sampler, mut receiver, started) = sampler(None);
+        let hardware = Arc::new(SharedTiming::default());
+        let other = Arc::clone(&hardware);
+        std::thread::spawn(move || other.record(Duration::from_micros(1_200)))
+            .join()
+            .expect("线程");
+        sampler.hardware_decode = hardware;
+
+        sampler.publish(started + Duration::from_secs(1));
+        let update = receiver.try_recv().expect("采样要广播出去");
+        assert_eq!(
+            update.stats.timings.hardware_decode,
+            Timing {
+                avg_us: 1_200,
+                max_us: 1_200
+            }
         );
     }
 }

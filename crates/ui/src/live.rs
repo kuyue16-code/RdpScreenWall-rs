@@ -78,7 +78,7 @@ pub fn metrics_text(stats: &SessionStats, level: MetricsLevel, unit: BitrateUnit
 
 /// 会话线程那边结算出来的一段耗时：那一秒里一帧都没有时两个数都是 0，显示成占位符。
 ///
-/// 这三个字段没有 `Option` 包着，「0」在这里只能是「窗口里没有帧」，不是「量到了 0」。
+/// 这四个字段没有 `Option` 包着，「0」在这里只能是「窗口里没有帧」，不是「量到了 0」。
 fn format_stage_timing(timing: Timing) -> String {
     if timing.max_us == 0 {
         "--".to_owned()
@@ -104,7 +104,7 @@ fn format_upload_timing(timing: Option<Timing>) -> String {
 /// 的人得有地方看到它最终选了哪一档；压缩被自动关掉（协议出错后的兜底）时也只在这里看得到。
 pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: BitrateUnit) -> String {
     format!(
-        "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{}\n解码 {} · 发布 {} · 输入 {} · 上屏 {}",
+        "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{}\n解码 {} · 硬解 {} · 发布 {} · 输入 {} · 上屏 {}",
         format_bitrate(stats.rx_bps, unit),
         format_bitrate(stats.tx_bps, unit),
         stats.setup.quality,
@@ -115,6 +115,7 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
             "已关闭"
         },
         format_stage_timing(stats.timings.decode),
+        format_stage_timing(stats.timings.hardware_decode),
         format_stage_timing(stats.timings.publish),
         format_stage_timing(stats.timings.input),
         format_upload_timing(upload),
@@ -300,6 +301,9 @@ impl Live {
             compression: true,
             audio: settings.audio_playback,
             graphics_pipeline: settings.graphics_pipeline,
+            // 设置里还没有「硬解名额」这一项，先按 `SessionParams::default()` 的值给；
+            // 以后接上设置时只需要改这一处。
+            hardware_decode_limit: 8,
         };
         // 帧通道按主机复用，重连后拿到的还是同一条，这里只是确保本端订阅过。
         let receiver = self.engine.frames(&profile.id);
@@ -747,7 +751,7 @@ mod tests {
                 None,
                 BitrateUnit::Megabits
             ),
-            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启\n解码 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
         );
         assert_eq!(
             metrics_tooltip(
@@ -755,7 +759,7 @@ mod tests {
                 None,
                 BitrateUnit::Megabytes
             ),
-            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启\n解码 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 
@@ -771,7 +775,7 @@ mod tests {
         };
         assert_eq!(
             metrics_tooltip(&sample, None, BitrateUnit::Megabits),
-            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭\n解码 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 
@@ -1066,6 +1070,7 @@ mod tests {
             BitrateUnit::Megabits,
         );
         assert!(text.contains("解码 0.8ms"), "{text}");
+        assert!(text.contains("硬解 --"), "{text}");
         assert!(text.contains("发布 0.2ms"), "{text}");
         assert!(text.contains("输入 1.5ms"), "{text}");
         assert!(text.contains("上屏 0.4ms"), "{text}");

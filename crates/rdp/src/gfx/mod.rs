@@ -1,13 +1,49 @@
 //! 图形管线（MS-RDPEGFX）：客户端装配。
 //!
-//! 解码器在任务 2 接入；这里先给管线一个没有解码器的客户端——管线会自动把含 AVC 的能力集
-//! 过滤掉，服务端退回 ClearCodec / progressive。
+//! 解码器在独立的线程里跑（见 `decoder`），管线在有结果待取时由会话主循环定期取回。
+//! 任务 3 接入 Media Foundation 之前，后端故意起不来：管线于是不宣告任何 AVC 能力集，
+//! 服务端退回 ClearCodec / progressive，行为与没有解码器时一致。
 
+pub(crate) mod budget;
+pub(crate) mod decoder;
 pub(crate) mod handler;
 
+use std::sync::Arc;
+
 use ironrdp_egfx::client::GraphicsPipelineClient;
+use ironrdp_egfx::decode::DecoderFactory;
+
+use crate::stats::SharedTiming;
+
+use self::decoder::BackendFactory;
+
+/// 任务 3 之前的后端：起不来。
+fn backend_factory() -> BackendFactory {
+    Arc::new(|| Err("尚未接入 Media Foundation 硬解".to_owned()))
+}
 
 /// 这一路会话的图形管线客户端。
-pub(crate) fn client(host_id: &str) -> GraphicsPipelineClient {
-    GraphicsPipelineClient::new(Box::new(handler::GfxHandler::new(host_id)), None)
+///
+/// 共享解码器之外再挂一个工厂：服务端给每个表面各编一路码流时，各表面各拿一个解码器，
+/// 硬解名额按实例计。
+pub(crate) fn client(
+    host_id: &str,
+    timing: Arc<SharedTiming>,
+    limit: usize,
+) -> GraphicsPipelineClient {
+    let budget = budget::global();
+    let shared = decoder::spawn(backend_factory(), Arc::clone(&timing), &budget, limit);
+    let factory: DecoderFactory = Box::new(move || {
+        Some(Box::new(decoder::spawn(
+            backend_factory(),
+            Arc::clone(&timing),
+            &budget,
+            limit,
+        )))
+    });
+    GraphicsPipelineClient::new(
+        Box::new(handler::GfxHandler::new(host_id)),
+        Some(Box::new(shared)),
+    )
+    .with_h264_decoder_factory(factory)
 }

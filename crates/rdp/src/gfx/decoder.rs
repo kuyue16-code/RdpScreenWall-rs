@@ -1,0 +1,675 @@
+//! 异步 H.264 解码器：会话线程只投递码流，解码在专职线程里做。
+//!
+//! 管线对异步解码器的约定（`ironrdp_egfx::decode::H264Decoder` 的文档）：
+//!
+//! - 每次 `submit` 至多产出一个结果，**按提交顺序**；`submit` 返回 `Err` 的那次提交不产出结果。
+//! - `discard_pending` / `reset` 之后，之前那些提交不再产出任何结果。
+//! - `flush` 要求把解码器压着的帧吐出来。
+//!
+//! 因此这里用一条带「代」的指令通道：丢弃时把代号加一并清空已到的结果，工作线程里属于旧代的
+//! 结果一律不发。队列按提交顺序填槽，只有队头填满了才往后发——后提交的那一帧解得快，也不能
+//! 抢在还压着的前一帧前面。
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use ironrdp_egfx::decode::{
+    DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderResult, H264Decoder,
+};
+use tracing::{debug, warn};
+
+use crate::gfx::budget::{Budget, BudgetGuard};
+use crate::stats::SharedTiming;
+
+/// 等解码线程报告「初始化好了没有」的上限。
+///
+/// 管线在通道打开时同步问一次，等太久会把整条连接的建立拖住。
+pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 一帧解码出来的 RGBA 画面。
+#[derive(Debug)]
+pub(crate) struct RawFrame {
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+/// 一次提交的结果：出来了，还是解码器还压着它。
+///
+/// 任务 3 的后端接进来之前，只有测试里的假后端会造这两个变体。
+#[derive(Debug)]
+#[allow(dead_code)]
+pub(crate) enum Decoded {
+    Frame(RawFrame),
+    Withheld,
+}
+
+/// 解码线程里真正干活的那一半。整个后端只活在那条线程里，所以不必是 `Send`。
+pub(crate) trait Backend {
+    /// 解一帧码流。
+    fn decode(&mut self, data: &[u8]) -> Result<Decoded, String>;
+    /// 把压着的帧吐出来（管线等久了会要求）。
+    fn drain(&mut self) -> Vec<Result<RawFrame, String>>;
+    /// 码流结束了：丢掉内部状态，准备接下一条以关键帧开头的新码流。
+    fn reset(&mut self);
+}
+
+/// 每条码流各建一个后端；建不出来就是这一路没有硬解。
+pub(crate) type BackendFactory = Arc<dyn Fn() -> Result<Box<dyn Backend>, String> + Send + Sync>;
+
+/// 一条指令带着它投递时的代号：解码线程据此判断结果还算不算数。
+enum Cmd {
+    Submit { generation: u64, data: Vec<u8> },
+    Flush,
+    Reset,
+    Discard,
+    Shutdown,
+}
+
+/// 一次提交在队列里占的槽。
+struct Slot {
+    generation: u64,
+    result: Option<DecoderResult<DecodedPicture>>,
+}
+
+/// 解码线程报告「初始化结果」的地方。
+#[derive(Default)]
+struct ReadyState {
+    state: Mutex<Option<bool>>,
+    changed: Condvar,
+}
+
+impl ReadyState {
+    fn signal(&self, ready: bool) {
+        *self.lock() = Some(ready);
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let mut state = self.lock();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(ready) = *state {
+                return ready;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<bool>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// 交给管线的异步解码器。本结构只持有通道，因此满足 `H264Decoder: Send`。
+pub(crate) struct MfH264Decoder {
+    /// 解码线程不可用时为 `None`。
+    commands: Option<mpsc::Sender<Cmd>>,
+    results: mpsc::Receiver<DecoderResult<DecodedPicture>>,
+    generation: Arc<AtomicU64>,
+    ready: Arc<ReadyState>,
+    /// 已投递、还没取走结果的提交数。
+    pending: usize,
+    /// 这一路占着的硬解名额；解码器丢弃时归还。
+    budget: Option<BudgetGuard>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MfH264Decoder {
+    fn unavailable(
+        results: mpsc::Receiver<DecoderResult<DecodedPicture>>,
+        generation: Arc<AtomicU64>,
+        ready: Arc<ReadyState>,
+    ) -> Self {
+        Self {
+            commands: None,
+            results,
+            generation,
+            ready,
+            pending: 0,
+            budget: None,
+            thread: None,
+        }
+    }
+
+    fn send(&self, command: Cmd) {
+        if let Some(commands) = self.commands.as_ref()
+            && commands.send(command).is_err()
+        {
+            debug!("解码线程已退出，指令发不出去");
+        }
+    }
+
+    /// 管线放弃了这些提交：换一代、清掉已经到的结果。
+    fn drop_pending(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        while self.results.try_recv().is_ok() {}
+        self.pending = 0;
+    }
+}
+
+/// 起一条解码线程。名额用完、后端起不来、线程起不来，都得到一个「不可用」的解码器：
+/// 管线随后不宣告任何 AVC 能力集，服务端退回软件解码。
+pub(crate) fn spawn(
+    factory: BackendFactory,
+    timing: Arc<SharedTiming>,
+    budget: &Arc<Budget>,
+    limit: usize,
+) -> MfH264Decoder {
+    let ready = Arc::new(ReadyState::default());
+    let generation = Arc::new(AtomicU64::new(0));
+    let (result_tx, results) = mpsc::channel();
+
+    let Some(guard) = budget.try_acquire(limit) else {
+        warn!(
+            in_use = budget.in_use(),
+            limit, "硬解实例已达上限，这一路不宣告 AVC"
+        );
+        ready.signal(false);
+        return MfH264Decoder::unavailable(results, generation, ready);
+    };
+
+    let (commands, command_rx) = mpsc::channel();
+    let worker = {
+        let generation = Arc::clone(&generation);
+        let ready = Arc::clone(&ready);
+        std::thread::Builder::new()
+            .name("h264-decode".to_owned())
+            .spawn(move || run(factory, command_rx, result_tx, generation, ready, timing))
+    };
+
+    match worker {
+        Ok(thread) => MfH264Decoder {
+            commands: Some(commands),
+            results,
+            generation,
+            ready,
+            pending: 0,
+            budget: Some(guard),
+            thread: Some(thread),
+        },
+        Err(source) => {
+            warn!(error = %source, "解码线程起不来，这一路不宣告 AVC");
+            ready.signal(false);
+            MfH264Decoder::unavailable(results, generation, ready)
+        }
+    }
+}
+
+fn run(
+    factory: BackendFactory,
+    commands: Receiver<Cmd>,
+    results: Sender<DecoderResult<DecodedPicture>>,
+    generation: Arc<AtomicU64>,
+    ready: Arc<ReadyState>,
+    timing: Arc<SharedTiming>,
+) {
+    let mut backend = match factory() {
+        Ok(backend) => {
+            ready.signal(true);
+            backend
+        }
+        Err(reason) => {
+            warn!(%reason, "H.264 解码器初始化失败，这一路不宣告 AVC");
+            ready.signal(false);
+            return;
+        }
+    };
+
+    let mut queue: VecDeque<Slot> = VecDeque::new();
+    while let Ok(command) = commands.recv() {
+        match command {
+            Cmd::Submit {
+                generation: submitted,
+                data,
+            } => {
+                let started = Instant::now();
+                let outcome = backend.decode(&data);
+                timing.record(started.elapsed());
+                queue.push_back(Slot {
+                    generation: submitted,
+                    result: None,
+                });
+                // 结果只属于刚放进去的这一格：前面还压着的提交不能被后面的结果顶掉。
+                let slot = queue.back_mut().expect("刚放进去的槽");
+                match outcome {
+                    Ok(Decoded::Frame(frame)) => slot.result = Some(Ok(frame_to_picture(frame))),
+                    Ok(Decoded::Withheld) => {}
+                    Err(reason) => slot.result = Some(Err(DecoderError::msg(reason))),
+                }
+            }
+            Cmd::Flush => {
+                let started = Instant::now();
+                let drained = backend.drain();
+                timing.record(started.elapsed());
+                for outcome in drained {
+                    if !has_empty_slot(&queue) {
+                        break;
+                    }
+                    fill(
+                        &mut queue,
+                        outcome.map(frame_to_picture).map_err(DecoderError::msg),
+                    );
+                }
+            }
+            Cmd::Reset => {
+                queue.clear();
+                backend.reset();
+            }
+            Cmd::Discard => queue.clear(),
+            Cmd::Shutdown => break,
+        }
+
+        // 只有队头填满了才发；接收端已经收摊（解码器被丢弃）时线程跟着结束。
+        while let Some(slot) = queue.front() {
+            if slot.generation != generation.load(Ordering::SeqCst) {
+                // 属于已经作废的一代：管线不会再取它，发出去只会被算到后面的提交头上。
+                queue.pop_front();
+                continue;
+            }
+            if slot.result.is_none() {
+                break;
+            }
+            let slot = queue.pop_front().expect("队头刚检查过存在");
+            let result = slot.result.expect("刚检查过有结果");
+            if results.send(result).is_err() {
+                debug!("解码结果没人取了，解码线程结束");
+                return;
+            }
+        }
+    }
+    debug!("解码线程结束");
+}
+
+fn frame_to_picture(frame: RawFrame) -> DecodedPicture {
+    DecodedPicture::Rgba(DecodedFrame::new(frame.rgba, frame.width, frame.height))
+}
+
+fn has_empty_slot(queue: &VecDeque<Slot>) -> bool {
+    queue.iter().any(|slot| slot.result.is_none())
+}
+
+/// 把结果填进最早的空槽：flush 吐出来的帧按提交顺序对应那些还空着的格。
+fn fill(queue: &mut VecDeque<Slot>, result: DecoderResult<DecodedPicture>) {
+    if let Some(slot) = queue.iter_mut().find(|slot| slot.result.is_none()) {
+        slot.result = Some(result);
+    }
+}
+
+impl H264Decoder for MfH264Decoder {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        self.submit(data)?;
+        // 每一条分支都有结局：等不到结果就是同步解码超时，不重试。
+        match self.results.recv_timeout(READY_TIMEOUT) {
+            Ok(Ok(DecodedPicture::Rgba(frame))) => {
+                self.pending = self.pending.saturating_sub(1);
+                Ok(frame)
+            }
+            Ok(Ok(other)) => {
+                self.pending = self.pending.saturating_sub(1);
+                Err(DecoderError::msg(format!("只应产出 RGBA：{other:?}")))
+            }
+            Ok(Err(source)) => {
+                self.pending = self.pending.saturating_sub(1);
+                Err(source)
+            }
+            Err(_) => Err(DecoderError::msg("同步解码等不到结果")),
+        }
+    }
+
+    fn submit(&mut self, data: &[u8]) -> DecoderResult<DecodeStatus> {
+        let Some(commands) = self.commands.as_ref() else {
+            return Err(DecoderError::msg("解码器不可用"));
+        };
+        let generation = self.generation.load(Ordering::SeqCst);
+        commands
+            .send(Cmd::Submit {
+                generation,
+                data: data.to_vec(),
+            })
+            .map_err(|_| DecoderError::msg("解码线程已退出"))?;
+        self.pending += 1;
+        Ok(DecodeStatus::Pending)
+    }
+
+    fn poll_decoded(&mut self) -> Option<DecoderResult<DecodedPicture>> {
+        if self.pending == 0 {
+            return None;
+        }
+        match self.results.try_recv() {
+            Ok(result) => {
+                self.pending -= 1;
+                Some(result)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                // 解码线程没了：每一次还在等的提交都要有结局，否则管线会一直等这一帧。
+                self.pending -= 1;
+                Some(Err(DecoderError::msg("解码线程已退出")))
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        self.send(Cmd::Flush);
+    }
+
+    fn reset(&mut self) {
+        self.drop_pending();
+        self.send(Cmd::Reset);
+    }
+
+    fn discard_pending(&mut self) {
+        self.drop_pending();
+        self.send(Cmd::Discard);
+    }
+
+    fn wait_until_ready(&mut self) -> bool {
+        if self.commands.is_none() {
+            return false;
+        }
+        if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            return false;
+        }
+        let ready = self.ready.wait(READY_TIMEOUT);
+        debug!(
+            ready,
+            holds_budget = self.budget.is_some(),
+            "解码器就绪查询"
+        );
+        ready
+    }
+}
+
+impl Drop for MfH264Decoder {
+    fn drop(&mut self) {
+        if let Some(commands) = self.commands.take() {
+            let _ = commands.send(Cmd::Shutdown);
+        }
+        // 不等解码线程：它最坏卡在一帧硬解上，会话收尾不该被它拖住。通道两端都丢了，
+        // 线程下一次发结果就会自己收摊。
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx::budget::Budget;
+    use crate::stats::Timing;
+    use std::sync::mpsc as std_mpsc;
+
+    /// 名额给足：这些测试只关心通道与生命周期，不关心预算。
+    const PLENTY: usize = 8;
+
+    /// 把码流的前 4 个字节原样写进画面的第一个像素，测试据此认结果是哪一次提交的。
+    fn marker_frame(width: u32, height: u32, data: &[u8]) -> RawFrame {
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        rgba[..4].copy_from_slice(&data[..4]);
+        RawFrame {
+            rgba,
+            width,
+            height,
+        }
+    }
+
+    /// 立刻出结果的后端。
+    struct Solid;
+
+    impl Backend for Solid {
+        fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
+            Ok(Decoded::Frame(marker_frame(16, 16, data)))
+        }
+
+        fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
+            Vec::new()
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    fn solid() -> BackendFactory {
+        Arc::new(|| Ok(Box::new(Solid) as Box<dyn Backend>))
+    }
+
+    /// 前两帧先压着不出结果，之后每帧立刻出；`drain` 把压着的两帧吐出来。
+    struct Withholding {
+        held: Vec<RawFrame>,
+    }
+
+    impl Backend for Withholding {
+        fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
+            let frame = marker_frame(16, 16, data);
+            if self.held.len() < 2 {
+                self.held.push(frame);
+                return Ok(Decoded::Withheld);
+            }
+            Ok(Decoded::Frame(frame))
+        }
+
+        fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
+            std::mem::take(&mut self.held).into_iter().map(Ok).collect()
+        }
+
+        fn reset(&mut self) {
+            self.held.clear();
+        }
+    }
+
+    fn withholding() -> BackendFactory {
+        Arc::new(|| Ok(Box::new(Withholding { held: Vec::new() }) as Box<dyn Backend>))
+    }
+
+    /// 出一帧之前先等一道闸门，测试用来把「还没出结果」变成确定的事。
+    struct Gated {
+        gate: std_mpsc::Receiver<()>,
+    }
+
+    impl Backend for Gated {
+        fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
+            let _ = self.gate.recv();
+            Ok(Decoded::Frame(marker_frame(16, 16, data)))
+        }
+
+        fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
+            Vec::new()
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    fn ready(decoder: &mut MfH264Decoder) {
+        assert!(decoder.wait_until_ready(), "后端应该起得来");
+    }
+
+    fn marker(picture: &DecodedPicture) -> [u8; 4] {
+        match picture {
+            DecodedPicture::Rgba(frame) => frame.data()[..4].try_into().expect("四个字节"),
+            other => panic!("只应产出 RGBA：{other:?}"),
+        }
+    }
+
+    fn poll_until(decoder: &mut MfH264Decoder) -> DecodedPicture {
+        for _ in 0..2_000 {
+            if let Some(result) = decoder.poll_decoded() {
+                return result.expect("这一帧应该解得出来");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("等了 2 秒还没有结果");
+    }
+
+    #[test]
+    fn results_come_back_in_submission_order() {
+        let mut decoder = spawn(
+            solid(),
+            Arc::new(SharedTiming::default()),
+            &Budget::new(),
+            PLENTY,
+        );
+        ready(&mut decoder);
+
+        for tag in [1u8, 2, 3] {
+            assert!(matches!(
+                decoder.submit(&[tag, 0, 0, 0]).expect("投递"),
+                DecodeStatus::Pending
+            ));
+        }
+
+        let first = marker(&poll_until(&mut decoder));
+        let second = marker(&poll_until(&mut decoder));
+        let third = marker(&poll_until(&mut decoder));
+        assert_eq!(first, [1, 0, 0, 0]);
+        assert_eq!(second, [2, 0, 0, 0]);
+        assert_eq!(third, [3, 0, 0, 0]);
+        assert!(decoder.poll_decoded().is_none(), "三次提交只出三个结果");
+    }
+
+    #[test]
+    fn nothing_to_poll_before_any_submission() {
+        let mut decoder = spawn(
+            solid(),
+            Arc::new(SharedTiming::default()),
+            &Budget::new(),
+            PLENTY,
+        );
+        ready(&mut decoder);
+        assert!(decoder.poll_decoded().is_none());
+    }
+
+    #[test]
+    fn discarding_drops_the_results_of_earlier_submissions() {
+        let (gate_tx, gate_rx) = std_mpsc::channel();
+        // `Receiver` 没有 `try_clone`：闸门只有一份，锁里交给第一条码流的后端。
+        let gate = Mutex::new(Some(gate_rx));
+        let factory: BackendFactory = Arc::new(move || {
+            Ok(Box::new(Gated {
+                gate: gate.lock().expect("闸门").take().expect("闸门只取一次"),
+            }) as Box<dyn Backend>)
+        });
+        let mut decoder = spawn(
+            factory,
+            Arc::new(SharedTiming::default()),
+            &Budget::new(),
+            PLENTY,
+        );
+        ready(&mut decoder);
+
+        decoder.submit(&[1, 0, 0, 0]).expect("投递");
+        decoder.discard_pending();
+        // 旧的那一帧现在才解完：它的结果必须被丢掉，不能算到后面这次提交头上。
+        gate_tx.send(()).expect("开闸");
+
+        decoder.submit(&[2, 0, 0, 0]).expect("投递");
+        gate_tx.send(()).expect("开闸");
+
+        assert_eq!(marker(&poll_until(&mut decoder)), [2, 0, 0, 0]);
+        assert!(decoder.poll_decoded().is_none(), "旧的那一帧不该再有结果");
+    }
+
+    #[test]
+    fn a_reset_starts_over_with_nothing_pending() {
+        let mut decoder = spawn(
+            solid(),
+            Arc::new(SharedTiming::default()),
+            &Budget::new(),
+            PLENTY,
+        );
+        ready(&mut decoder);
+
+        decoder.submit(&[1, 0, 0, 0]).expect("投递");
+        decoder.reset();
+        assert!(decoder.poll_decoded().is_none(), "重置后没有待取的结果");
+
+        decoder.submit(&[2, 0, 0, 0]).expect("投递");
+        assert_eq!(marker(&poll_until(&mut decoder)), [2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_later_submission_waits_behind_a_withheld_one() {
+        let mut decoder = spawn(
+            withholding(),
+            Arc::new(SharedTiming::default()),
+            &Budget::new(),
+            PLENTY,
+        );
+        ready(&mut decoder);
+
+        for tag in [1u8, 2, 3] {
+            decoder.submit(&[tag, 0, 0, 0]).expect("投递");
+        }
+        // 第三帧已经解出来了，但前两帧还压着：结果必须按提交顺序出。
+        assert!(decoder.poll_decoded().is_none(), "队头还没出结果");
+
+        decoder.flush();
+        assert_eq!(marker(&poll_until(&mut decoder)), [1, 0, 0, 0]);
+        assert_eq!(marker(&poll_until(&mut decoder)), [2, 0, 0, 0]);
+        assert_eq!(marker(&poll_until(&mut decoder)), [3, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_backend_that_cannot_start_is_never_ready() {
+        let factory: BackendFactory = Arc::new(|| Err("没有硬件解码器".to_owned()));
+        let mut decoder = spawn(
+            factory,
+            Arc::new(SharedTiming::default()),
+            &Budget::new(),
+            PLENTY,
+        );
+        assert!(!decoder.wait_until_ready());
+        assert!(
+            decoder.submit(&[1, 0, 0, 0]).is_err(),
+            "不可用的解码器不接码流"
+        );
+    }
+
+    #[test]
+    fn a_decoder_over_the_budget_is_never_ready() {
+        let budget = Budget::new();
+        let _taken = budget.try_acquire(1).expect("占住名额");
+        let mut decoder = spawn(solid(), Arc::new(SharedTiming::default()), &budget, 1);
+        assert!(!decoder.wait_until_ready());
+    }
+
+    #[test]
+    fn decode_durations_reach_the_shared_timing() {
+        let timing = Arc::new(SharedTiming::default());
+        let factory: BackendFactory = Arc::new(|| Ok(Box::new(Slow) as Box<dyn Backend>));
+        let mut decoder = spawn(factory, Arc::clone(&timing), &Budget::new(), PLENTY);
+        ready(&mut decoder);
+
+        decoder.submit(&[1, 0, 0, 0]).expect("投递");
+        poll_until(&mut decoder);
+
+        let sample = timing.take();
+        assert!(sample.max_us >= 2_000, "后端睡了 2ms：{sample:?}");
+        assert_eq!(timing.take(), Timing::default(), "结算后要清空");
+    }
+
+    /// 故意慢一点的后端，让耗时不至于被整微秒截成 0。
+    struct Slow;
+
+    impl Backend for Slow {
+        fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
+            std::thread::sleep(Duration::from_millis(2));
+            Ok(Decoded::Frame(marker_frame(16, 16, data)))
+        }
+
+        fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
+            Vec::new()
+        }
+
+        fn reset(&mut self) {}
+    }
+}
