@@ -13,17 +13,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::runtime::Builder;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc};
 
 use crate::command::SessionCommand;
 use crate::error::{SessionError, describe};
-use crate::frame::Frame;
+use crate::frame::{FrameReceiver as SinkReceiver, FrameSink};
 use crate::input_worker::{self, InputEvent, Route, route};
 use crate::manager::{ConnectError, DisconnectOutcome, SessionManager};
 use crate::session::{self, Hooks, SessionParams, SessionStatus, StatusUpdate};
 use crate::stats::StatsUpdate;
 
-pub type FrameReceiver = watch::Receiver<Option<Arc<Frame>>>;
+pub type FrameReceiver = SinkReceiver;
 
 /// 「叫醒界面线程」的回调，见 [`Engine::with_wake`]。
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -74,7 +74,7 @@ struct Registry {
     waiting: HashMap<String, SessionParams>,
     /// 正在跑的会话：命令发送端。发送端被移除即代表这一路已经结束。
     running: HashMap<String, mpsc::Sender<SessionCommand>>,
-    frames: HashMap<String, watch::Sender<Option<Arc<Frame>>>>,
+    frames: HashMap<String, Arc<FrameSink>>,
 }
 
 /// 可以克隆的调度器：会话线程结束时靠它把连接位让给队列里的下一台。
@@ -113,7 +113,7 @@ impl Supervisor {
     fn start(&self, params: SessionParams) {
         let host_id = params.host_id.clone();
         let (command_tx, command_rx) = mpsc::channel(session::COMMAND_CHANNEL_CAPACITY);
-        let frames_tx = self.frame_sender(&host_id);
+        let frames_tx = self.frame_sink(&host_id);
         self.lock().running.insert(host_id.clone(), command_tx);
 
         let supervisor = self.clone();
@@ -158,11 +158,11 @@ impl Supervisor {
         self.pump();
     }
 
-    fn frame_sender(&self, host_id: &str) -> watch::Sender<Option<Arc<Frame>>> {
+    fn frame_sink(&self, host_id: &str) -> Arc<FrameSink> {
         self.lock()
             .frames
             .entry(host_id.to_owned())
-            .or_insert_with(|| watch::channel(None).0)
+            .or_insert_with(FrameSink::new)
             .clone()
     }
 
@@ -291,7 +291,7 @@ impl Engine {
 
     /// 取这一路主机的帧通道。通道按主机复用，重连后界面拿到的还是同一条。
     pub fn frames(&self, host_id: &str) -> FrameReceiver {
-        self.supervisor.frame_sender(host_id).subscribe()
+        self.supervisor.frame_sink(host_id).subscribe()
     }
 
     /// 这一路是否已有会话线程在跑。

@@ -2,8 +2,8 @@
 //!
 //! 本模块的 future 不是 `Send`（ironrdp-async 0.10 的连接序列带着 `&dyn PduHint` 跨 await），
 //! 所以由 `engine` 放在专用线程里跑，而不是 spawn 到共享运行时。循环内部仍然用 `tokio::select!`
-//! 让「服务端来包」与「UI 指令」平等竞争：鼠标动一下就得立刻发出去，不能排在一次读后面。帧走
-//! `watch` 通道，界面跟不上时自动丢中间帧，只保留最新一张。
+//! 让「服务端来包」与「UI 指令」平等竞争：鼠标动一下就得立刻发出去，不能排在一次读后面。帧以
+//! 快照的形式放进 `frame::FrameSink`：界面跟不上时两块区域并成一块重新生成，只保留最新一张。
 //!
 //! 协议侧的参考实现是 ironrdp 自带的 ironrdp-client；这里按屏幕墙的需要做了取舍：指令在下发前
 //! 先合并鼠标移动、断开时直接结束任务而不是等 ShutdownDenied。
@@ -52,7 +52,7 @@ use ironrdp_session::{
 use ironrdp_tokio::{TokioFramed, single_sequence_step_read, split_tokio_framed};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::interval;
 use tracing::{debug, warn};
 
@@ -61,7 +61,7 @@ use crate::command::SessionCommand;
 use crate::display;
 use crate::engine::Wake;
 use crate::error::{self, FailureDetail, SessionError};
-use crate::frame::{self, Dirty, Frame, FrameBuffer};
+use crate::frame::{self, Dirty, FrameBuffer, FrameSink};
 use crate::pacing::{Due, Refresh};
 use crate::quality::{PictureProfile, QualityChoice, QualityLevel};
 use crate::stats::{self, LinkSetup, Sampler, SharedTiming, StatsUpdate};
@@ -194,7 +194,7 @@ impl Hooks {
 pub(crate) async fn run(
     params: SessionParams,
     commands: mpsc::Receiver<SessionCommand>,
-    frames: watch::Sender<Option<Arc<Frame>>>,
+    frames: Arc<FrameSink>,
     status: broadcast::Sender<StatusUpdate>,
     stats: broadcast::Sender<StatsUpdate>,
     hooks: Hooks,
@@ -252,7 +252,7 @@ fn should_retry_without_compression(params: &SessionParams, outcome: &SessionSta
 async fn attempt(
     params: &SessionParams,
     commands: &mut mpsc::Receiver<SessionCommand>,
-    frames: &watch::Sender<Option<Arc<Frame>>>,
+    frames: &Arc<FrameSink>,
     status: &broadcast::Sender<StatusUpdate>,
     stats: &broadcast::Sender<StatsUpdate>,
     hooks: &Hooks,
@@ -636,7 +636,7 @@ impl FrameFlow {
 fn publish_frame(
     buffer: &mut FrameBuffer,
     image: &DecodedImage,
-    frames: &watch::Sender<Option<Arc<Frame>>>,
+    frames: &Arc<FrameSink>,
     sampler: &mut Sampler,
     hooks: &Hooks,
     now: Instant,
@@ -650,15 +650,15 @@ fn publish_frame(
 fn publish_frame_inner(
     buffer: &mut FrameBuffer,
     image: &DecodedImage,
-    frames: &watch::Sender<Option<Arc<Frame>>>,
+    frames: &Arc<FrameSink>,
     sampler: &mut Sampler,
     hooks: &Hooks,
     now: Instant,
 ) -> bool {
     match buffer.publish(image.width(), image.height(), image.data(), now) {
-        Ok(Some(frame)) => {
+        Ok(Some(region)) => {
+            frames.publish(buffer.picture(), region);
             sampler.count_frame();
-            let _ = frames.send(Some(frame));
             hooks.wake();
             true
         }
@@ -703,7 +703,7 @@ async fn active_session(
     queue: WriteQueue,
     input_timing: Arc<SharedTiming>,
     commands: &mut mpsc::Receiver<SessionCommand>,
-    frames: &watch::Sender<Option<Arc<Frame>>>,
+    frames: &Arc<FrameSink>,
     status: &broadcast::Sender<StatusUpdate>,
     clipboard: &mut Option<clipboard::SessionClipboard>,
     mut sampler: Sampler,
@@ -971,7 +971,10 @@ async fn active_session(
                                         Instant::now(),
                                     );
                                     // 立刻把垫底图交给界面：别等下一次真实更新才建纹理。
-                                    let _ = frames.send(Some(buffer.shared_frame()));
+                                    frames.publish(
+                                        buffer.picture(),
+                                        frame::Region::full(u32::from(width), u32::from(height)),
+                                    );
                                     hooks.wake();
                                 }
                             }

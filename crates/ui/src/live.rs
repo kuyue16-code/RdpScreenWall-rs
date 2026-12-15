@@ -7,8 +7,8 @@
 //! 反方向也有一次叫醒：会话线程每发布一帧就通过引擎里登记的回调请求重绘（见 [`Live::new`]）。
 //! 没有它，远端静止一会儿之后的第一下变化要等到下一次定时重绘才上屏。
 //!
-//! 纹理只重传变化的那一块：会话侧的帧缓冲记着每一帧改写了画面上哪块区域（见
-//! `rdp_wall_rdp::frame`），这里按它抄出像素、只上传那一块。
+//! 纹理只重传变化的那一块：会话侧每次发布都按「这一帧改了画面上哪块区域」打包出一份快照（见
+//! `rdp_wall_rdp::frame`），这里直接拿快照上传，不再回读会话线程的整帧缓冲。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use rdp_wall_core::model::{AppSettings, PictureQuality, RdpProfile, RefreshRate}
 use rdp_wall_rdp::StatusReceiver;
 use rdp_wall_rdp::command::SessionCommand;
 use rdp_wall_rdp::engine::{Engine, FrameReceiver, StatsReceiver};
-use rdp_wall_rdp::frame::Frame;
+use rdp_wall_rdp::frame::Upload;
 use rdp_wall_rdp::manager::{ConnectError, DisconnectOutcome};
 use rdp_wall_rdp::pacing::Refresh;
 use rdp_wall_rdp::quality::{QualityChoice, QualityLevel};
@@ -223,8 +223,6 @@ pub struct Live {
     stats_of: HashMap<String, SessionStats>,
     receivers: HashMap<String, FrameReceiver>,
     pictures: HashMap<String, Picture>,
-    /// 抄变化区域用的临时缓冲，每帧复用，不为每一块区域重新申请内存。
-    scratch: Vec<u8>,
     /// 动态分辨率的节流状态：已经请求过的尺寸不再重复发。
     resizes: HashMap<String, ResizeWatch>,
 }
@@ -245,7 +243,6 @@ impl Live {
             stats_of: HashMap::new(),
             receivers: HashMap::new(),
             pictures: HashMap::new(),
-            scratch: Vec::new(),
             resizes: HashMap::new(),
         }
     }
@@ -385,14 +382,19 @@ impl Live {
 
         let mut painted = false;
         for (host_id, receiver) in self.receivers.iter_mut() {
-            if !receiver.has_changed().unwrap_or(false) {
-                continue;
-            }
-            let borrowed = receiver.borrow_and_update();
-            let Some(frame) = borrowed.as_ref() else {
+            let Some(snapshot) = receiver.take() else {
                 continue;
             };
-            if upload(&mut self.pictures, &mut self.scratch, ctx, host_id, frame) {
+            let resolution = [usize::from(snapshot.width), usize::from(snapshot.height)];
+            let rebuilt = self.pictures.get(host_id).is_none_or(|existing| {
+                existing.epoch != snapshot.epoch || existing.texture.resolution() != resolution
+            });
+            if rebuilt && !snapshot.is_full() {
+                // 换代或换尺寸却只拿到一块：先请会话线程发整幅，这一帧不画。
+                receiver.request_full();
+                continue;
+            }
+            if upload(&mut self.pictures, ctx, host_id, &snapshot) {
                 painted = true;
             }
         }
@@ -406,74 +408,52 @@ impl Live {
     }
 }
 
-/// 把一帧搬到纹理上，返回画面是否真的更新了。
+/// 把一块快照搬到纹理上，返回画面是否真的更新了。
 ///
-/// 帧缓冲由会话线程改写，这里拿到的锁只持有到把要上传的像素抄出来为止——抄完就放开，会话
-/// 线程不会为了等界面而停住。远程画面是不透明的 RGBA32，按「未预乘」解释。
+/// 快照自带紧凑打包的像素，界面不再回读会话线程的整帧缓冲，也就没有锁可等。
+/// 远程画面是不透明的 RGBA32，按「未预乘」解释。
 fn upload(
     pictures: &mut HashMap<String, Picture>,
-    scratch: &mut Vec<u8>,
     ctx: &egui::Context,
     host_id: &str,
-    frame: &Arc<Frame>,
+    upload: &Upload,
 ) -> bool {
-    let picture = frame.picture();
-    if picture.seq() == 0 {
-        // 还没有收到画面。
-        return false;
-    }
-    let (width, height) = picture.size();
-    let seq = picture.seq();
-    let epoch = picture.epoch();
-    let resolution = [usize::from(width), usize::from(height)];
+    let resolution = [usize::from(upload.width), usize::from(upload.height)];
     let linear = egui::TextureOptions::LINEAR;
 
     match pictures.get_mut(host_id) {
         // 纹理上已经是这一帧。
-        Some(existing) if existing.epoch == epoch && existing.seq == seq => false,
-        // 同一次激活、尺寸没变：只重传从纹理上那一帧之后变过的区域。
+        Some(existing) if existing.epoch == upload.epoch && existing.seq == upload.seq => false,
+        // 同一次激活、尺寸没变：只上传快照盖住的那一块。
         Some(existing)
-            if existing.epoch == epoch && existing.texture.resolution() == resolution =>
+            if existing.epoch == upload.epoch && existing.texture.resolution() == resolution =>
         {
-            let Some(region) = picture.changes_since(existing.seq) else {
-                return false;
-            };
-            existing.seq = seq;
-            if region.is_full(u32::from(width), u32::from(height)) {
-                let pixels = picture.pixels().to_vec();
-                drop(picture);
-                existing.texture.set(
-                    egui::ColorImage::from_rgba_unmultiplied(resolution, &pixels),
-                    linear,
-                );
-            } else {
-                let (region_width, region_height) = picture.copy_region_to(region, scratch);
-                drop(picture);
-                existing.texture.set_partial(
-                    [region.left as usize, region.top as usize],
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [region_width as usize, region_height as usize],
-                        scratch,
-                    ),
-                    linear,
-                );
-            }
+            existing.seq = upload.seq;
+            existing.texture.set_partial(
+                [upload.region.left as usize, upload.region.top as usize],
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [
+                        upload.region.width() as usize,
+                        upload.region.height() as usize,
+                    ],
+                    &upload.pixels,
+                ),
+                linear,
+            );
             true
         }
         // 第一帧、远端改了分辨率，或重新激活换了代：整幅上传成一张新纹理。
         _ => {
-            let pixels = picture.pixels().to_vec();
-            drop(picture);
             let texture = ctx.load_texture(
                 format!("rdp-{host_id}"),
-                egui::ColorImage::from_rgba_unmultiplied(resolution, &pixels),
+                egui::ColorImage::from_rgba_unmultiplied(resolution, &upload.pixels),
                 linear,
             );
             pictures.insert(
                 host_id.to_owned(),
                 Picture {
-                    seq,
-                    epoch,
+                    seq: upload.seq,
+                    epoch: upload.epoch,
                     texture,
                 },
             );
@@ -499,7 +479,7 @@ mod tests {
     use rdp_wall_core::model::{PictureQuality, RefreshRate};
     use rdp_wall_rdp::SessionStatus;
     use rdp_wall_rdp::error::{SessionError, describe};
-    use rdp_wall_rdp::frame::{Frame, FrameBuffer, Region};
+    use rdp_wall_rdp::frame::{FrameBuffer, FrameSink, Region, Upload};
     use rdp_wall_rdp::pacing::Refresh;
     use rdp_wall_rdp::quality::{QualityChoice, QualityLevel};
     use rdp_wall_rdp::stats::LinkSetup;
@@ -820,14 +800,25 @@ mod tests {
         out
     }
 
-    /// 会话线程发一帧：记下变化区域并发布。
-    fn send(buffer: &mut FrameBuffer, image: &[u8], region: Region) -> Arc<Frame> {
+    /// 会话线程发一帧：记下变化区域、同步进缓冲、生成快照。
+    fn send(
+        buffer: &mut FrameBuffer,
+        sink: &FrameSink,
+        image: &[u8],
+        region: Region,
+    ) -> Arc<Upload> {
         let (width, height) = (buffer.width(), buffer.height());
         buffer.note_dirty(region);
-        buffer
+        let region = buffer
             .publish(width, height, image, Instant::now())
             .expect("尺寸相符")
-            .expect("有变化就发帧")
+            .expect("有变化就发帧");
+        sink.publish(buffer.picture(), region)
+    }
+
+    /// 界面从槽里取走最新的一块快照。
+    fn take(sink: &FrameSink) -> Arc<Upload> {
+        sink.take().expect("槽里有快照")
     }
 
     /// 纹理管理器里积压的更新：每条是「整幅」（位置为 `None`）或「画面上某个位置起的一块」。
@@ -863,16 +854,14 @@ mod tests {
         let (width, height) = (8u16, 6u16);
         let mut image = solid(width, height, 0x10);
         let mut buffer = FrameBuffer::new(width, height);
+        let sink = FrameSink::new();
         let mut pictures = HashMap::new();
-        let mut scratch = Vec::new();
+        let full = Region::full(u32::from(width), u32::from(height));
 
         // 第一帧：整幅上传成一张新纹理。
-        let first = send(
-            &mut buffer,
-            &image,
-            Region::full(u32::from(width), u32::from(height)),
-        );
-        assert!(upload(&mut pictures, &mut scratch, &ctx, "host", &first));
+        let _ = send(&mut buffer, &sink, &image, full);
+        let first = take(&sink);
+        assert!(upload(&mut pictures, &ctx, "host", &first));
         let texture = pictures["host"].texture.clone();
         let updates = pending_updates(&ctx, &texture);
         assert_eq!(updates.len(), 1);
@@ -885,8 +874,10 @@ mod tests {
         // 第二帧只变了一块：只上传那一块，位置就是它在画面上的位置。
         let patch = Region::new(2, 1, 5, 3);
         paint(&mut image, width, patch, 0x99);
-        let second = send(&mut buffer, &image, patch);
-        assert!(upload(&mut pictures, &mut scratch, &ctx, "host", &second));
+        let _ = send(&mut buffer, &sink, &image, patch);
+        let second = take(&sink);
+        assert_eq!(second.region, patch);
+        assert!(upload(&mut pictures, &ctx, "host", &second));
         assert_eq!(
             pending_updates(&ctx, &texture),
             vec![(
@@ -895,15 +886,17 @@ mod tests {
             )]
         );
 
-        // 界面忙了一阵、跳过了两帧：这两帧变过的地方一起补上。
+        // 界面忙了一阵、跳过了两帧：两块变过的地方在会话侧并成一块，一起补上。
         let skipped_first = Region::new(0, 4, 2, 5);
         let skipped_second = Region::new(6, 0, 8, 1);
         paint(&mut image, width, skipped_first, 0x44);
-        let _ = send(&mut buffer, &image, skipped_first);
+        let _ = send(&mut buffer, &sink, &image, skipped_first);
         paint(&mut image, width, skipped_second, 0x55);
-        let latest = send(&mut buffer, &image, skipped_second);
-        assert!(upload(&mut pictures, &mut scratch, &ctx, "host", &latest));
+        let _ = send(&mut buffer, &sink, &image, skipped_second);
+        let latest = take(&sink);
         let both = skipped_first.union(skipped_second);
+        assert_eq!(latest.region, both, "界面跳过的两块要一起补上");
+        assert!(upload(&mut pictures, &ctx, "host", &latest));
         assert_eq!(
             pending_updates(&ctx, &texture),
             vec![(
@@ -912,20 +905,23 @@ mod tests {
             )]
         );
 
-        // 同一帧再看一次：没有新画面，什么都不上传。
-        assert!(!upload(&mut pictures, &mut scratch, &ctx, "host", &latest));
+        // 同一帧再看一次：槽里已经没有新快照，纹理上也是这一帧，什么都不上传。
+        assert!(sink.take().is_none(), "取走之后槽是空的");
+        assert!(!upload(&mut pictures, &ctx, "host", &latest));
         assert!(pending_updates(&ctx, &texture).is_empty());
 
         // 远端改了分辨率：旧纹理的尺寸对不上，整幅换成一张新纹理。
         let (wide, tall) = (10u16, 4u16);
         let resized = solid(wide, tall, 0x77);
         let mut resized_buffer = FrameBuffer::new(wide, tall);
-        let frame = send(
+        let _ = send(
             &mut resized_buffer,
+            &sink,
             &resized,
             Region::full(u32::from(wide), u32::from(tall)),
         );
-        assert!(upload(&mut pictures, &mut scratch, &ctx, "host", &frame));
+        let frame = take(&sink);
+        assert!(upload(&mut pictures, &ctx, "host", &frame));
         let new_texture = pictures["host"].texture.clone();
         assert_ne!(new_texture.id(), texture.id(), "换了一张新纹理");
         let updates = pending_updates(&ctx, &new_texture);
@@ -946,22 +942,24 @@ mod tests {
     fn a_new_epoch_rebuilds_the_texture_even_at_the_same_resolution() {
         let ctx = egui::Context::default();
         let (width, height) = (6u16, 4u16);
+        let sink = FrameSink::new();
         let mut pictures = HashMap::new();
-        let mut scratch = Vec::new();
+        let full = Region::full(u32::from(width), u32::from(height));
 
         let mut first_buffer = FrameBuffer::new(width, height);
         let image_a = solid(width, height, 0x21);
-        let full = Region::full(u32::from(width), u32::from(height));
-        let first = send(&mut first_buffer, &image_a, full);
-        assert!(upload(&mut pictures, &mut scratch, &ctx, "host", &first));
+        let _ = send(&mut first_buffer, &sink, &image_a, full);
+        let first = take(&sink);
+        assert!(upload(&mut pictures, &ctx, "host", &first));
         let texture = pictures["host"].texture.clone();
 
         // 模拟重新激活：新的帧缓冲，代际不同、帧号从 1 起，尺寸一样。
         let mut second_buffer = FrameBuffer::new(width, height);
         let image_b = solid(width, height, 0x42);
-        let second = send(&mut second_buffer, &image_b, full);
+        let _ = send(&mut second_buffer, &sink, &image_b, full);
+        let second = take(&sink);
         assert!(
-            upload(&mut pictures, &mut scratch, &ctx, "host", &second),
+            upload(&mut pictures, &ctx, "host", &second),
             "换代必须更新纹理"
         );
 

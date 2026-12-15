@@ -12,11 +12,10 @@
 use std::fs::File;
 use std::io::Write as _;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rdp_wall_rdp::command::SessionCommand;
-use rdp_wall_rdp::frame::Frame;
+use rdp_wall_rdp::frame::Upload;
 use rdp_wall_rdp::input::{PointerButton, PointerEvent};
 use rdp_wall_rdp::quality::{QualityChoice, QualityLevel};
 use rdp_wall_rdp::{Engine, FrameReceiver, SessionParams, SessionStatus, StatusReceiver};
@@ -119,30 +118,27 @@ fn main() -> anyhow::Result<()> {
         ..SessionParams::default()
     })?;
 
-    let mut latest = None;
+    let mut canvas = Canvas {
+        width: 0,
+        height: 0,
+        epoch: 0,
+        pixels: Vec::new(),
+    };
     let deadline = Instant::now() + Duration::from_secs(seconds);
     while Instant::now() < deadline {
         drain_statuses(&mut statuses);
-        if frames.has_changed().unwrap_or(false) {
-            latest = frames.borrow_and_update().clone();
+        if let Some(upload) = frames.take() {
+            canvas.apply(&upload);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    let first = latest
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("一帧都没收到，界面还没画出来"))?;
-    let (first_width, first_height) = {
-        let picture = first.picture();
-        println!(
-            "收到画面 {}×{}（帧号 {}，本帧变化区域 {:?}）",
-            picture.size().0,
-            picture.size().1,
-            picture.seq(),
-            picture.dirty()
-        );
-        picture.size()
-    };
+    if canvas.pixels.is_empty() {
+        anyhow::bail!("一帧都没收到，界面还没画出来");
+    }
+    let first_width = canvas.width;
+    let first_height = canvas.height;
+    println!("收到画面 {first_width}×{first_height}");
 
     // 点击：走一遍输入编码与 fast-path 发送，画面有反应就说明这条路通了。
     let center_x = first_width / 2;
@@ -169,7 +165,7 @@ fn main() -> anyhow::Result<()> {
     wait_more(
         &mut statuses,
         &mut frames,
-        &mut latest,
+        &mut canvas,
         Duration::from_secs(2),
     );
 
@@ -185,28 +181,30 @@ fn main() -> anyhow::Result<()> {
         wait_more(
             &mut statuses,
             &mut frames,
-            &mut latest,
+            &mut canvas,
             Duration::from_secs(4),
         );
     }
 
-    let frame = latest.ok_or_else(|| anyhow::anyhow!("没有可保存的画面"))?;
-    // 帧缓冲由会话线程改写：在锁内把整幅画面抄出来，然后立刻放开锁。
-    let (width, height, pixels) = {
-        let picture = frame.picture();
-        (
-            picture.size().0,
-            picture.size().1,
-            picture.pixels().to_vec(),
-        )
-    };
+    // 画布上可能只有零星的局部更新：请会话线程下一帧发整幅，落盘才是完整画面。
+    frames.request_full();
+    wait_more(
+        &mut statuses,
+        &mut frames,
+        &mut canvas,
+        Duration::from_secs(1),
+    );
+
     write_bmp(
         Path::new(&output),
-        u32::from(width),
-        u32::from(height),
-        &pixels,
+        u32::from(canvas.width),
+        u32::from(canvas.height),
+        &canvas.pixels,
     )?;
-    println!("已保存 {output}（最终画面 {width}×{height}）");
+    println!(
+        "已保存 {output}（最终画面 {}×{}）",
+        canvas.width, canvas.height
+    );
 
     engine.disconnect("probe");
     std::thread::sleep(Duration::from_millis(500));
@@ -214,18 +212,46 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 再等一会儿，只保留最新一帧（通道本身就是「最新值」语义，中间帧自动丢）。
+/// 界面侧的画布：把一块块快照贴上去，攒出整幅画面。
+struct Canvas {
+    width: u16,
+    height: u16,
+    epoch: u64,
+    pixels: Vec<u8>,
+}
+
+impl Canvas {
+    /// 把一块快照贴到画布上；换代或换尺寸时整幅重画。
+    fn apply(&mut self, upload: &Upload) {
+        if self.epoch != upload.epoch || (self.width, self.height) != (upload.width, upload.height)
+        {
+            self.epoch = upload.epoch;
+            self.width = upload.width;
+            self.height = upload.height;
+            self.pixels = vec![0; usize::from(upload.width) * usize::from(upload.height) * 4];
+        }
+        let stride = usize::from(self.width) * 4;
+        let row_bytes = upload.region.width() as usize * 4;
+        for (row, y) in (upload.region.top..upload.region.bottom).enumerate() {
+            let at = y as usize * stride + upload.region.left as usize * 4;
+            let from = row * row_bytes;
+            self.pixels[at..at + row_bytes].copy_from_slice(&upload.pixels[from..from + row_bytes]);
+        }
+    }
+}
+
+/// 再等一会儿，把新到的快照贴到画布上（界面没来得及取走的区域会被并进下一块）。
 fn wait_more(
     statuses: &mut StatusReceiver,
     frames: &mut FrameReceiver,
-    latest: &mut Option<Arc<Frame>>,
+    canvas: &mut Canvas,
     window: Duration,
 ) {
     let deadline = Instant::now() + window;
     while Instant::now() < deadline {
         drain_statuses(statuses);
-        if frames.has_changed().unwrap_or(false) {
-            *latest = frames.borrow_and_update().clone();
+        if let Some(upload) = frames.take() {
+            canvas.apply(&upload);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
