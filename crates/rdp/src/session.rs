@@ -920,6 +920,12 @@ async fn active_session(
                 ActiveStageOutput::GraphicsUpdate(_) => {}
                 ActiveStageOutput::DeactivateAll => {
                     debug!("收到 Deactivate All，执行重新激活");
+                    // 先让输入线程停手：接下来的重新激活是锁步握手，服务端在等我们的「确认激活」，
+                    // 这条连接上不该夹着输入帧。放在压着的帧确认之前发，输入线程的收尾帧（放开
+                    // 按住的键）也才排在激活响应前面。
+                    let _ = hooks.input_tx.send(crate::input_worker::InputEvent::Hold {
+                        host_id: params.host_id.clone(),
+                    });
                     // 压着的帧确认先发出去：接下来的重新激活期间，服务端在等我们的
                     // 「确认激活」，这条连接上不该夹着迟到的帧确认。
                     if !queue_acks(&writes, &mut flow.held_acks) {
@@ -937,6 +943,13 @@ async fn active_session(
                     .await
                     {
                         Ok((width, height, support)) => {
+                            // 握手结束，输入线程恢复编码发送。出错的那条路不必恢复：会话随即
+                            // 结束，由既有的 `Detach` 收尾。
+                            let _ = hooks
+                                .input_tx
+                                .send(crate::input_worker::InputEvent::Resume {
+                                    host_id: params.host_id.clone(),
+                                });
                             redraw = support;
                             let same_size = (width, height) == (buffer.width(), buffer.height());
                             // 换尺寸时先把旧画面留着：新缓冲是黑的，用它放大垫底。

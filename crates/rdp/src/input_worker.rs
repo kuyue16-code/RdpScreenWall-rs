@@ -3,13 +3,13 @@
 //! 会话线程解一包画面时主循环是同步阻塞的，输入排在它后面就等于白等。这里把输入摘出去：
 //! 编码只需要 ironrdp 的输入状态机，不读会话状态，所以可以放在另一条线程上。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use ironrdp_input::Database;
 use ironrdp_session::encode_fastpath_input;
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::{debug, trace, warn};
 
 use crate::command::{SessionCommand, coalesce};
 use crate::input::{apply_keyboard, apply_pointer};
@@ -18,7 +18,7 @@ use crate::writer::WriteHandle;
 /// 一次最多收多少条事件再处理，避免界面狂发时把这一批拖得太长。
 const BATCH_LIMIT: usize = 64;
 
-/// 引擎交给输入线程的三种事。
+/// 引擎交给输入线程的几种事。
 pub(crate) enum InputEvent {
     /// 界面发来的一条键鼠指令，附上它产生的那一刻。
     Command {
@@ -33,6 +33,10 @@ pub(crate) enum InputEvent {
     },
     /// 会话结束：丢掉这一路的状态。
     Detach { host_id: String },
+    /// 会话线程要进重新激活：握手期间这一路停手，别把输入帧夹进锁步序列。
+    Hold { host_id: String },
+    /// 重新激活完成：这一路恢复编码发送。
+    Resume { host_id: String },
 }
 
 /// 一条指令该去哪：键鼠走输入线程，其余留在会话线程（它们要借会话状态）。
@@ -57,6 +61,7 @@ pub(crate) fn spawn(
         .spawn(move || {
             let mut databases: HashMap<String, Database> = HashMap::new();
             let mut writers: HashMap<String, WriteHandle> = HashMap::new();
+            let mut held: HashSet<String> = HashSet::new();
             while let Some(first) = events.blocking_recv() {
                 let mut batch = vec![first];
                 while batch.len() < BATCH_LIMIT {
@@ -85,15 +90,28 @@ pub(crate) fn spawn(
                                 origin = origin.min(*at);
                                 index += 1;
                             }
-                            send_host(host_id, commands, origin, &mut databases, &writers);
+                            send_host(host_id, commands, origin, &mut databases, &writers, &held);
                         }
                         InputEvent::Attach { host_id, writer } => {
                             writers.insert(host_id.clone(), writer.clone());
+                            // 重连也是一次新的 Attach：状态机里记着的鼠标位置、还按着的键都属于上一条
+                            // 连接，留着的话重连后第一次移到相同坐标会被当成「原地不动」吞掉。
+                            databases.insert(host_id.clone(), Database::new());
+                            held.remove(host_id);
                             index += 1;
                         }
                         InputEvent::Detach { host_id } => {
                             writers.remove(host_id);
                             databases.remove(host_id);
+                            held.remove(host_id);
+                            index += 1;
+                        }
+                        InputEvent::Hold { host_id } => {
+                            hold_host(host_id, &mut databases, &writers, &mut held);
+                            index += 1;
+                        }
+                        InputEvent::Resume { host_id } => {
+                            held.remove(host_id);
                             index += 1;
                         }
                     }
@@ -108,8 +126,16 @@ fn send_host(
     origin: Instant,
     databases: &mut HashMap<String, Database>,
     writers: &HashMap<String, WriteHandle>,
+    held: &HashSet<String>,
 ) {
+    if held.contains(host_id) {
+        // 暂停期间一律丢弃：攒着等恢复就成了插进锁步握手的迟到帧。记 trace 是因为暂停那几秒里
+        // 鼠标还在动，debug 会刷屏。
+        trace!(host_id, "重新激活期间暂停输入，丢弃这一批指令");
+        return;
+    }
     let Some(writer) = writers.get(host_id) else {
+        debug!(host_id, "这一路还没有写入口，丢弃输入帧");
         return;
     };
     let database = databases.entry(host_id.to_owned()).or_default();
@@ -125,12 +151,48 @@ fn send_host(
         return;
     }
     match encode_fastpath_input(&events) {
-        Ok(frames) => {
-            for bytes in frames {
-                writer.send(bytes, Some(origin));
-            }
-        }
+        Ok(frames) => queue_frames(writer, host_id, frames, Some(origin)),
         Err(source) => warn!(host_id, error = %source, "输入编码失败"),
+    }
+}
+
+/// 这一路要进重新激活：先把按住的键鼠放开发出去，再停手。
+///
+/// 放开的那一帧必须现在发：暂停期间不攒帧，远端要是留着按住的键就一直收不到抬起。状态机本身留着
+/// 不清——恢复之后还要接着用它的鼠标位置。
+fn hold_host(
+    host_id: &str,
+    databases: &mut HashMap<String, Database>,
+    writers: &HashMap<String, WriteHandle>,
+    held: &mut HashSet<String>,
+) {
+    let Some(writer) = writers.get(host_id) else {
+        return;
+    };
+    let database = databases.entry(host_id.to_owned()).or_default();
+    let events = database.release_all().to_vec();
+    if !events.is_empty() {
+        match encode_fastpath_input(&events) {
+            Ok(frames) => queue_frames(writer, host_id, frames, None),
+            Err(source) => warn!(host_id, error = %source, "输入编码失败"),
+        }
+    }
+    held.insert(host_id.to_owned());
+}
+
+/// 把编码好的帧放进写队列。队列已经关掉（会话结束）时丢帧并记一条 debug：界面上 `Engine::send`
+/// 已经返回了 `true`，不记一笔的话这些帧消失得无声无息。
+fn queue_frames(
+    writer: &WriteHandle,
+    host_id: &str,
+    frames: Vec<Vec<u8>>,
+    origin: Option<Instant>,
+) {
+    for bytes in frames {
+        if !writer.send(bytes, origin) {
+            debug!(host_id, "会话已结束，丢弃输入帧");
+            return;
+        }
     }
 }
 
@@ -138,6 +200,9 @@ fn send_host(
 mod tests {
     use std::time::Instant;
 
+    use ironrdp_core::decode;
+    use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
+    use ironrdp_pdu::input::mouse::PointerFlags;
     use tokio::sync::mpsc;
 
     use super::*;
@@ -154,6 +219,21 @@ mod tests {
             }
         }
         frames
+    }
+
+    /// 把一帧输入解回事件列表：合并、状态机、编码三步全走完之后只剩这一层能证明事件没被吞掉。
+    fn events_of(frame: &[u8]) -> Vec<FastPathInputEvent> {
+        decode::<FastPathInput>(frame)
+            .expect("输入帧应能解出")
+            .input_events()
+            .to_vec()
+    }
+
+    fn mouse_flags(event: &FastPathInputEvent) -> PointerFlags {
+        match event {
+            FastPathInputEvent::MouseEvent(pdu) => pdu.flags,
+            other => panic!("应是鼠标事件：{other:?}"),
+        }
     }
 
     fn command(host_id: &str, command: SessionCommand) -> InputEvent {
@@ -219,8 +299,20 @@ mod tests {
         drop(tx);
 
         spawn(rx).expect("起输入线程").join().expect("输入线程");
-        // 一个 PDU 最多带 255 个事件，按下与抬起同帧发出；不被合并由 `command.rs` 的测试保证。
-        assert_eq!(drained(&mut rx_out).len(), 1, "按下与抬起同一帧发出");
+        // 一个 PDU 最多带 255 个事件，按下与抬起同帧发出。
+        let frames = drained(&mut rx_out);
+        assert_eq!(frames.len(), 1, "按下与抬起同一帧发出");
+        // 只数帧数的话「抬起被丢掉」也照样是一帧，所以要解出这一帧里的事件逐个认。
+        let flags: Vec<PointerFlags> = events_of(&frames[0]).iter().map(mouse_flags).collect();
+        assert_eq!(flags.len(), 2, "按下与抬起各一个事件");
+        assert!(
+            flags[0].contains(PointerFlags::DOWN | PointerFlags::LEFT_BUTTON),
+            "第一个事件是按下：{flags:?}"
+        );
+        assert!(
+            !flags[1].contains(PointerFlags::DOWN) && flags[1].contains(PointerFlags::LEFT_BUTTON),
+            "第二个事件是抬起：{flags:?}"
+        );
     }
 
     #[test]
@@ -244,12 +336,14 @@ mod tests {
 
     #[test]
     fn detach_drops_the_state_of_that_host() {
-        let queue = writer::channel();
+        let first = writer::channel();
+        let second = writer::channel();
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut rx_out = queue.receiver;
+        let mut rx_first = first.receiver;
+        let mut rx_second = second.receiver;
         tx.send(InputEvent::Attach {
             host_id: "a".to_owned(),
-            writer: queue.handle.clone(),
+            writer: first.handle.clone(),
         })
         .expect("入队");
         tx.send(command(
@@ -261,7 +355,12 @@ mod tests {
             host_id: "a".to_owned(),
         })
         .expect("入队");
-        // 同一位置再动一次：状态机记着上一次的位置，不会产生 PDU。
+        // 重连：新的一条写队列、重新 Attach。状态机若还记着上一次的位置，同一坐标这次不会产生帧。
+        tx.send(InputEvent::Attach {
+            host_id: "a".to_owned(),
+            writer: second.handle.clone(),
+        })
+        .expect("入队");
         tx.send(command(
             "a",
             SessionCommand::Pointer(PointerEvent::Moved { x: 5, y: 5 }),
@@ -270,7 +369,93 @@ mod tests {
         drop(tx);
 
         spawn(rx).expect("起输入线程").join().expect("输入线程");
-        assert_eq!(drained(&mut rx_out).len(), 1, "Detach 之后这一路不再发帧");
+        assert_eq!(
+            drained(&mut rx_first).len(),
+            1,
+            "Detach 之前那一帧在旧队列里"
+        );
+        assert_eq!(
+            drained(&mut rx_second).len(),
+            1,
+            "重新 Attach 之后同一坐标的移动要再产生一帧：状态机已重置"
+        );
+    }
+
+    #[test]
+    fn a_hold_releases_the_held_button_and_swallows_input_until_resume() {
+        let queue = writer::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut rx_out = queue.receiver;
+        tx.send(InputEvent::Attach {
+            host_id: "a".to_owned(),
+            writer: queue.handle.clone(),
+        })
+        .expect("入队");
+        tx.send(command(
+            "a",
+            SessionCommand::Pointer(PointerEvent::Button {
+                button: PointerButton::Left,
+                pressed: true,
+            }),
+        ))
+        .expect("入队");
+        tx.send(command(
+            "a",
+            SessionCommand::Pointer(PointerEvent::Moved { x: 7, y: 7 }),
+        ))
+        .expect("入队");
+        tx.send(InputEvent::Hold {
+            host_id: "a".to_owned(),
+        })
+        .expect("入队");
+        // 暂停期间的移动不能攒着：攒到恢复就成了插进锁步握手的迟到帧。
+        tx.send(command(
+            "a",
+            SessionCommand::Pointer(PointerEvent::Moved { x: 9, y: 9 }),
+        ))
+        .expect("入队");
+        tx.send(InputEvent::Resume {
+            host_id: "a".to_owned(),
+        })
+        .expect("入队");
+        tx.send(command(
+            "a",
+            SessionCommand::Pointer(PointerEvent::Moved { x: 11, y: 11 }),
+        ))
+        .expect("入队");
+        drop(tx);
+
+        spawn(rx).expect("起输入线程").join().expect("输入线程");
+        let frames = drained(&mut rx_out);
+        assert_eq!(
+            frames.len(),
+            3,
+            "按下与移动一帧、暂停时放开左键一帧、恢复后移动一帧；暂停期间的移动被丢弃"
+        );
+        let released: Vec<PointerFlags> = events_of(&frames[1]).iter().map(mouse_flags).collect();
+        assert_eq!(released.len(), 1, "只放开按住的左键：{released:?}");
+        assert!(
+            !released[0].contains(PointerFlags::DOWN)
+                && released[0].contains(PointerFlags::LEFT_BUTTON),
+            "暂停时要把按住的键放开，远端不能留着按下状态：{released:?}"
+        );
+    }
+
+    #[test]
+    fn hold_and_resume_for_a_host_without_a_writer_do_nothing() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(InputEvent::Hold {
+            host_id: "ghost".to_owned(),
+        })
+        .expect("入队");
+        tx.send(InputEvent::Resume {
+            host_id: "ghost".to_owned(),
+        })
+        .expect("入队");
+        drop(tx);
+
+        // 没有写入口就没有可发的帧、也没有状态机可停：不能 panic。
+        spawn(rx).expect("起输入线程").join().expect("输入线程");
     }
 
     #[test]
