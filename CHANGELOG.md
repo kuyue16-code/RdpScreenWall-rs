@@ -9,13 +9,15 @@
 
 ### 变更
 
-- **打开图形管线（MS-RDPEGFX）**：服务端改用显卡把画面编成 H.264，本机用 Windows Media
-  Foundation 硬解；解码挪到独立线程，会话主循环不再被解码阻塞。设置 → 画面与传输新增
+- **打开图形管线（MS-RDPEGFX）**：本机向服务端请求图形管线，按设计由服务端用显卡把画面编成
+  H.264、本机用 Windows Media Foundation 硬解（这是本轮让客户端请求并配好的行为，真机上是否
+  真的走通见「验证」）；解码挪到独立线程，会话主循环不再被解码阻塞。设置 → 画面与传输新增
   「图形管线（显卡编码与硬解）」开关，默认开，改动后重连才生效（配置键 `GraphicsPipeline`）。
 - **硬解实例有全局上限**（设置里可调，1–32，默认 8 路；配置键 `HardwareDecodeLimit`）：
-  超出的那一路不宣告 AVC，服务端退回 ClearCodec / progressive，功能不受影响。
+  超出的那一路不宣告 AVC，服务端退回 ClearCodec / progressive，按设计功能不受影响（真机未验证，
+  见「验证」）。
 - **硬解不可用时自动降级**：没有硬件解码器、初始化失败、超出上限时，这一路不宣告 AVC，
-  不影响连接。
+  预期不影响连接（真机未验证，见「验证」）。
 - **图形输出被重置（`ResetGraphics`）后帧缓冲降级成「未确认画满」**，避免周期性整帧同步刷出
   黑块。
 - **协议失败时自动关掉图形管线重连一次**（与线路压缩的回退并列，各最多一次）。
@@ -34,16 +36,25 @@
 ### 验证
 
 - `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
-  `cargo test --workspace`（371 项：core 44 / rdp 218 / ui 109；另有 5 项默认 ignored）全绿。
+  `cargo test --workspace`（371 项：core 44 / rdp 218 / ui 109；另有 5 项默认 ignored）全绿，
+  `cargo build --release --workspace` 通过；四条命令都在 `CARGO_TARGET_DIR=C:/build/rdp-wall`
+  下运行（仓库路径含中文时默认 target 目录会让 `libz-sys` 构建失败）。
 - `rdp` 里 ignored 的 5 项 = 原有的 3 项（打开本机播放设备 1 项、改写本机剪贴板 2 项）
   + 本轮新增的 2 项需要真实显卡的解码测试。
 - **未做真机验证**：本轮没有连接过任何远程主机。下面几项必须在合并前实测：
-  - 服务端是否真的下发 H.264：看日志里上游 IronRDP 打的 `Advertising EGFX capabilities`
-    （debug 级，带 avc420 / avc444 两位）与本工程处理器打的「图形管线能力集已确认」。
-  - 与一期基线对比四项分项指标，重点看 `decode` 与 `硬解`。
+  - 服务端是否真的下发 H.264：**桌面程序目前不输出任何 tracing 日志**（界面侧没有初始化
+    tracing 订阅器，`app.log` 是手工写的、不接 tracing），`crates/rdp` 里的 `debug!` / `info!`
+    ——包括「图形管线能力集已确认」——在桌面程序里都被丢掉。这条只能走探针示例：
+    `cargo run --release -p rdp_wall_rdp --example probe_connect -- --host <IP> -u <用户名> -p <密码>`
+    （它装了 debug 级 tracing 订阅器，`SessionParams::default()` 默认开图形管线，会真的走一遍
+    管线协商）。要看的行是上游 IronRDP 打的 `Advertising EGFX capabilities`（debug 级，带
+    avc420 / avc444 两位）与本工程处理器打的「图形管线能力集已确认」。
+  - 与一期基线对比分项指标：提示第二行共五格——解码 / 硬解 / 发布 / 输入 / 上屏；前四格是
+    一期就有的四项（解码即一期的 `decode`），`硬解` 是本轮新增。重点看 `解码` 与 `硬解`。
   - 动态分辨率切换、重新激活、长时间运行后有没有黑块或冻屏。
   - 8 路、12 路、16 路同屏时的硬解占用与降级行为。
-  - 关掉「图形管线」开关后行为与 0.14.0 一致。
+  - 关掉「图形管线」开关后行为与 0.14.0 一致：探针示例没有关掉管线的开关，这一项只能在
+    有这个设置的桌面程序里验证。
   - 硬解路数上限调到 1 时的降级与恢复。
   - 剪贴板、远程声音、批量连接没有回退。
   - 提示里的「图形管线已开启」只说明本机**请求**了管线，别把它当成服务端已同意的证据。
