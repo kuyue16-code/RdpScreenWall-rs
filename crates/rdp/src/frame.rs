@@ -171,6 +171,7 @@ impl Upload {
 /// 会话线程与界面线程之间的那一格：只放最新的一块快照。
 ///
 /// 界面没来得及取走的快照不会被丢掉：下一帧发布时把两块区域并成一块重新生成。
+/// 槽上的锁只保护「指针交换」：会话线程拷像素、界面线程取快照都在锁外，谁也不等谁。
 pub struct FrameSink {
     slot: Mutex<Option<Arc<Upload>>>,
     notify: watch::Sender<u64>,
@@ -191,16 +192,25 @@ impl FrameSink {
     ///
     /// 槽里还有界面没取走的旧快照时，把两块区域并成一块；换了代（重新激活）时旧的不算，
     /// 直接按新的画面来。界面要过整幅（`request_full`）时这一帧就是整幅。
+    ///
+    /// 锁只在两瞬间持有：读出上一块的区域、换上新的快照。拷像素在锁外做——合并或整幅时那是
+    /// 一次整帧拷贝（1080p RGBA 约 8 MB），界面线程不该在旁边等着。只有会话线程会发布，
+    /// 所以两次加锁之间不会有第二次发布；界面若恰好在这期间取走了上一块，我们存进去的这块
+    /// 只是多盖了一块它已经有的区域，不会丢数据。
     pub fn publish(&self, picture: &Picture, region: Region) -> Arc<Upload> {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         let (width, height) = (u32::from(picture.width), u32::from(picture.height));
-        let mut region = match slot.as_ref() {
-            Some(previous) if previous.epoch == picture.epoch => previous.region.union(region),
-            _ => region,
+        let region = {
+            let slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let merged = match slot.as_ref() {
+                Some(previous) if previous.epoch == picture.epoch => previous.region.union(region),
+                _ => region,
+            };
+            if self.full_requested.swap(false, Ordering::Relaxed) {
+                Region::full(width, height)
+            } else {
+                merged
+            }
         };
-        if self.full_requested.swap(false, Ordering::Relaxed) {
-            region = Region::full(width, height);
-        }
         let region = region
             .clip(width, height)
             .unwrap_or_else(|| Region::full(width, height));
@@ -212,7 +222,7 @@ impl FrameSink {
             region,
             pixels: picture.copy_region(region),
         });
-        *slot = Some(Arc::clone(&upload));
+        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&upload));
         let _ = self.notify.send(upload.seq);
         upload
     }
@@ -543,8 +553,66 @@ mod tests {
         }
     }
 
+    /// 从行距为 `width × 4` 的整幅画面里取出某块区域的像素，按行紧密排列。
+    fn region_of(image: &[u8], width: u16, region: Region) -> Vec<u8> {
+        let stride = usize::from(width) * 4;
+        let row_bytes = region.stride_bytes();
+        let mut out = Vec::new();
+        for y in region.top..region.bottom {
+            let at = y as usize * stride + region.left as usize * 4;
+            out.extend_from_slice(&image[at..at + row_bytes]);
+        }
+        out
+    }
+
+    /// 从一块紧凑打包的快照里取出其中某个子区域的像素。
+    fn packed_region(upload: &Upload, region: Region) -> Vec<u8> {
+        let row_bytes = region.stride_bytes();
+        let mut out = Vec::new();
+        for y in region.top..region.bottom {
+            let at = (y - upload.region.top) as usize * upload.region.stride_bytes()
+                + (region.left - upload.region.left) as usize * 4;
+            out.extend_from_slice(&upload.pixels[at..at + row_bytes]);
+        }
+        out
+    }
+
     fn tick(millis: u64) -> Instant {
         Instant::now() + Duration::from_millis(millis)
+    }
+
+    /// 把缓冲同步到「整幅都已是最新」的状态：先来一次整帧同步。
+    fn warmed(image: &[u8]) -> FrameBuffer {
+        let mut buf = FrameBuffer::new(W, H);
+        buf.note_dirty(FULL);
+        buf.publish(W, H, image, Instant::now())
+            .expect("第一帧")
+            .expect("有帧");
+        buf
+    }
+
+    /// 确定性伪随机数：测试里挑区域用。
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+
+        /// 画面内的一块随机区域（宽高至少 1）。
+        fn region(&mut self) -> Region {
+            let left = (self.next() % u64::from(W)) as u32;
+            let top = (self.next() % u64::from(H)) as u32;
+            let right =
+                (u64::from(left) + 1 + self.next() % u64::from(W) / 2).min(u64::from(W)) as u32;
+            let bottom =
+                (u64::from(top) + 1 + self.next() % u64::from(H) / 2).min(u64::from(H)) as u32;
+            Region::new(left, top, right, bottom)
+        }
     }
 
     /// 发布一次：记下变化区域，同步进缓冲，再生成快照放进槽位。
@@ -646,6 +714,16 @@ mod tests {
             first.union(second),
             "界面跳过的两块要一起补上"
         );
+        assert_eq!(
+            packed_region(&latest, first),
+            vec![0x44; first.width() as usize * first.height() as usize * 4],
+            "合并后的快照里第一块是它自己的像素"
+        );
+        assert_eq!(
+            packed_region(&latest, second),
+            vec![0x55; second.width() as usize * second.height() as usize * 4],
+            "合并后的快照里第二块是它自己的像素"
+        );
         let taken = sink.take().expect("槽里有快照");
         assert_eq!(taken.region, first.union(second));
         assert!(sink.take().is_none(), "取走之后槽是空的");
@@ -658,13 +736,22 @@ mod tests {
         let image = solid(W, H, 0x10);
         let _ = publish(&mut old, &sink, &image, FULL);
 
-        // 重新激活：新的缓冲、新的代际，界面还没取走旧快照。
+        // 重新激活：新的缓冲、新的代际。新缓冲的画面先同步好，但故意不往槽里放，
+        // 槽里留着的仍是界面没取走的旧代整幅快照。
         let mut new = FrameBuffer::new(W, H);
         let fresh = solid(W, H, 0x42);
-        let upload = publish(&mut new, &sink, &fresh, FULL);
+        new.note_dirty(FULL);
+        let _ = new
+            .publish(W, H, &fresh, tick(0))
+            .expect("尺寸相符")
+            .expect("有帧");
 
-        assert!(upload.is_full(), "换代的快照必须是整幅");
-        assert_ne!(upload.epoch, 0);
+        let small = Region::new(3, 3, 6, 6);
+        let upload = sink.publish(new.picture(), small);
+
+        assert_ne!(upload.epoch, old.picture().epoch(), "换代了");
+        assert_eq!(upload.region, small, "旧代的整幅快照不该被并进新代的这一块");
+        assert!(upload.pixels.iter().all(|&b| b == 0x42));
     }
 
     #[test]
@@ -712,5 +799,499 @@ mod tests {
             .expect_err("长度不符");
         assert!(matches!(error, FrameError::SizeMismatch { .. }));
         assert!(buf.has_pending(), "改动要留着，下一帧一并同步");
+    }
+
+    #[test]
+    fn later_frames_copy_only_what_changed() {
+        let mut image = solid(W, H, 0x11);
+        let mut buf = warmed(&image);
+
+        // 画面上两处变了，其中一处没有报告：没报告的那处不该被抄进缓冲。
+        let reported = Region::new(2, 3, 9, 7);
+        paint(&mut image, reported, 0x22);
+        paint(&mut image, Region::new(30, 20, 34, 23), 0x99);
+        buf.note_dirty(reported);
+        let region = buf
+            .publish(W, H, &image, tick(20))
+            .expect("第二帧")
+            .expect("有改动就该发帧");
+        let picture = buf.picture();
+
+        assert_eq!(picture.seq(), 2);
+        assert_eq!(region, reported);
+        assert_eq!(picture.dirty(), reported);
+        assert!(
+            region_of(picture.pixels(), W, reported)
+                .iter()
+                .all(|&b| b == 0x22)
+        );
+        assert!(
+            region_of(picture.pixels(), W, Region::new(30, 20, 34, 23))
+                .iter()
+                .all(|&b| b == 0x11),
+            "没报告的区域保持上一帧的内容"
+        );
+    }
+
+    #[test]
+    fn changes_noted_while_frames_are_skipped_catch_up_at_the_next_publish() {
+        let mut image = solid(W, H, 0);
+        let mut buf = warmed(&image);
+
+        // 两批改动都到了，但中间那一帧被刷新上限压掉了：下一帧要一次带上。
+        let first = Region::new(1, 1, 5, 5);
+        let second = Region::new(20, 10, 26, 14);
+        paint(&mut image, first, 0x44);
+        buf.note_dirty(first);
+        paint(&mut image, second, 0x55);
+        buf.note_dirty(second);
+        let region = buf
+            .publish(W, H, &image, tick(40))
+            .expect("第二帧")
+            .expect("有改动");
+        let picture = buf.picture();
+
+        assert_eq!(region, first.union(second));
+        assert_eq!(
+            region_of(picture.pixels(), W, first),
+            vec![0x44; first.width() as usize * first.height() as usize * 4]
+        );
+        assert_eq!(
+            region_of(picture.pixels(), W, second),
+            vec![0x55; second.width() as usize * second.height() as usize * 4]
+        );
+    }
+
+    #[test]
+    fn every_published_frame_equals_the_whole_picture() {
+        // 无论改动多零碎、中间跳过多少帧，同步进缓冲的画面都必须与整幅画面逐字节相同。
+        let mut rng = Rng(0x5EED);
+        let mut image = solid(W, H, 0);
+        let mut buf = warmed(&image);
+
+        let mut published = 1;
+        for step in 1..=600u64 {
+            let patch = rng.region();
+            paint(&mut image, patch, (step % 251) as u8);
+            buf.note_dirty(patch);
+
+            // 每三步压掉两帧，模拟刷新上限低于画面到达率。
+            if step % 3 != 0 {
+                continue;
+            }
+            buf.publish(W, H, &image, tick(step))
+                .expect("尺寸相符")
+                .expect("有改动");
+            published += 1;
+            assert_eq!(buf.picture().seq(), published);
+            assert_eq!(
+                buf.picture().pixels(),
+                image,
+                "第 {published} 帧应与整幅画面相同"
+            );
+        }
+        assert_eq!(published, 201);
+    }
+
+    #[test]
+    fn snapshots_never_lose_pixels_when_the_ui_skips_frames() {
+        // 随机发布若干次不同区域，界面有时取、有时不取：每取到一块快照，它的像素都必须等于
+        // 整幅画面里对应区域的内容——界面跳帧不会漏像素。
+        let mut rng = Rng(0xC0FFEE);
+        let sink = FrameSink::new();
+        let mut buf = FrameBuffer::new(W, H);
+        let mut image = solid(W, H, 0);
+        let _ = publish(&mut buf, &sink, &image, FULL);
+        assert!(sink.take().is_some(), "界面先取走第一块整幅");
+
+        let mut taken = 0;
+        for step in 1..=600u64 {
+            let patch = rng.region();
+            paint(&mut image, patch, (step % 251) as u8 + 1);
+            buf.note_dirty(patch);
+            // 时间照常流逝：周期性整帧同步也会在这一串里出现，快照照样要对得上。
+            let Some(region) = buf
+                .publish(W, H, &image, tick(step * 30))
+                .expect("尺寸相符")
+            else {
+                continue;
+            };
+            let _ = sink.publish(buf.picture(), region);
+
+            // 界面大约每三帧才取一次：中间的快照要靠合并补上。
+            if step % 3 != 0 {
+                continue;
+            }
+            let upload = sink.take().expect("槽里有快照");
+            assert_eq!(
+                upload.pixels,
+                region_of(&image, W, upload.region),
+                "第 {step} 步取到的快照与整幅画面对不上"
+            );
+            taken += 1;
+        }
+        assert!(taken > 0, "界面至少取到过一块快照");
+    }
+
+    #[test]
+    fn a_reader_never_sees_a_half_written_snapshot() {
+        // 界面线程不停取快照，会话线程同时发布：取到的每一块都必须自洽（帧号与像素来自同一次发布）。
+        const STEPS: u64 = 400;
+
+        let sink = FrameSink::new();
+        let mut buf = FrameBuffer::new(W, H);
+        let image = solid(W, H, 1);
+        buf.note_dirty(FULL);
+        let region = buf
+            .publish(W, H, &image, Instant::now())
+            .expect("第一帧")
+            .expect("有帧");
+        let _ = sink.publish(buf.picture(), region);
+
+        let reader = {
+            let sink = Arc::clone(&sink);
+            std::thread::spawn(move || {
+                let mut seen = 0u32;
+                loop {
+                    let Some(upload) = sink.take() else {
+                        std::thread::yield_now();
+                        continue;
+                    };
+                    // 第 n 帧是纯色 n（模 256）：帧号和像素必须来自同一次发布。
+                    let expected = (upload.seq % 256) as u8;
+                    assert!(
+                        upload.pixels.iter().all(|&byte| byte == expected),
+                        "快照里混进了别的帧的像素"
+                    );
+                    seen += 1;
+                    if upload.seq == STEPS + 1 {
+                        return seen;
+                    }
+                }
+            })
+        };
+
+        for step in 1..=STEPS {
+            let image = solid(W, H, ((step + 1) % 256) as u8);
+            buf.note_dirty(FULL);
+            let region = buf
+                .publish(W, H, &image, tick(step))
+                .expect("尺寸相符")
+                .expect("有帧");
+            let _ = sink.publish(buf.picture(), region);
+        }
+        let seen = reader.join().expect("读取线程不应崩溃");
+        assert!(seen > 0, "界面线程应当取到过快照");
+    }
+
+    /// 每块缓冲有独立的代际号，发布不会换代：界面靠它在重新激活后丢掉旧纹理。
+    #[test]
+    fn each_buffer_gets_its_own_epoch_and_publishing_keeps_it() {
+        let a = FrameBuffer::new(W, H);
+        let b = FrameBuffer::new(W, H);
+        assert_ne!(
+            a.picture().epoch(),
+            b.picture().epoch(),
+            "两块缓冲的代际号应不同"
+        );
+
+        let mut buf = FrameBuffer::new(W, H);
+        let epoch = buf.picture().epoch();
+        buf.note_dirty(FULL);
+        buf.publish(W, H, &solid(W, H, 3), tick(0))
+            .expect("尺寸相符")
+            .expect("有帧");
+        assert_eq!(buf.picture().epoch(), epoch, "发布不换代");
+    }
+
+    /// 服务端没画满整屏之前，周期性整帧同步必须关掉：解码图里没被重绘的地方是黑的，
+    /// 拿它抄整幅就会把已经画好的区域刷掉（真机上表现为大片黑块）。
+    #[test]
+    fn periodic_full_sync_waits_until_the_whole_screen_was_painted() {
+        let image = solid(W, H, 0);
+        let mut buf = FrameBuffer::new(W, H);
+        // 首帧只报一小块：按尺寸初次同步，但解码图不算「完整」。
+        let small = Region::new(2, 2, 6, 6);
+        buf.note_dirty(small);
+        buf.publish(W, H, &image, tick(0)).expect("尺寸相符");
+
+        // 过了整帧同步周期再来一小块：仍只做局部，不整幅。
+        let later = Region::new(10, 10, 12, 12);
+        buf.note_dirty(later);
+        let long = FULL_SYNC_PERIOD.as_millis() as u64 + 1;
+        let region = buf
+            .publish(W, H, &image, tick(long))
+            .expect("尺寸相符")
+            .expect("有改动");
+        assert_eq!(region, later, "没确认画满前不该做整帧同步");
+
+        // 服务端报来整屏后，周期性整帧同步才恢复。
+        buf.note_dirty(Region::full(u32::from(W), u32::from(H)));
+        let whole = buf
+            .publish(W, H, &image, tick(long + 1))
+            .expect("尺寸相符")
+            .expect("有改动");
+        assert!(whole.is_full(u32::from(W), u32::from(H)));
+    }
+
+    /// `invalidate` 保留旧像素（不闪黑），但把「解码图权威」拉回未确认。
+    #[test]
+    fn invalidate_keeps_pixels_but_blocks_full_sync() {
+        let image = solid(W, H, 0x11);
+        let mut buf = warmed(&image);
+        buf.invalidate();
+
+        let patch = Region::new(1, 1, 3, 3);
+        let mut updated = image.clone();
+        paint(&mut updated, patch, 0x22);
+        buf.note_dirty(patch);
+        let long = FULL_SYNC_PERIOD.as_millis() as u64 + 5;
+        let region = buf
+            .publish(W, H, &updated, tick(long))
+            .expect("尺寸相符")
+            .expect("有改动");
+        assert_eq!(region, patch, "失效后只做局部同步");
+        assert_eq!(
+            region_of(buf.picture().pixels(), W, Region::new(0, 0, 1, 1)),
+            vec![0x11; 4],
+            "没被重绘的旧像素要留着"
+        );
+    }
+
+    /// 最近邻放大：每格颜色来自对应的源像素，尺寸正确。
+    #[test]
+    fn scaling_repeats_source_pixels_into_the_new_size() {
+        // 2×2 → 4×4：每个源像素铺成 2×2 的小块。
+        let src = vec![
+            1u8, 1, 1, 255, 2, 2, 2, 255, // 上排
+            3, 3, 3, 255, 4, 4, 4, 255, // 下排
+        ];
+        let out = scale_nearest(&src, 2, 2, 4, 4);
+        assert_eq!(out.len(), 4 * 4 * 4);
+        // 左上 2×2 全是 1，右上 2×2 全是 2，依此类推。
+        let pixel = |x: usize, y: usize| out[(y * 4 + x) * 4];
+        assert_eq!((pixel(0, 0), pixel(1, 1)), (1, 1));
+        assert_eq!((pixel(2, 0), pixel(3, 1)), (2, 2));
+        assert_eq!((pixel(0, 2), pixel(1, 3)), (3, 3));
+        assert_eq!((pixel(2, 2), pixel(3, 3)), (4, 4));
+    }
+
+    #[test]
+    fn scaling_rejects_degenerate_inputs() {
+        assert!(scale_nearest(&[], 0, 0, 4, 4).is_empty());
+        assert!(scale_nearest(&[0u8; 16], 2, 2, 0, 4).is_empty());
+        // 源数据比声明的尺寸短：宁可不缩放，也不读越界。
+        assert!(scale_nearest(&[0u8; 4], 2, 2, 4, 4).is_empty());
+    }
+
+    /// 换尺寸时用上一帧垫底：新缓冲立刻有内容（不是全黑），帧号置 1，且后续真实更新按局部走。
+    #[test]
+    fn seeding_a_new_size_keeps_the_old_picture_as_a_backdrop() {
+        let mut buf = FrameBuffer::new(2, 2);
+        // 四个通道都给 9：便于整块逐字节比对（真实画面里 alpha 是 255，这里不关心）。
+        let src = vec![9u8; 2 * 2 * 4];
+        buf.seed_scaled(&src, 2, 2, tick(0));
+        let (width, height, pixels) = buf.snapshot_pixels().expect("垫底后有画面");
+        assert_eq!((width, height), (2, 2));
+        assert!(pixels.iter().all(|&b| b == 9), "垫底像素来自上一帧");
+
+        // 紧接着来一小块真实更新：只做局部，不能把垫底图整幅刷掉。
+        let mut image = solid(2, 2, 9);
+        paint(&mut image, Region::new(0, 0, 1, 1), 0x33);
+        buf.note_dirty(Region::new(0, 0, 1, 1));
+        let region = buf
+            .publish(2, 2, &image, tick(1))
+            .expect("尺寸相符")
+            .expect("有改动");
+        assert_eq!(region, Region::new(0, 0, 1, 1), "垫底后只做局部");
+        assert_eq!(
+            region_of(buf.picture().pixels(), 2, Region::new(1, 1, 2, 2)),
+            vec![9; 4]
+        );
+        assert_eq!(
+            region_of(buf.picture().pixels(), 2, Region::new(0, 0, 1, 1)),
+            vec![0x33; 4]
+        );
+    }
+
+    #[test]
+    fn resolution_change_starts_over_with_a_full_frame() {
+        let mut buf = FrameBuffer::new(2, 1);
+        buf.note_dirty(Region::full(2, 1));
+        buf.publish(2, 1, &solid(2, 1, 0x11), tick(0))
+            .expect("第一帧");
+
+        // 动态分辨率把画面改成 4×2：缓冲按新尺寸重建，这一帧必须是整幅。
+        buf.note_dirty(Region::new(1, 0, 2, 1));
+        let region = buf
+            .publish(4, 2, &solid(4, 2, 0x33), tick(10))
+            .expect("新尺寸")
+            .expect("有帧");
+        assert_eq!(buf.picture().size(), (4, 2));
+        assert_eq!(buf.picture().pixels().len(), 32);
+        assert!(buf.picture().pixels().iter().all(|&b| b == 0x33));
+        assert!(region.is_full(4, 2));
+        assert_eq!((buf.width(), buf.height()), (4, 2));
+    }
+
+    #[test]
+    fn a_full_sync_happens_now_and_then_even_for_tiny_changes() {
+        let mut image = solid(W, H, 0);
+        let mut buf = FrameBuffer::new(W, H);
+        let mut now = 0;
+        buf.note_dirty(FULL);
+        buf.publish(W, H, &image, tick(now))
+            .expect("第一帧")
+            .expect("有帧");
+
+        // 9 秒后的小改动仍是局部同步。
+        now += 9_000;
+        let small = Region::new(4, 4, 6, 6);
+        paint(&mut image, small, 0x77);
+        buf.note_dirty(small);
+        let region = buf
+            .publish(W, H, &image, tick(now))
+            .expect("第九秒")
+            .expect("有帧");
+        assert_eq!(region, small);
+
+        // 超过间隔：哪怕只变了一个像素，也整幅重新对齐并告诉界面「整幅都变了」。
+        now += 1_500;
+        let pixel = Region::new(7, 9, 8, 10);
+        paint(&mut image, pixel, 0x88);
+        buf.note_dirty(pixel);
+        let region = buf
+            .publish(W, H, &image, tick(now))
+            .expect("第十秒")
+            .expect("有帧");
+        assert!(region.is_full(W as u32, H as u32));
+        assert_eq!(buf.picture().pixels(), image);
+
+        // 之后的小改动回到局部同步。
+        now += 100;
+        buf.note_dirty(pixel);
+        let region = buf
+            .publish(W, H, &image, tick(now))
+            .expect("之后")
+            .expect("有帧");
+        assert_eq!(region, pixel);
+    }
+
+    #[test]
+    fn a_region_is_copied_out_tightly_packed() {
+        // 每一行一种颜色，抄错行立刻能看出来。
+        let mut image = solid(W, H, 0);
+        for y in 0..u32::from(H) {
+            paint(
+                &mut image,
+                Region::new(0, y, u32::from(W), y + 1),
+                y as u8 + 1,
+            );
+        }
+        let buf = warmed(&image);
+
+        // 窄区域：逐行抄，行里不含区域之外的内容。
+        let narrow = Region::new(3, 4, 7, 9);
+        assert_eq!(
+            buf.picture().copy_region(narrow),
+            region_of(&image, W, narrow)
+        );
+
+        // 整行宽：整块连着抄。
+        let wide = Region::new(0, 2, u32::from(W), 6);
+        assert_eq!(buf.picture().copy_region(wide), region_of(&image, W, wide));
+
+        // 整幅。
+        assert_eq!(buf.picture().copy_region(FULL), image);
+    }
+
+    #[test]
+    fn a_narrow_change_copies_only_its_own_bytes() {
+        // 一条竖着的窄条：抄进去的字节应当只有这一条的，不连带整行。
+        let mut image = solid(W, H, 0x11);
+        let mut buf = warmed(&image);
+        let strip = Region::new(5, 0, 6, u32::from(H));
+        paint(&mut image, strip, 0x5A);
+        buf.note_dirty(strip);
+        buf.publish(W, H, &image, tick(2))
+            .expect("帧")
+            .expect("有帧");
+        assert_eq!(buf.picture().pixels(), image);
+        assert_eq!(
+            buf.picture()
+                .pixels()
+                .iter()
+                .filter(|&&byte| byte == 0x5A)
+                .count(),
+            usize::from(H) * 4,
+            "只有那一列被改写"
+        );
+    }
+
+    #[test]
+    fn regions_clip_to_the_picture_and_merge() {
+        let full = Region::full(10, 8);
+        assert_eq!(full.width(), 10);
+        assert_eq!(full.height(), 8);
+        assert!(full.is_full(10, 8));
+        assert!(!full.is_full(11, 8));
+
+        assert_eq!(
+            Region::new(1, 2, 4, 6).union(Region::new(3, 0, 9, 3)),
+            Region::new(1, 0, 9, 6)
+        );
+        assert_eq!(Region::new(3, 4, 1, 9).width(), 0, "左右颠倒的区域宽度为 0");
+
+        // 超出画面的部分裁掉。
+        assert_eq!(
+            Region::new(7, 7, 20, 20).clip(10, 8),
+            Some(Region::new(7, 7, 10, 8))
+        );
+        // 完全在画面外：什么都不剩。
+        assert_eq!(Region::new(10, 0, 12, 5).clip(10, 8), None);
+        assert_eq!(Region::new(0, 8, 4, 9).clip(10, 8), None);
+
+        let mut dirty = None;
+        grow(&mut dirty, Region::new(0, 0, 2, 2));
+        grow(&mut dirty, Region::new(5, 5, 6, 6));
+        assert_eq!(dirty, Some(Region::new(0, 0, 6, 6)));
+    }
+
+    #[test]
+    fn changes_wholly_outside_the_picture_are_dropped() {
+        let image = solid(W, H, 1);
+        let mut buf = warmed(&image);
+
+        buf.note_dirty(Region::new(100, 100, 110, 110));
+        let region = buf.publish(W, H, &image, tick(1)).expect("尺寸相符");
+        assert!(region.is_none(), "画面外的改动不该发帧");
+        assert!(!buf.has_pending());
+    }
+
+    #[test]
+    fn an_update_that_touched_nothing_is_recognised_and_kept_for_later() {
+        let mut image = solid(W, H, 1);
+        let mut buf = warmed(&image);
+
+        // 协议库报「左上角 1×1」= 这次没有改动画面。
+        buf.note_dirty(Region::new(0, 0, 1, 1));
+        assert!(buf.pending_is_trivial());
+        assert!(
+            buf.has_pending(),
+            "仍然记着：万一真是那一个像素变了，随下一帧带出去"
+        );
+
+        // 之后来了真正的改动：那一格并进去。
+        let real = Region::new(8, 8, 12, 12);
+        paint(&mut image, real, 0x66);
+        paint(&mut image, Region::new(0, 0, 1, 1), 0x77);
+        buf.note_dirty(real);
+        assert!(!buf.pending_is_trivial());
+        let region = buf
+            .publish(W, H, &image, tick(30))
+            .expect("帧")
+            .expect("有帧");
+        assert_eq!(region, Region::new(0, 0, 12, 12));
+        assert_eq!(buf.picture().pixels(), image);
     }
 }
