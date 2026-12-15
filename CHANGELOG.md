@@ -19,7 +19,7 @@
 ### 验证
 
 - `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
-  `cargo test --workspace`（333 项：core 42 / rdp 182 / ui 109；另有 3 项默认 ignored）全绿，
+  `cargo test --workspace`（342 项：core 42 / rdp 191 / ui 109；另有 3 项默认 ignored）全绿，
   release 构建通过。
 - **未做真机验证**：本次没有可连的远端主机，下面几项里有的只有回归测试、有的完全没有测试，
   **尚未在真机上核对**，合并前必须实测：
@@ -30,6 +30,12 @@
   - 写失败时主循环能否结束会话（`select!` 对 `JoinHandle` 三种结局的分支没有单测）。
   - 键鼠输入的跟手程度，以及四段耗时在真实负载下的数值；指标提示的第二行确实渲染出这四个数。
   - 探针示例 `probe_connect` 改造后仍能连上、收帧、存 BMP。
+  - 输入改用 `encode_fastpath_input` 之后丢掉的「客户端软件指针重画」是否安全：设计文档 §3.3
+    要求在真机上把 `process_fastpath_input` 与 `encode_fastpath_input` 的输出比对一次，本次只凭
+    `enable_server_pointer: false` 与代码注释就省掉了这一步。
+  - 四段耗时改造前后的对比，以及 1 路与 8 / 16 路同屏时各项指标的差距（设计文档 §6 / §7）。
+  - 既有功能不回退（设计文档 §7）：剪贴板、远程声音、批量连接——其中剪贴板 PDU 现在也走新的写
+    队列，这条回归风险此前不在清单里。
 
 ## 0.13.4 — 2026-12-14
 

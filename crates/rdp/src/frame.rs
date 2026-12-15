@@ -137,13 +137,26 @@ impl Picture {
     }
 
     /// 把 `region` 里的像素按行紧密排列抄出来。
+    ///
+    /// 画面还没填充、或者区域越界时返回空 `Vec`（而不是 panic）：这是公开 API，调用方按原样处理
+    /// 一块空快照即可。正常路径上区域已由 [`FrameSink::publish`] 裁进画面之内，不会走到这一支。
     pub fn copy_region(&self, region: Region) -> Vec<u8> {
         let stride = usize::from(self.width) * 4;
+        let expected = stride * usize::from(self.height);
+        debug_assert!(
+            self.pixels.len() == expected,
+            "画面还没填充就取快照（{} 字节，应为 {expected} 字节）：发布路径保证先同步进缓冲",
+            self.pixels.len()
+        );
         let row_bytes = region.stride_bytes();
         let mut out = Vec::with_capacity(row_bytes * region.height() as usize);
         for y in region.top..region.bottom {
             let at = y as usize * stride + region.left as usize * 4;
-            out.extend_from_slice(&self.pixels[at..at + row_bytes]);
+            let Some(row) = self.pixels.get(at..at + row_bytes) else {
+                // 越界或画面还没填充：给一块空快照，别在公开 API 里 panic。
+                return Vec::new();
+            };
+            out.extend_from_slice(row);
         }
         out
     }
@@ -1203,6 +1216,26 @@ mod tests {
 
         // 整幅。
         assert_eq!(buf.picture().copy_region(FULL), image);
+    }
+
+    /// 越界区域不 panic：这是公开 API，不能靠一条没写下来的不变式撑着。
+    #[test]
+    fn a_region_outside_the_picture_yields_an_empty_snapshot() {
+        let image = solid(W, H, 0x11);
+        let buf = warmed(&image);
+
+        // 区域的上沿跑到画面之外：给空快照，而不是切片越界。
+        assert!(
+            buf.picture()
+                .copy_region(Region::new(0, u32::from(H), u32::from(W), u32::from(H) + 2))
+                .is_empty()
+        );
+        // 画面之内的区域照常抄。
+        let inside = Region::new(1, 1, 3, 3);
+        assert_eq!(
+            buf.picture().copy_region(inside),
+            region_of(&image, W, inside)
+        );
     }
 
     #[test]

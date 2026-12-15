@@ -3,6 +3,7 @@
 //! 上行阻塞（发送缓冲满）因此不再挡住读包、解码与发布。所有帧进同一条队列，天然保序。
 
 use std::error::Error;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -10,6 +11,12 @@ use ironrdp_tokio::FramedWrite;
 use tokio::sync::mpsc;
 
 use crate::stats::SharedTiming;
+
+/// 队列里还没写出的帧数：入队加一，写循环收到一帧减一。
+///
+/// 只用于日志——规格（§8）要求把队列长度纳入 `debug` 日志，积压说明上行线路慢。计数不设上限：
+/// 要丢帧就得决定丢谁，那是行为变更。
+pub type Backlog = Arc<AtomicUsize>;
 
 /// 队列里的一帧。
 pub(crate) enum Outbound {
@@ -31,6 +38,8 @@ pub struct WriteHandle {
     /// 先看标记再入队若不是原子的，另一份句柄的 [`WriteHandle::close`] 能把 `Close` 插在这一帧
     /// 前面——写循环收到 `Close` 就收摊，这一帧被静默丢掉，而 `send` 已经返回了 `true`。
     closed: Arc<Mutex<bool>>,
+    /// 还没写出的帧数；写循环那一头也拿同一份。
+    backlog: Backlog,
 }
 
 impl WriteHandle {
@@ -39,7 +48,17 @@ impl WriteHandle {
     /// 返回 `true` 的帧一定写得出去：看标记与入队在同一个临界区里，帧不可能排在 `Close` 后面。
     pub fn send(&self, bytes: Vec<u8>, origin: Option<Instant>) -> bool {
         let closed = self.lock();
-        !*closed && self.tx.send(Outbound::Frame { bytes, origin }).is_ok()
+        if *closed {
+            return false;
+        }
+        // 先加后送：写循环可能在 `send` 返回之前就把这一帧取走并减一，反过来会减成负数。
+        self.backlog.fetch_add(1, Ordering::Relaxed);
+        if self.tx.send(Outbound::Frame { bytes, origin }).is_ok() {
+            true
+        } else {
+            self.backlog.fetch_sub(1, Ordering::Relaxed);
+            false
+        }
     }
 
     /// 关掉队列：写循环把已入队的帧写完后结束。
@@ -47,6 +66,11 @@ impl WriteHandle {
         let mut closed = self.lock();
         *closed = true;
         self.tx.send(Outbound::Close).is_ok()
+    }
+
+    /// 队列里还没写出的帧数。
+    pub fn backlog(&self) -> usize {
+        self.backlog.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> MutexGuard<'_, bool> {
@@ -59,16 +83,21 @@ impl WriteHandle {
 pub(crate) struct WriteQueue {
     pub handle: WriteHandle,
     pub receiver: mpsc::UnboundedReceiver<Outbound>,
+    /// 与 `handle` 共用的那份积压计数，写循环要拿它减一。
+    pub backlog: Backlog,
 }
 
 pub(crate) fn channel() -> WriteQueue {
     let (tx, receiver) = mpsc::unbounded_channel();
+    let backlog: Backlog = Arc::new(AtomicUsize::new(0));
     WriteQueue {
         handle: WriteHandle {
             tx,
             closed: Arc::new(Mutex::new(false)),
+            backlog: Arc::clone(&backlog),
         },
         receiver,
+        backlog,
     }
 }
 
@@ -80,13 +109,33 @@ pub(crate) async fn run<W>(
     mut writer: W,
     mut receiver: mpsc::UnboundedReceiver<Outbound>,
     latency: Arc<SharedTiming>,
+    backlog: Backlog,
+) -> Result<(), Box<dyn Error + Send + Sync>>
+where
+    W: FramedWrite,
+{
+    let outcome = write_queued(&mut writer, &mut receiver, &latency, &backlog).await;
+    // 写循环结束：队列里剩下的帧不会再写出去（接收端随函数结束一起丢掉），计数归零——
+    // 留着的话日志里的积压只涨不落，看着像还有东西在排队。
+    backlog.store(0, Ordering::Relaxed);
+    outcome
+}
+
+async fn write_queued<W>(
+    writer: &mut W,
+    receiver: &mut mpsc::UnboundedReceiver<Outbound>,
+    latency: &SharedTiming,
+    backlog: &AtomicUsize,
 ) -> Result<(), Box<dyn Error + Send + Sync>>
 where
     W: FramedWrite,
 {
     while let Some(outbound) = receiver.recv().await {
         let (bytes, origin) = match outbound {
-            Outbound::Frame { bytes, origin } => (bytes, origin),
+            Outbound::Frame { bytes, origin } => {
+                backlog.fetch_sub(1, Ordering::Relaxed);
+                (bytes, origin)
+            }
             Outbound::Close => return Ok(()),
         };
         writer.write_all(&bytes).await?;
@@ -192,6 +241,34 @@ mod tests {
         }
     }
 
+    /// 写之前先报告一声、等到放行才写完的假连接：用来把「写循环已经取走第几帧」钉死。
+    struct Gated {
+        entered: mpsc::UnboundedSender<()>,
+        released: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<()>>>,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl FramedWrite for Gated {
+        type WriteAllFut<'write>
+            = Pin<Box<dyn Future<Output = io::Result<()>> + 'write>>
+        where
+            Self: 'write;
+
+        fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> Self::WriteAllFut<'a> {
+            let bytes = buf.to_vec();
+            let entered = self.entered.clone();
+            let released = Arc::clone(&self.released);
+            let written = Arc::clone(&self.written);
+            Box::pin(async move {
+                let _ = entered.send(());
+                // 用 tokio 的锁：标准库的锁守卫不能跨 await 拿着。
+                released.lock().await.recv().await;
+                written.lock().expect("记录缓冲").extend_from_slice(&bytes);
+                Ok(())
+            })
+        }
+    }
+
     #[tokio::test]
     async fn frames_reach_the_stream_in_the_order_they_were_queued() {
         let written = Arc::new(Mutex::new(Vec::new()));
@@ -200,6 +277,7 @@ mod tests {
             Recorder(Arc::clone(&written)),
             queue.receiver,
             Arc::new(SharedTiming::default()),
+            Arc::clone(&queue.backlog),
         );
 
         assert!(queue.handle.send(vec![1, 2], None));
@@ -218,6 +296,7 @@ mod tests {
             Recorder(Arc::clone(&written)),
             queue.receiver,
             Arc::new(SharedTiming::default()),
+            Arc::clone(&queue.backlog),
         );
 
         assert!(queue.handle.send(vec![7], None));
@@ -233,6 +312,84 @@ mod tests {
         assert!(!queue.handle.send(vec![1], None), "队列关了就不再收帧");
     }
 
+    /// 被拒绝的入队不计入积压：计数只描述「还在队列里的帧」。
+    #[test]
+    fn a_refused_send_does_not_count_towards_the_backlog() {
+        let queue = channel();
+        assert!(queue.handle.close());
+        assert!(!queue.handle.send(vec![1], None));
+        assert_eq!(queue.handle.backlog(), 0, "没进队列的帧不算积压");
+    }
+
+    /// 积压随写循环取走帧而回落，写完后归零。
+    ///
+    /// 用一道门把写循环钉在第一帧上：它已经取走一帧、还没写完，这时队列里正好还剩两帧。
+    #[tokio::test]
+    async fn the_backlog_falls_back_as_the_loop_takes_the_frames() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let (released_tx, released_rx) = mpsc::unbounded_channel();
+        let queue = channel();
+        let backlog = Arc::clone(&queue.backlog);
+        let loop_fut = run(
+            Gated {
+                entered: entered_tx,
+                released: Arc::new(tokio::sync::Mutex::new(released_rx)),
+                written: Arc::clone(&written),
+            },
+            queue.receiver,
+            Arc::new(SharedTiming::default()),
+            Arc::clone(&backlog),
+        );
+
+        assert!(queue.handle.send(vec![1], None));
+        assert!(queue.handle.send(vec![2], None));
+        assert!(queue.handle.send(vec![3], None));
+        assert_eq!(queue.handle.backlog(), 3, "三帧都还没写出");
+        assert!(queue.handle.close());
+        assert_eq!(queue.handle.backlog(), 3, "关闭信号不是帧，不计入");
+
+        let driver = async {
+            entered_rx.recv().await.expect("写循环开始写第一帧");
+            assert_eq!(backlog.load(Ordering::Relaxed), 2, "取走一帧就减一");
+            // 三帧各要一次放行（第一帧正卡在这一道门上）。
+            for _ in 0..3 {
+                released_tx.send(()).expect("放行");
+            }
+        };
+        let (outcome, ()) = tokio::join!(loop_fut, driver);
+        outcome.expect("正常写完");
+
+        assert_eq!(backlog.load(Ordering::Relaxed), 0, "写完后不留积压");
+        assert_eq!(*written.lock().expect("记录缓冲"), vec![1, 2, 3]);
+    }
+
+    /// 写失败后写循环结束：队列里剩下的帧不会再写出去，计数不能留下一个只涨不落的假象。
+    #[tokio::test]
+    async fn a_failed_write_leaves_no_backlog_behind() {
+        let queue = channel();
+        let backlog = Arc::clone(&queue.backlog);
+        let loop_fut = run(
+            Failing(0),
+            queue.receiver,
+            Arc::new(SharedTiming::default()),
+            Arc::clone(&backlog),
+        );
+
+        assert!(queue.handle.send(vec![1], None));
+        assert!(queue.handle.send(vec![2], None));
+        assert!(queue.handle.send(vec![3], None));
+        assert_eq!(backlog.load(Ordering::Relaxed), 3);
+
+        let error = loop_fut.await.expect_err("第二次写入要报错");
+        assert!(error.to_string().contains("线路断了"));
+        assert_eq!(
+            backlog.load(Ordering::Relaxed),
+            0,
+            "写循环结束后不再有等待写出的帧"
+        );
+    }
+
     #[tokio::test]
     async fn a_write_error_ends_the_loop_with_that_error() {
         let queue = channel();
@@ -240,6 +397,7 @@ mod tests {
             Failing(0),
             queue.receiver,
             Arc::new(SharedTiming::default()),
+            Arc::clone(&queue.backlog),
         );
 
         assert!(queue.handle.send(vec![1], None));
@@ -256,6 +414,7 @@ mod tests {
             Slow(Arc::new(Mutex::new(Vec::new()))),
             queue.receiver,
             Arc::clone(&latency),
+            Arc::clone(&queue.backlog),
         );
 
         assert!(queue.handle.send(vec![1], Some(Instant::now())));
@@ -286,6 +445,7 @@ mod tests {
             Slow(Arc::new(Mutex::new(Vec::new()))),
             queue.receiver,
             Arc::clone(&latency),
+            Arc::clone(&queue.backlog),
         );
 
         assert!(queue.handle.send(vec![1], None));
@@ -313,6 +473,7 @@ mod tests {
             SendRecorder(Arc::clone(&written)),
             queue.receiver,
             Arc::new(SharedTiming::default()),
+            Arc::clone(&queue.backlog),
         ));
 
         assert!(handle.send(vec![1, 2], None));
@@ -359,6 +520,7 @@ mod tests {
                 Recorder(Arc::clone(&written)),
                 queue.receiver,
                 Arc::new(SharedTiming::default()),
+                Arc::clone(&queue.backlog),
             );
 
             // 所有线程同时起跑，发送方一直发到队列关掉为止：关闭那一刻正有线程卡在「看标记」与

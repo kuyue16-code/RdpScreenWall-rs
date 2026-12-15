@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use ironrdp_input::Database;
 use ironrdp_session::encode_fastpath_input;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, trace, warn};
 
 use crate::command::{SessionCommand, coalesce};
@@ -34,7 +34,13 @@ pub(crate) enum InputEvent {
     /// 会话结束：丢掉这一路的状态。
     Detach { host_id: String },
     /// 会话线程要进重新激活：握手期间这一路停手，别把输入帧夹进锁步序列。
-    Hold { host_id: String },
+    ///
+    /// `ack` 在收尾帧（放开按住的键）入队、这一路已停手之后触发：会话线程等到它，才入队压着的
+    /// 帧确认并进入握手——`Hold` 之前已入队的输入帧因此都排在激活响应前面。
+    Hold {
+        host_id: String,
+        ack: oneshot::Sender<()>,
+    },
     /// 重新激活完成：这一路恢复编码发送。
     Resume { host_id: String },
 }
@@ -106,8 +112,20 @@ pub(crate) fn spawn(
                             held.remove(host_id);
                             index += 1;
                         }
-                        InputEvent::Hold { host_id } => {
-                            hold_host(host_id, &mut databases, &writers, &mut held);
+                        InputEvent::Hold { .. } => {
+                            // 确认发送端只能被消费一次，所以把这一项整个取出来再处理；
+                            // 换进去的占位已经处理过（`index` 随即前进），不会再被读到。
+                            let InputEvent::Hold { host_id, ack } = std::mem::replace(
+                                &mut batch[index],
+                                InputEvent::Resume {
+                                    host_id: String::new(),
+                                },
+                            ) else {
+                                unreachable!("刚刚认出的就是暂停事件");
+                            };
+                            hold_host(&host_id, &mut databases, &writers, &mut held);
+                            // 收尾帧已经入队、这一路已经停手：会话线程等的正是这一下。
+                            let _ = ack.send(());
                             index += 1;
                         }
                         InputEvent::Resume { host_id } => {
@@ -242,6 +260,18 @@ mod tests {
             command,
             origin: Instant::now(),
         }
+    }
+
+    /// 一条暂停事件与它要回的那个确认。
+    fn hold(host_id: &str) -> (InputEvent, oneshot::Receiver<()>) {
+        let (ack, waited) = oneshot::channel();
+        (
+            InputEvent::Hold {
+                host_id: host_id.to_owned(),
+                ack,
+            },
+            waited,
+        )
     }
 
     #[test]
@@ -404,10 +434,8 @@ mod tests {
             SessionCommand::Pointer(PointerEvent::Moved { x: 7, y: 7 }),
         ))
         .expect("入队");
-        tx.send(InputEvent::Hold {
-            host_id: "a".to_owned(),
-        })
-        .expect("入队");
+        let (pause, waited) = hold("a");
+        tx.send(pause).expect("入队");
         // 暂停期间的移动不能攒着：攒到恢复就成了插进锁步握手的迟到帧。
         tx.send(command(
             "a",
@@ -426,6 +454,7 @@ mod tests {
         drop(tx);
 
         spawn(rx).expect("起输入线程").join().expect("输入线程");
+        waited.blocking_recv().expect("输入线程要确认已经停手");
         let frames = drained(&mut rx_out);
         assert_eq!(
             frames.len(),
@@ -441,21 +470,67 @@ mod tests {
         );
     }
 
+    /// 会话线程等的就是这一刻：确认到手时，放开键的收尾帧必须已经在写队列里。
+    ///
+    /// 有了这一条，「`Hold` 之前已入队的输入帧都排在激活响应前面」才成立——会话线程是在确认之后
+    /// 才入队压着的帧确认、才进入握手的。
+    #[test]
+    fn the_release_frame_is_queued_before_the_hold_is_acknowledged() {
+        let queue = writer::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut rx_out = queue.receiver;
+        tx.send(InputEvent::Attach {
+            host_id: "a".to_owned(),
+            writer: queue.handle.clone(),
+        })
+        .expect("入队");
+        tx.send(command(
+            "a",
+            SessionCommand::Pointer(PointerEvent::Button {
+                button: PointerButton::Left,
+                pressed: true,
+            }),
+        ))
+        .expect("入队");
+        let (pause, waited) = hold("a");
+        tx.send(pause).expect("入队");
+        drop(tx);
+
+        let worker = spawn(rx).expect("起输入线程");
+        waited.blocking_recv().expect("输入线程要确认已经停手");
+
+        let frames = drained(&mut rx_out);
+        assert_eq!(
+            frames.len(),
+            2,
+            "确认到手时，按下那一帧与放开那一帧都已经在写队列里"
+        );
+        let released: Vec<PointerFlags> = events_of(&frames[1]).iter().map(mouse_flags).collect();
+        assert_eq!(released.len(), 1, "只放开按住的左键：{released:?}");
+        assert!(
+            !released[0].contains(PointerFlags::DOWN)
+                && released[0].contains(PointerFlags::LEFT_BUTTON),
+            "确认之前入队的是放开键的那一帧：{released:?}"
+        );
+        worker.join().expect("输入线程");
+    }
+
     #[test]
     fn hold_and_resume_for_a_host_without_a_writer_do_nothing() {
         let (tx, rx) = mpsc::unbounded_channel();
-        tx.send(InputEvent::Hold {
-            host_id: "ghost".to_owned(),
-        })
-        .expect("入队");
+        let (pause, waited) = hold("ghost");
+        tx.send(pause).expect("入队");
         tx.send(InputEvent::Resume {
             host_id: "ghost".to_owned(),
         })
         .expect("入队");
         drop(tx);
 
-        // 没有写入口就没有可发的帧、也没有状态机可停：不能 panic。
+        // 没有写入口就没有可发的帧、也没有状态机可停：不能 panic，但确认照样要给。
         spawn(rx).expect("起输入线程").join().expect("输入线程");
+        waited
+            .blocking_recv()
+            .expect("没有写入口也要确认，不能让会话线程干等");
     }
 
     #[test]

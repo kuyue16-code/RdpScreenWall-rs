@@ -20,6 +20,7 @@
 //! - **叫醒界面**：每发布一帧都调用一次 `Hooks::wake`。
 
 use std::error::Error;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,7 +53,7 @@ use ironrdp_session::{
 use ironrdp_tokio::{TokioFramed, single_sequence_step_read, split_tokio_framed};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::interval;
 use tracing::{debug, warn};
 
@@ -143,6 +144,18 @@ const COMMAND_BATCH_LIMIT: usize = 64;
 /// 重新激活后补发整屏刷新请求的轮数：每秒一次。超过几轮还没补齐的，多半是服务端不理会
 /// 这条 PDU，再要也没有意义；画面已由「上一帧放大垫底」保证不是黑的。
 const REFRESH_RETRY_ROUNDS: u8 = 3;
+
+/// 等输入线程确认「已经停手」的上限。
+///
+/// 确认到了，`Hold` 之前已入队的输入帧才保证排在激活响应前面。等不到不卡死会话：记一条警告
+/// 照常继续——输入线程已经不在、或者正被别的会话的一大批指令拖住时，等下去只会让握手变慢。
+const HOLD_ACK_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// 写队列积压超过这个数就在日志里报警：正常情况下队列里只有几帧。
+const BACKLOG_WARN_THRESHOLD: usize = 64;
+
+/// 写任务的句柄：重新激活的握手是锁步的，写半边一断会话只能干等，所以每读一步都要盯着它。
+type WriteTask = tokio::task::JoinHandle<Result<(), Box<dyn Error + Send + Sync>>>;
 
 type BoxedStream = Box<dyn AsyncReadWrite + Unpin + Send + Sync>;
 type Reader = TokioFramed<tokio::io::ReadHalf<BoxedStream>>;
@@ -746,8 +759,10 @@ async fn active_session(
     let WriteQueue {
         handle: writes,
         receiver,
+        backlog,
     } = queue;
-    let mut write_loop = tokio::task::spawn(writer::run(writer, receiver, input_timing));
+    let mut write_loop: WriteTask =
+        tokio::task::spawn(writer::run(writer, receiver, input_timing, backlog));
     // 重新激活后还要补发几次整屏刷新请求：`stats_tick`（每秒）扣一次，扣到 0 为止。
     let mut refresh_rounds: u8 = 0;
 
@@ -865,6 +880,16 @@ async fn active_session(
 
             _ = stats_tick.tick() => {
                 sampler.publish(Instant::now());
+                // 写队列积压纳入日志（规格 §8）：积压说明上行线路慢，那是网络问题不是本工程的问题。
+                let backlog = writes.backlog();
+                debug!(host_id = %params.host_id, backlog, "写队列积压");
+                if backlog > BACKLOG_WARN_THRESHOLD {
+                    warn!(
+                        host_id = %params.host_id,
+                        backlog,
+                        "写队列积压超过阈值：上行线路跟不上"
+                    );
+                }
                 // 攒了整整一秒还没等到下一帧的改动（协议库报「没有改动画面」的那种），这时发
                 // 出去：万一那一格真的变了，不能一直等下去。
                 if !flow.is_holding() && buffer.has_pending() {
@@ -920,12 +945,36 @@ async fn active_session(
                 ActiveStageOutput::GraphicsUpdate(_) => {}
                 ActiveStageOutput::DeactivateAll => {
                     debug!("收到 Deactivate All，执行重新激活");
-                    // 先让输入线程停手：接下来的重新激活是锁步握手，服务端在等我们的「确认激活」，
-                    // 这条连接上不该夹着输入帧。放在压着的帧确认之前发，输入线程的收尾帧（放开
-                    // 按住的键）也才排在激活响应前面。
-                    let _ = hooks.input_tx.send(crate::input_worker::InputEvent::Hold {
-                        host_id: params.host_id.clone(),
-                    });
+                    // 先让输入线程停手，并等它确认已经停手：接下来的重新激活是锁步握手，服务端在
+                    // 等我们的「确认激活」，这条连接上不该夹着输入帧。等确认之后才入队压着的帧
+                    // 确认，因此 `Hold` 之前已入队的输入帧都排在激活响应前面。
+                    let (held_tx, held_rx) = oneshot::channel();
+                    if hooks
+                        .input_tx
+                        .send(crate::input_worker::InputEvent::Hold {
+                            host_id: params.host_id.clone(),
+                            ack: held_tx,
+                        })
+                        .is_err()
+                    {
+                        warn!(
+                            host_id = %params.host_id,
+                            "输入线程已不在，无从确认暂停，照常继续重新激活"
+                        );
+                    } else {
+                        match tokio::time::timeout(HOLD_ACK_TIMEOUT, held_rx).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => warn!(
+                                host_id = %params.host_id,
+                                "输入线程没有确认暂停（已退出），照常继续重新激活"
+                            ),
+                            Err(_) => warn!(
+                                host_id = %params.host_id,
+                                timeout_ms = HOLD_ACK_TIMEOUT.as_millis() as u64,
+                                "输入线程迟迟没有确认暂停，照常继续重新激活"
+                            ),
+                        }
+                    }
                     // 压着的帧确认先发出去：接下来的重新激活期间，服务端在等我们的
                     // 「确认激活」，这条连接上不该夹着迟到的帧确认。
                     if !queue_acks(&writes, &mut flow.held_acks) {
@@ -936,6 +985,7 @@ async fn active_session(
                     match reactivate(
                         &mut reader,
                         &writes,
+                        &mut write_loop,
                         &activation_factory,
                         &mut image,
                         &mut stage,
@@ -1136,10 +1186,14 @@ fn queue_acks(writer: &WriteHandle, held: &mut Vec<Vec<u8>>) -> bool {
 ///
 /// 重新激活会换一套通道号 / 共享号：新版会话库的 `ActiveStage::reactivate` 把这些状态与
 /// 内部解压器一起换过来，不再需要我们自己重建快速路径处理器（0.11 时代的补丁已并入上游）。
+///
+/// 每读一步都与写任务竞争：握手是锁步的，服务端在等我们的响应，写半边断掉时读这一边收不到
+/// 任何东西，会话会一直挂到 TCP 自己放弃为止。
 #[allow(clippy::too_many_arguments)]
 async fn reactivate(
     reader: &mut Reader,
     writer: &WriteHandle,
+    write_loop: &mut WriteTask,
     factory: &ConnectionActivationFactory,
     image: &mut DecodedImage,
     stage: &mut ActiveStage,
@@ -1147,11 +1201,11 @@ async fn reactivate(
     let mut activation = factory.create();
     let mut buf = WriteBuf::new();
     loop {
-        let written = single_sequence_step_read(reader, &mut activation, &mut buf)
-            .await
-            .map_err(|source| -> Box<dyn Error + Send + Sync> {
-                Box::new(custom_err!("重新激活序列", source))
-            })?;
+        let written = step_or_write_failure(
+            single_sequence_step_read(reader, &mut activation, &mut buf),
+            write_loop,
+        )
+        .await?;
         if !written.is_nothing() && !writer.send(buf.filled().to_vec(), None) {
             return Err(Box::new(std::io::Error::other("写出通道已结束")));
         }
@@ -1185,6 +1239,38 @@ async fn reactivate(
                 },
             ));
         }
+    }
+}
+
+/// 重新激活里读下一步，同时盯着写任务：写任务先结束就报错，会话随即结束。
+///
+/// 写任务一旦被取走结局就不能再轮询（已完成的 `JoinHandle` 再 poll 会 panic），所以这里等到
+/// 它就立刻返回错误，不再往下走。
+async fn step_or_write_failure<S, T>(
+    step: S,
+    write_loop: &mut WriteTask,
+) -> Result<T, Box<dyn Error + Send + Sync>>
+where
+    S: Future<Output = ConnectorResult<T>>,
+{
+    tokio::select! {
+        outcome = &mut *write_loop => Err(write_loop_ended(outcome)),
+        step = step => step.map_err(|source| -> Box<dyn Error + Send + Sync> {
+            Box::new(custom_err!("重新激活序列", source))
+        }),
+    }
+}
+
+/// 写任务在握手期间结束了：把它的结局换算成一条错误。
+fn write_loop_ended(
+    outcome: Result<Result<(), Box<dyn Error + Send + Sync>>, tokio::task::JoinError>,
+) -> Box<dyn Error + Send + Sync> {
+    match outcome {
+        Ok(Err(source)) => source,
+        Ok(Ok(())) => Box::new(std::io::Error::other("写出通道在重新激活期间结束")),
+        Err(source) => Box::new(std::io::Error::other(format!(
+            "写出通道在重新激活期间异常结束：{source}"
+        ))),
     }
 }
 
@@ -1674,5 +1760,65 @@ mod tests {
             bottom: 0,
         };
         assert_eq!(region_of(&none), frame::Region::new(0, 0, 1, 1));
+    }
+
+    /// 一个已经跑完的写任务：结局由 `outcome` 决定。
+    fn finished_write_task(outcome: Result<(), Box<dyn Error + Send + Sync>>) -> WriteTask {
+        tokio::task::spawn(async move { outcome })
+    }
+
+    /// 写任务在重新激活读下一条服务端 PDU 期间结束：握手是锁步的，写半边断掉时读这一边收不到
+    /// 任何东西，会话不能一直挂到 TCP 自己放弃。
+    #[tokio::test]
+    async fn a_write_task_that_ends_during_the_handshake_read_fails_the_reactivation() {
+        let mut task = finished_write_task(Err(Box::new(std::io::Error::other("线路断了"))));
+        // 读这一边永远等不到下一条 PDU。
+        let step = std::future::pending::<ConnectorResult<u8>>();
+
+        let error = step_or_write_failure(step, &mut task)
+            .await
+            .expect_err("写任务先结束就要报错");
+        assert!(error.to_string().contains("线路断了"));
+    }
+
+    /// 写任务正常收摊（队列被关掉）同样算结束：没有写半边就发不出握手响应。
+    #[tokio::test]
+    async fn a_write_task_that_closes_during_the_handshake_read_fails_the_reactivation() {
+        let mut task = finished_write_task(Ok(()));
+        let step = std::future::pending::<ConnectorResult<u8>>();
+
+        let error = step_or_write_failure(step, &mut task)
+            .await
+            .expect_err("写任务先结束就要报错");
+        assert!(error.to_string().contains("写出通道"));
+    }
+
+    /// 读这一边先完成时照常返回；写任务还在跑不参与竞争的结果。
+    #[tokio::test]
+    async fn a_step_that_completes_first_is_returned_while_the_write_task_runs() {
+        let mut task = tokio::task::spawn(async {
+            std::future::pending::<()>().await;
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+
+        let value = step_or_write_failure(async { Ok::<u8, _>(7u8) }, &mut task)
+            .await
+            .expect("读这一边先完成");
+        assert_eq!(value, 7);
+    }
+
+    /// 读这一边报错时按「重新激活序列」包一层，写任务的结局不影响它。
+    #[tokio::test]
+    async fn a_failing_step_is_reported_as_a_reactivation_error() {
+        let mut task = tokio::task::spawn(async {
+            std::future::pending::<()>().await;
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+
+        let error =
+            step_or_write_failure(async { Err::<u8, _>(connector_err!("读不到")) }, &mut task)
+                .await
+                .expect_err("读失败要报错");
+        assert!(error.to_string().contains("重新激活序列"));
     }
 }
