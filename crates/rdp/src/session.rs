@@ -34,11 +34,9 @@ use ironrdp_core::{WriteBuf, decode};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_graphics::image_processing::PixelFormat;
-use ironrdp_input::Database;
 use ironrdp_pdu::Action;
 use ironrdp_pdu::gcc::KeyboardType;
 use ironrdp_pdu::geometry::InclusiveRectangle;
-use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::mcs::McsMessage;
 use ironrdp_pdu::rdp::capability_sets::{self, MajorPlatformType};
 use ironrdp_pdu::rdp::client_info::CompressionType;
@@ -59,12 +57,11 @@ use tokio::time::interval;
 use tracing::{debug, warn};
 
 use crate::clipboard;
-use crate::command::{SessionCommand, coalesce};
+use crate::command::SessionCommand;
 use crate::display;
 use crate::engine::Wake;
 use crate::error::{self, FailureDetail, SessionError};
 use crate::frame::{self, Dirty, Frame, FrameBuffer};
-use crate::input::{apply_keyboard, apply_pointer};
 use crate::pacing::{Due, Refresh};
 use crate::quality::{PictureProfile, QualityChoice, QualityLevel};
 use crate::stats::{self, LinkSetup, Sampler, SharedTiming, StatsUpdate};
@@ -158,21 +155,30 @@ pub(crate) struct Hooks {
     wake: Option<Wake>,
     /// 固定帧率节拍共用时间轴的起点。所有会话用同一个，出帧才会落在同一批节拍上。
     clock_origin: Instant,
+    /// 会话线程建好写队列后，把它交给输入线程。
+    pub(crate) input_tx: mpsc::UnboundedSender<crate::input_worker::InputEvent>,
 }
 
 impl Hooks {
-    pub(crate) fn new(wake: Wake) -> Self {
+    pub(crate) fn new(
+        wake: Wake,
+        input_tx: mpsc::UnboundedSender<crate::input_worker::InputEvent>,
+    ) -> Self {
         Self {
             wake: Some(wake),
             clock_origin: Instant::now(),
+            input_tx,
         }
     }
 
     /// 不叫醒任何人的那一套：自己轮询帧通道的程序（探针示例）用。
-    pub(crate) fn without_wake() -> Self {
+    pub(crate) fn without_wake(
+        input_tx: mpsc::UnboundedSender<crate::input_worker::InputEvent>,
+    ) -> Self {
         Self {
             wake: None,
             clock_origin: Instant::now(),
+            input_tx,
         }
     }
 
@@ -713,7 +719,6 @@ async fn active_session(
     };
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut buffer = FrameBuffer::new(desktop_size.width, desktop_size.height);
-    let mut input = Database::new();
     let activation_factory = result.activation_factory;
     // 协商出来的压缩类型（没谈成压缩时为 `None`）。
     let compression = result.compression_type;
@@ -729,6 +734,12 @@ async fn active_session(
     }
     .build();
     let mut flow = FrameFlow::new(params.refresh);
+    let _ = hooks
+        .input_tx
+        .send(crate::input_worker::InputEvent::Attach {
+            host_id: params.host_id.clone(),
+            writer: queue.handle.clone(),
+        });
     // 写循环单独成一个任务：会话任务停在任何一处时运行时都会轮询它。重新激活是锁步协议——服务端
     // 要先收到我们的响应才发下一条激活 PDU——写循环若只由主循环的 select! 轮询，握手响应会一直
     // 躺在队列里，而会话卡在读下一条上。
@@ -808,14 +819,11 @@ async fn active_session(
                 }
 
                 let mut outputs = Vec::new();
-                for command in coalesce(pending) {
+                for command in pending {
                     match command {
-                        SessionCommand::Pointer(event) => {
-                            outputs.extend(send_input(&mut stage, &mut image, apply_pointer(&mut input, event)));
-                        }
-                        SessionCommand::Keyboard(event) => {
-                            outputs.extend(send_input(&mut stage, &mut image, apply_keyboard(&mut input, event)));
-                        }
+                        // 键鼠由 `engine::route` 分到输入线程上，走到这里说明分流漏了：宁可不发，
+                        // 也不能在会话线程上再编一次输入。
+                        SessionCommand::Pointer(_) | SessionCommand::Keyboard(_) => {}
                         SessionCommand::Resize { width, height } => {
                             outputs.extend(request_resize(&mut stage, width, height));
                         }
@@ -1054,21 +1062,6 @@ fn terminated(reason: &GracefulDisconnectReason) -> SessionStatus {
         GracefulDisconnectReason::Other(description) => failed(SessionError::SessionEnded {
             reason: description.clone(),
         }),
-    }
-}
-
-/// 把输入 PDU 编码成待发送的帧。
-fn send_input(
-    stage: &mut ActiveStage,
-    image: &mut DecodedImage,
-    events: Vec<FastPathInputEvent>,
-) -> Vec<ActiveStageOutput> {
-    match stage.process_fastpath_input(image, &events) {
-        Ok(outputs) => outputs,
-        Err(source) => {
-            warn!(error = %source, "输入编码失败");
-            Vec::new()
-        }
     }
 }
 
@@ -1574,15 +1567,18 @@ mod tests {
     fn hooks_wake_the_ui_only_when_one_was_registered() {
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&hits);
-        let hooks = Hooks::new(Arc::new(move || {
-            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }));
+        let hooks = Hooks::new(
+            Arc::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+            mpsc::unbounded_channel().0,
+        );
         hooks.wake();
         hooks.wake();
         assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 2);
 
         // 没注册回调的那一套（探针用）调用多少次都只是空操作。
-        Hooks::without_wake().wake();
+        Hooks::without_wake(mpsc::unbounded_channel().0).wake();
     }
 
     #[tokio::test]

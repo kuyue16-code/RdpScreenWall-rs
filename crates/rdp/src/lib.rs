@@ -5,6 +5,7 @@ pub mod engine;
 pub mod error;
 pub mod frame;
 pub mod input;
+pub mod input_worker;
 pub mod manager;
 pub mod pacing;
 pub mod quality;

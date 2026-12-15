@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::command::SessionCommand;
 use crate::error::{SessionError, describe};
 use crate::frame::Frame;
+use crate::input_worker::{self, InputEvent, Route, route};
 use crate::manager::{ConnectError, DisconnectOutcome, SessionManager};
 use crate::session::{self, Hooks, SessionParams, SessionStatus, StatusUpdate};
 use crate::stats::StatsUpdate;
@@ -84,6 +85,8 @@ struct Supervisor {
     stats_tx: broadcast::Sender<StatsUpdate>,
     /// 交给每一条会话线程的东西：叫醒界面的回调、固定帧率的时间轴起点。
     hooks: Hooks,
+    /// 输入线程的入口：会话结束时靠它通知输入线程丢掉这一路。
+    input_tx: mpsc::UnboundedSender<InputEvent>,
 }
 
 impl Supervisor {
@@ -145,6 +148,9 @@ impl Supervisor {
     fn finish(&self, host_id: &str, final_status: SessionStatus) {
         self.lock().running.remove(host_id);
         self.lock().waiting.remove(host_id);
+        let _ = self.input_tx.send(InputEvent::Detach {
+            host_id: host_id.to_owned(),
+        });
         let _ = self.status_tx.send(StatusUpdate {
             host_id: host_id.to_owned(),
             status: final_status,
@@ -187,23 +193,31 @@ impl Engine {
     ///
     /// 这样建的引擎不会叫醒界面（探针一类的命令行程序自己轮询）；界面要用 [`Self::with_wake`]。
     pub fn new() -> Self {
-        Self::with_hooks(Hooks::without_wake())
+        Self::with_hooks(None)
     }
 
     /// 同 [`Self::new`]，但每发布一帧画面都会调用 `wake`——界面把自己的「请求重绘」注册进来，
     /// 画面一到就能显示，不必等到下一次输入或定时重绘。
     pub fn with_wake(wake: Wake) -> Self {
-        Self::with_hooks(Hooks::new(wake))
+        Self::with_hooks(Some(wake))
     }
 
-    fn with_hooks(hooks: Hooks) -> Self {
+    fn with_hooks(wake: Option<Wake>) -> Self {
         let (status_tx, _) = broadcast::channel(STATUS_CHANNEL_CAPACITY);
         let (stats_tx, _) = broadcast::channel(STATS_CHANNEL_CAPACITY);
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        if let Err(source) = input_worker::spawn(input_rx) {
+            tracing::warn!(error = %source, "输入线程启动失败，键鼠输入将不可用");
+        }
         let supervisor = Supervisor {
             registry: Arc::new(Mutex::new(Registry::default())),
             status_tx,
             stats_tx,
-            hooks,
+            hooks: match wake {
+                Some(wake) => Hooks::new(wake, input_tx.clone()),
+                None => Hooks::without_wake(input_tx.clone()),
+            },
+            input_tx,
         };
         spawn_status_pump(&supervisor);
         Self { supervisor }
@@ -251,11 +265,27 @@ impl Engine {
     }
 
     /// 转发一条输入 / 分辨率指令。会话不在时返回 false，界面据此丢弃事件。
+    ///
+    /// 键鼠走输入线程（编码不需要会话状态），改分辨率与断开留在会话线程（要借会话状态）。
     pub fn send(&self, host_id: &str, command: SessionCommand) -> bool {
-        let sender = self.supervisor.lock().running.get(host_id).cloned();
-        match sender {
-            Some(sender) => sender.try_send(command).is_ok(),
-            None => false,
+        let registry = self.supervisor.lock();
+        if !registry.running.contains_key(host_id) {
+            return false;
+        }
+        match route(&command) {
+            Route::Input => self
+                .supervisor
+                .input_tx
+                .send(InputEvent::Command {
+                    host_id: host_id.to_owned(),
+                    command,
+                    origin: std::time::Instant::now(),
+                })
+                .is_ok(),
+            Route::Session => registry
+                .running
+                .get(host_id)
+                .is_some_and(|sender| sender.try_send(command).is_ok()),
         }
     }
 
