@@ -165,7 +165,7 @@ impl MfH264Decoder {
 }
 
 /// 起一条解码线程。名额用完、后端起不来、线程起不来，都得到一个「不可用」的解码器：
-/// 管线随后不宣告任何 AVC 能力集，服务端退回软件解码。
+/// 管线随后不宣告任何 AVC 能力集，服务端退回 ClearCodec / progressive（由本机软件解码）。
 pub(crate) fn spawn(
     factory: BackendFactory,
     timing: Arc<SharedTiming>,
