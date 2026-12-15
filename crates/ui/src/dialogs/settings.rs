@@ -358,7 +358,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         setting(
                             ui,
                             "画质",
-                            "流畅 16 位色 · 高清 24 位色 · 超清 32 位色 · 原画 32 位色，并保留墙纸、主题等桌面特效。",
+                            concat!(
+                                "流畅 16 位色 · 高清 24 位色 · 超清 32 位色 · 原画 32 位色，并保留墙纸、主题等桌面特效。",
+                                "图形管线开启时，颜色深度与是否有损由服务端编码器决定，这一档的作用会变小。"
+                            ),
                             |ui| {
                                 let choices: Vec<(&str, bool)> = PictureQuality::ALL
                                     .iter()

@@ -129,6 +129,8 @@ pub struct LinkSetup {
     pub color_depth: u8,
     /// 是否向服务端启用了线路压缩。
     pub compression: bool,
+    /// 这一路是否向服务端要了图形管线（MS-RDPEGFX）。
+    pub graphics_pipeline: bool,
 }
 
 /// 指标采样通知。
@@ -359,6 +361,7 @@ mod tests {
                 quality: "高清",
                 color_depth: 24,
                 compression: true,
+                graphics_pipeline: true,
             },
             Arc::new(SharedTiming::default()),
             Arc::new(SharedTiming::default()),

@@ -1,19 +1,31 @@
-//! 图形管线处理器：只记日志。能力集用默认实现，画面由管线自己合成进解码图。
+//! 图形管线处理器：只记日志，外加一个「图形输出被重置」的信号。
+//!
+//! `ActiveStage` 在合成时就把管线的重置标志消费掉了，会话侧看不到；这里自己留一个，
+//! 会话循环读到后把帧缓冲降级成「未确认画满」——否则周期性整帧同步会把还没重绘的地方刷成黑块。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ironrdp_egfx::client::{GraphicsPipelineHandler, Surface};
 use ironrdp_egfx::pdu::CapabilitySet;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// 这一路会话的处理器。回调都在会话线程上跑。
 pub(crate) struct GfxHandler {
     host_id: String,
+    reset: Arc<AtomicBool>,
 }
 
 impl GfxHandler {
-    pub(crate) fn new(host_id: &str) -> Self {
-        Self {
-            host_id: host_id.to_owned(),
-        }
+    pub(crate) fn with_reset(host_id: &str) -> (Self, Arc<AtomicBool>) {
+        let reset = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                host_id: host_id.to_owned(),
+                reset: Arc::clone(&reset),
+            },
+            reset,
+        )
     }
 }
 
@@ -23,7 +35,8 @@ impl GraphicsPipelineHandler for GfxHandler {
     }
 
     fn on_reset_graphics(&mut self, width: u32, height: u32) {
-        debug!(host_id = %self.host_id, width, height, "服务端重置图形输出");
+        warn!(host_id = %self.host_id, width, height, "服务端重置图形输出：解码图已清空");
+        self.reset.store(true, Ordering::SeqCst);
     }
 
     fn on_reset_graphics_rejected(&mut self, width: u32, height: u32) {
@@ -53,11 +66,23 @@ impl GraphicsPipelineHandler for GfxHandler {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
 
     #[test]
     fn the_handler_advertises_the_default_capability_sets() {
-        let caps = GraphicsPipelineHandler::capabilities(&GfxHandler::new("win10-1"));
+        let caps = GraphicsPipelineHandler::capabilities(&GfxHandler::with_reset("win10-1").0);
         assert!(!caps.is_empty());
+    }
+
+    /// 服务端重置图形输出时要留下信号：会话侧据此把帧缓冲降级成「未确认画满」。
+    #[test]
+    fn a_graphics_reset_raises_the_signal_once() {
+        let (mut handler, reset) = GfxHandler::with_reset("win10-1");
+        assert!(!reset.swap(false, Ordering::SeqCst));
+        handler.on_reset_graphics(1920, 1080);
+        assert!(reset.swap(false, Ordering::SeqCst));
+        assert!(!reset.swap(false, Ordering::SeqCst), "信号读一次就清掉");
     }
 }

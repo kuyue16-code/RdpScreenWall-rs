@@ -22,6 +22,7 @@
 use std::error::Error;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ironrdp_connector::connection_activation::{
@@ -250,6 +251,13 @@ pub(crate) async fn run(
             params.compression = false;
             continue;
         }
+        if should_retry_without_graphics_pipeline(&params, &outcome) {
+            // 图形管线是新开的通道，个别服务端在能力协商或首帧上就报协议错误。这时关掉它再连
+            // 一次——和原来一样能连上，界面的指标提示里能看到这一路的图形管线已被关掉。
+            warn!(host_id = %host_id, "协商图形管线后出现协议错误，改为不开图形管线重连一次");
+            params.graphics_pipeline = false;
+            continue;
+        }
         match &outcome {
             SessionStatus::Failed(detail) => {
                 warn!(host_id = %host_id, code = detail.code, "会话结束于错误")
@@ -266,6 +274,14 @@ pub(crate) async fn run(
 /// 账号一类的问题与压缩无关，照原样报给使用者。
 fn should_retry_without_compression(params: &SessionParams, outcome: &SessionStatus) -> bool {
     params.compression
+        && matches!(outcome, SessionStatus::Failed(detail) if detail.code == error::PROTOCOL_FAILED)
+}
+
+/// 会话以 `outcome` 告终：要不要关掉图形管线再连一次？
+///
+/// 与压缩回退同一口径：只在「这次开了」且「败在协议上」时重连，而且最多一次。
+fn should_retry_without_graphics_pipeline(params: &SessionParams, outcome: &SessionStatus) -> bool {
+    params.graphics_pipeline
         && matches!(outcome, SessionStatus::Failed(detail) if detail.code == error::PROTOCOL_FAILED)
 }
 
@@ -301,6 +317,7 @@ async fn attempt(
                     quality: connected.level.label(),
                     color_depth: u8::try_from(connected.profile.color_depth).unwrap_or(u8::MAX),
                     compression: params.compression,
+                    graphics_pipeline: params.graphics_pipeline,
                 },
                 input_timing.clone(),
                 hardware_decode,
@@ -319,6 +336,7 @@ async fn attempt(
                 clipboard,
                 sampler,
                 hooks,
+                connected.gfx_reset,
             )
             .await
         }
@@ -360,6 +378,8 @@ struct Connected {
     probe: Option<stats::TcpProbe>,
     level: QualityLevel,
     profile: PictureProfile,
+    /// 图形输出被重置的信号；没开图形管线时为 `None`。
+    gfx_reset: Option<Arc<AtomicBool>>,
 }
 
 /// TCP → TLS →（NLA）→ 连接序列。返回活动阶段需要的结果与升级后的帧通道。
@@ -380,7 +400,7 @@ async fn connect(
     let level = params.quality.resolve(Some(handshake));
     let profile = level.profile(params.color_depth_cap);
     let mut connector = ClientConnector::new(connector_config(params, profile), client_addr);
-    attach_static_channels(&mut connector, params, clipboard, hardware_decode);
+    let gfx_reset = attach_static_channels(&mut connector, params, clipboard, hardware_decode);
 
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
 
@@ -421,29 +441,35 @@ async fn connect(
         probe,
         level,
         profile,
+        gfx_reset,
     })
 }
 
 /// 把本工程用到的静态虚拟通道挂到连接器上：动态分辨率、剪贴板，以及（开着时）远程声音。
 ///
 /// 挂上去的通道会写进连接时发给服务端的通道清单，服务端只会往清单里的通道发数据。
+///
+/// 返回「服务端重置过图形输出」的信号；没开图形管线时为 `None`。
 fn attach_static_channels(
     connector: &mut ClientConnector,
     params: &SessionParams,
     clipboard: Option<&clipboard::SessionClipboard>,
     hardware_decode: Arc<SharedTiming>,
-) {
+) -> Option<Arc<AtomicBool>> {
     let mut drdynvc =
         DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|capabilities| {
             debug!(?capabilities, "服务端支持动态分辨率");
             Ok(Vec::new())
         }));
+    let mut gfx_reset = None;
     if params.graphics_pipeline {
-        drdynvc = drdynvc.with_dynamic_channel(crate::gfx::client(
+        let (client, reset) = crate::gfx::client(
             &params.host_id,
             hardware_decode,
             params.hardware_decode_limit as usize,
-        ));
+        );
+        drdynvc = drdynvc.with_dynamic_channel(client);
+        gfx_reset = Some(reset);
     }
     connector.attach_static_channel(drdynvc);
     if let Some(clipboard) = clipboard {
@@ -452,6 +478,7 @@ fn attach_static_channels(
     if params.audio {
         connector.attach_static_channel(crate::audio::AudioChannel::new());
     }
+    gfx_reset
 }
 
 /// 解析地址、建立 TCP 连接，量下握手花了多久，然后关掉 Nagle 算法。
@@ -742,6 +769,7 @@ async fn active_session(
     clipboard: &mut Option<clipboard::SessionClipboard>,
     mut sampler: Sampler,
     hooks: &Hooks,
+    gfx_reset: Option<Arc<AtomicBool>>,
 ) -> SessionStatus {
     let host_id = params.host_id.clone();
     let desktop_size = result.desktop_size;
@@ -1144,6 +1172,19 @@ async fn active_session(
             }
             flow.restart();
             report(status, &host_id, SessionStatus::Connected { width, height });
+        }
+
+        // 图形输出被重置：解码图清空了，缓冲里留着的是旧像素。把它降级成「未确认画满」，
+        // 周期性整帧同步就不会把还没重绘的地方刷成黑块；随后按服务端声明的能力要一次整屏重绘。
+        if gfx_reset
+            .as_ref()
+            .is_some_and(|reset| reset.swap(false, Ordering::SeqCst))
+        {
+            buffer.invalidate();
+            if redraw.any() {
+                request_full_redraw(&stage, &writes, buffer.width(), buffer.height(), redraw);
+                refresh_rounds = REFRESH_RETRY_ROUNDS;
+            }
         }
 
         if let Some(dirty) = dirty {
@@ -1576,6 +1617,33 @@ mod tests {
                 width: 1,
                 height: 1
             }
+        ));
+    }
+
+    /// 图形管线的回退与压缩回退同一口径：只在「这次开了」且「败在协议上」时重连一次。
+    #[test]
+    fn only_a_graphics_pipeline_session_that_fails_in_the_protocol_is_retried() {
+        let protocol = failed(SessionError::Protocol {
+            reason: "解码失败".to_owned(),
+        });
+        let params = SessionParams::default();
+        assert!(should_retry_without_graphics_pipeline(&params, &protocol));
+
+        let mut params = params;
+        params.graphics_pipeline = false;
+        assert!(
+            !should_retry_without_graphics_pipeline(&params, &protocol),
+            "已经是不开图形管线的连接：再试也是同样的结果"
+        );
+
+        let refused = failed(SessionError::Tcp {
+            host: "192.0.2.10".to_owned(),
+            port: 3389,
+            source: std::io::Error::other("拒绝连接"),
+        });
+        assert!(!should_retry_without_graphics_pipeline(
+            &SessionParams::default(),
+            &refused
         ));
     }
 

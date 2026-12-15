@@ -100,16 +100,22 @@ fn format_upload_timing(timing: Option<Timing>) -> String {
 
 /// 悬停时把上下行拆开：屏幕上那一个带宽是两者之和，不说明容易被看成只有下行。
 ///
-/// 顺带报出这一路连接实际谈定的画质与线路压缩。画质在连接时一次定下、中途不变，选了「自动」
-/// 的人得有地方看到它最终选了哪一档；压缩被自动关掉（协议出错后的兜底）时也只在这里看得到。
+/// 顺带报出这一路连接实际谈定的画质、线路压缩与图形管线。三样都在连接时一次定下、中途不变：
+/// 选了「自动」的人得有地方看到它最终选了哪一档；压缩或图形管线被自动关掉（协议出错后的兜底）
+/// 时也只在这里看得到。
 pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: BitrateUnit) -> String {
     format!(
-        "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{}\n解码 {} · 硬解 {} · 发布 {} · 输入 {} · 上屏 {}",
+        "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{} · 图形管线{}\n解码 {} · 硬解 {} · 发布 {} · 输入 {} · 上屏 {}",
         format_bitrate(stats.rx_bps, unit),
         format_bitrate(stats.tx_bps, unit),
         stats.setup.quality,
         stats.setup.color_depth,
         if stats.setup.compression {
+            "已开启"
+        } else {
+            "已关闭"
+        },
+        if stats.setup.graphics_pipeline {
             "已开启"
         } else {
             "已关闭"
@@ -620,6 +626,7 @@ mod tests {
                 quality: "高清",
                 color_depth: 24,
                 compression: true,
+                graphics_pipeline: true,
             },
             timings: rdp_wall_rdp::stats::StageTimings::default(),
         }
@@ -749,7 +756,7 @@ mod tests {
                 None,
                 BitrateUnit::Megabits
             ),
-            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启 · 图形管线已开启\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
         );
         assert_eq!(
             metrics_tooltip(
@@ -757,12 +764,12 @@ mod tests {
                 None,
                 BitrateUnit::Megabytes
             ),
-            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启 · 图形管线已开启\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 
-    /// 连接时谈定的画质与压缩状态要能从悬停提示里看到：「自动」最后选了哪一档、压缩是不是被
-    /// 自动关掉了，别处没有地方看。
+    /// 连接时谈定的画质、压缩与图形管线状态要能从悬停提示里看到：「自动」最后选了哪一档、
+    /// 压缩与图形管线是不是被自动关掉了，别处没有地方看。
     #[test]
     fn the_tooltip_reports_the_negotiated_quality_and_compression() {
         let mut sample = stats(None, 0, 0, 0);
@@ -770,10 +777,11 @@ mod tests {
             quality: "流畅",
             color_depth: 16,
             compression: false,
+            graphics_pipeline: false,
         };
         assert_eq!(
             metrics_tooltip(&sample, None, BitrateUnit::Megabits),
-            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭 · 图形管线已关闭\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 
