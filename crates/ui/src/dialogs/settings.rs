@@ -435,6 +435,23 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             ui.add_space(4.0);
                             ui.label(caption(format!("本次运行：{rendering}")));
                         }
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        if ui
+                            .checkbox(
+                                &mut app.data.settings.graphics_pipeline,
+                                egui::RichText::new("图形管线（显卡编码与硬解）").size(LABEL_SIZE),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(caption(concat!(
+                            "让远端用显卡把画面编成 H.264、本机用显卡解码，延迟更低、占用更少。",
+                            "远端没有显卡或本机硬解不可用时自动退回软件解码；改动后重连才生效。"
+                        )));
                         ui.add_space(8.0);
                         ui.label(caption("画质在连接时谈定，刷新率随连接一起生效；改动后重连才生效。"));
                     });

@@ -93,6 +93,8 @@ pub struct SessionParams {
     /// 是否把目标机的声音搬到本机播放（MS-RDPEA）。关掉时连接里不带 `rdpsnd` 通道，目标机
     /// 也就不送声音数据。
     pub audio: bool,
+    /// 是否向服务端要图形管线（MS-RDPEGFX）动态通道。
+    pub graphics_pipeline: bool,
 }
 
 impl Default for SessionParams {
@@ -111,6 +113,7 @@ impl Default for SessionParams {
             refresh: Refresh::Auto,
             compression: true,
             audio: true,
+            graphics_pipeline: true,
         }
     }
 }
@@ -420,12 +423,15 @@ fn attach_static_channels(
     params: &SessionParams,
     clipboard: Option<&clipboard::SessionClipboard>,
 ) {
-    connector.attach_static_channel(DrdynvcClient::new().with_dynamic_channel(
-        DisplayControlClient::new(|capabilities| {
+    let mut drdynvc =
+        DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|capabilities| {
             debug!(?capabilities, "服务端支持动态分辨率");
             Ok(Vec::new())
-        }),
-    ));
+        }));
+    if params.graphics_pipeline {
+        drdynvc = drdynvc.with_dynamic_channel(crate::gfx::client(&params.host_id));
+    }
+    connector.attach_static_channel(drdynvc);
     if let Some(clipboard) = clipboard {
         connector.attach_static_channel(ironrdp_cliprdr::Cliprdr::new(clipboard.build_backend()));
     }
@@ -494,8 +500,9 @@ fn connector_config(params: &SessionParams, profile: PictureProfile) -> ironrdp_
         connection_type: ironrdp_pdu::gcc::ConnectionType::NotUsed,
         remote_application_mode: false,
         rail_support_level: capability_sets::RailSupportLevel::empty(),
-        // 不主动要 EGFX（图形管线）动态通道：本工程不消费 EGFX 输出。
-        support_dyn_vc_gfx_protocol: false,
+        // 图形管线（EGFX）：开着时服务端改用显卡编码。解码器不可用时管线自己会把含 AVC 的
+        // 能力集过滤掉，服务端退回 ClearCodec / progressive。
+        support_dyn_vc_gfx_protocol: params.graphics_pipeline,
         // 颜色深度与「是否允许有损压缩」来自画质档位。编解码器的声明与不设置时相同：只声明
         // 协议库能解的 RemoteFX。
         bitmap: Some(BitmapConfig {
@@ -1055,9 +1062,30 @@ async fn active_session(
                 | ActiveStageOutput::PointerBitmap(_) => {
                     // 连接时关掉了服务端指针绘制，指针由界面自己画。
                 }
-                // 新版会话库另外几种输出（监视器布局、窗口化订单、EGFX 等），本界面用不到。
+                // RemoteApp 窗口的画面不在会话图里，本工程不支持窗口化，保持忽略。
+                ActiveStageOutput::WindowSurfaceUpdates(_) => {}
+                // 新版会话库另外几种输出（监视器布局、窗口化订单等），本界面用不到。
                 _ => {}
             }
+        }
+
+        // 图形管线的 ResetGraphics 会直接改解码图的尺寸，这是重新激活之外第二条改尺寸的路。
+        // 缓冲与解码图尺寸不一致时 `FrameBuffer::publish` 会一直报「帧尺寸与画面不符」，
+        // 所以这里换一块缓冲，用旧画面放大垫底。
+        if (image.width(), image.height()) != (buffer.width(), buffer.height()) {
+            let (width, height) = (image.width(), image.height());
+            let previous = buffer.snapshot_pixels();
+            buffer = FrameBuffer::new(width, height);
+            if let Some((src_width, src_height, pixels)) = previous {
+                buffer.seed_scaled(&pixels, src_width, src_height, Instant::now());
+                frames.publish(
+                    buffer.picture(),
+                    frame::Region::full(u32::from(width), u32::from(height)),
+                );
+                hooks.wake();
+            }
+            flow.restart();
+            report(status, &host_id, SessionStatus::Connected { width, height });
         }
 
         if let Some(dirty) = dirty {
@@ -1401,6 +1429,22 @@ mod tests {
                 .get_static_channel_processor::<ironrdp_dvc::DrdynvcClient>()
                 .is_some(),
             "动态分辨率的载体照常挂着"
+        );
+    }
+
+    /// 图形管线开关原样传给连接器：关掉时连接里根本不提这个动态通道。
+    #[test]
+    fn the_connector_asks_for_the_graphics_pipeline_only_when_the_setting_is_on() {
+        let mut params = SessionParams::default();
+        assert!(
+            connector_config(&params, crate::quality::QualityLevel::High.profile(32))
+                .support_dyn_vc_gfx_protocol
+        );
+
+        params.graphics_pipeline = false;
+        assert!(
+            !connector_config(&params, crate::quality::QualityLevel::High.profile(32))
+                .support_dyn_vc_gfx_protocol
         );
     }
 

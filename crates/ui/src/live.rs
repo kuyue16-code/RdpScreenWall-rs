@@ -299,6 +299,7 @@ impl Live {
             refresh: refresh_of(settings.refresh_rate, settings.fixed_frame_rate),
             compression: true,
             audio: settings.audio_playback,
+            graphics_pipeline: settings.graphics_pipeline,
         };
         // 帧通道按主机复用，重连后拿到的还是同一条，这里只是确保本端订阅过。
         let receiver = self.engine.frames(&profile.id);

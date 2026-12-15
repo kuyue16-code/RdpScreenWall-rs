@@ -4,6 +4,7 @@ pub mod display;
 pub mod engine;
 pub mod error;
 pub mod frame;
+mod gfx;
 pub mod input;
 pub mod input_worker;
 pub mod manager;

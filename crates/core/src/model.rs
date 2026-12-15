@@ -415,6 +415,10 @@ pub struct AppSettings {
     /// 是否把远程主机的声音搬到本机播放（MS-RDPEA，rdpsnd 通道）。改动后重连才生效。
     #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub audio_playback: bool,
+    /// 是否向服务端要图形管线（MS-RDPEGFX）动态通道。开着时服务端改用显卡编码 H.264，
+    /// 本机用显卡解码；关掉即回到一期的传统位图路径。改动后重连才生效。
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
+    pub graphics_pipeline: bool,
 }
 
 impl Default for AppSettings {
@@ -438,6 +442,7 @@ impl Default for AppSettings {
             fixed_frame_rate: false,
             hardware_acceleration: true,
             audio_playback: true,
+            graphics_pipeline: true,
         }
     }
 }
@@ -618,6 +623,7 @@ mod tests {
             "BitmapCache",
             "Columns",
             "FixedFrameRate",
+            "GraphicsPipeline",
             "HardwareAcceleration",
             "LowBandwidthMode",
             "PictureQuality",
@@ -828,6 +834,21 @@ mod tests {
         let data: AppData = serde_json::from_str(r#"{"Profiles":null,"Settings":null}"#).unwrap();
         assert!(data.profiles.is_empty());
         assert_eq!(data.settings, AppSettings::default());
+    }
+
+    /// 图形管线默认开着；配置文件里没有这一项、或者写着 null，都按开着处理。
+    #[test]
+    fn a_missing_or_null_graphics_pipeline_setting_turns_it_on() {
+        let missing: AppSettings = serde_json::from_str("{}").expect("空对象");
+        assert!(missing.graphics_pipeline);
+
+        let null: AppSettings =
+            serde_json::from_str(r#"{"GraphicsPipeline":null}"#).expect("显式 null");
+        assert!(null.graphics_pipeline);
+
+        let off: AppSettings =
+            serde_json::from_str(r#"{"GraphicsPipeline":false}"#).expect("显式关闭");
+        assert!(!off.graphics_pipeline);
     }
 
     #[test]
