@@ -1176,10 +1176,14 @@ async fn active_session(
             report(status, &host_id, SessionStatus::Connected { width, height });
         }
 
-        // 图形输出被重置：解码图清空了，缓冲里留着的是旧像素。把它降级成「未确认画满」，
-        // 周期性整帧同步就不会把还没重绘的地方刷成黑块；随后仍按服务端声明的能力补要一次整屏
-        // 重绘——上面换尺寸那一块自己不要求（图形管线会自己推、会话库还会把第一条图形更新扩成
-        // 整屏），这里是防服务端不主动重画的双保险，别当成多余的重绘删掉。
+        // 图形输出被重置：解码图清空了，缓冲里留着的是旧像素。`invalidate()` 把它降级成
+        // 「未确认画满」，但这只护住重置到第一条图形更新之间的空档：上游 `ironrdp-session` 0.14
+        // 的 `ActiveStage::widen_to_full_refresh` 会把重置后的第一条图形更新扩成整屏并丢掉真实
+        // damage 区域；那条更新一到，`note_dirty(全屏)` 又把 `covered` 置回真、排进整屏待同步，
+        // `publish` 就会把重置清空过的画布整幅抄进缓冲，还没重绘的地方可能变成黑块。这里仍
+        // 保留 `invalidate()` 与随后按服务端声明过的能力补要一次整屏重绘（防服务端不主动重画），
+        // 但会不会出黑块要等真机确认（设计 §8 / 更新记录的真机待测清单）：上游把真实 damage
+        // 抹成整屏后客户端手里没有可恢复的信息，真机复现之前不改 `frame.rs` 的同步语义。
         if gfx_reset
             .as_ref()
             .is_some_and(|reset| reset.swap(false, Ordering::SeqCst))

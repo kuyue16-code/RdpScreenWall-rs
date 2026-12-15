@@ -244,12 +244,15 @@ fn run(
                     generation: submitted,
                     result: None,
                 });
-                // 结果只属于刚放进去的这一格：前面还压着的提交不能被后面的结果顶掉。
-                let slot = queue.back_mut().expect("刚放进去的槽");
-                match outcome {
-                    Ok(Decoded::Frame(frame)) => slot.result = Some(Ok(frame_to_picture(frame))),
-                    Ok(Decoded::Withheld) => {}
-                    Err(reason) => slot.result = Some(Err(DecoderError::msg(reason))),
+                // 结果按提交顺序归位：后端可以压着不出，也可以晚一拍才吐出早先提交的画面，
+                // 所以只填最早还空着的槽——写死在刚推入的这一格，会把旧画面算到更新的提交头上。
+                let picture = match outcome {
+                    Ok(Decoded::Frame(frame)) => Some(Ok(frame_to_picture(frame))),
+                    Ok(Decoded::Withheld) => None,
+                    Err(reason) => Some(Err(DecoderError::msg(reason))),
+                };
+                if let Some(result) = picture {
+                    fill(&mut queue, result);
                 }
             }
             Cmd::Flush => {
@@ -303,7 +306,7 @@ fn has_empty_slot(queue: &VecDeque<Slot>) -> bool {
     queue.iter().any(|slot| slot.result.is_none())
 }
 
-/// 把结果填进最早的空槽：flush 吐出来的帧按提交顺序对应那些还空着的格。
+/// 把结果填进最早的空槽：`Submit` 拿到的结果与 flush 吐出来的帧都按提交顺序对应那些还空着的格。
 fn fill(queue: &mut VecDeque<Slot>, result: DecoderResult<DecodedPicture>) {
     if let Some(slot) = queue.iter_mut().find(|slot| slot.result.is_none()) {
         slot.result = Some(result);
@@ -456,7 +459,10 @@ mod tests {
         Arc::new(|| Ok(Box::new(Solid) as Box<dyn Backend>))
     }
 
-    /// 前两帧先压着不出结果，之后每帧立刻出；`drain` 把压着的两帧吐出来。
+    /// 前几帧先压着不出结果，`drain` 按提交顺序把压着的帧吐出来。
+    ///
+    /// 不再模拟「第三帧立刻出、前两帧还压着」：结果按提交顺序归位后，`decode` 吐出的画面属于
+    /// 最早还空着的提交（晚一帧输出的解码器就是这样），假后端没法再说清那是后一次提交的帧。
     struct Withholding {
         held: Vec<RawFrame>,
     }
@@ -464,7 +470,7 @@ mod tests {
     impl Backend for Withholding {
         fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
             let frame = marker_frame(16, 16, data);
-            if self.held.len() < 2 {
+            if self.held.len() < 3 {
                 self.held.push(frame);
                 return Ok(Decoded::Withheld);
             }
@@ -618,6 +624,57 @@ mod tests {
         assert_eq!(marker(&poll_until(&mut decoder)), [2, 0, 0, 0]);
     }
 
+    /// 晚一帧才出结果的后端：每次 `decode` 吐出上一次提交的画面，把这一次的压着；
+    /// `drain` 把最后压着的那一帧吐出来。
+    struct OneLate {
+        held: Option<RawFrame>,
+    }
+
+    impl Backend for OneLate {
+        fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
+            let previous = self.held.replace(marker_frame(16, 16, data));
+            match previous {
+                Some(frame) => Ok(Decoded::Frame(frame)),
+                None => Ok(Decoded::Withheld),
+            }
+        }
+
+        fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
+            self.held.take().into_iter().map(Ok).collect()
+        }
+
+        fn discard(&mut self) {
+            self.held = None;
+        }
+
+        fn reset(&mut self) {
+            self.held = None;
+        }
+    }
+
+    /// 结果迟到一拍也算在它自己那次提交头上：后端吐出的是上一次提交的画面，
+    /// 不能顺着刚推入的槽写进更新的提交里。
+    #[test]
+    fn a_picture_that_arrives_one_submission_late_keeps_submission_order() {
+        let factory: BackendFactory =
+            Arc::new(|| Ok(Box::new(OneLate { held: None }) as Box<dyn Backend>));
+        let mut decoder = spawn(
+            factory,
+            Arc::new(SharedTiming::default()),
+            &Budget::new(),
+            PLENTY,
+        );
+        ready(&mut decoder);
+
+        for tag in [1u8, 2, 3] {
+            decoder.submit(&[tag, 0, 0, 0]).expect("投递");
+        }
+        decoder.flush();
+        assert_eq!(marker(&poll_until(&mut decoder)), [1, 0, 0, 0]);
+        assert_eq!(marker(&poll_until(&mut decoder)), [2, 0, 0, 0]);
+        assert_eq!(marker(&poll_until(&mut decoder)), [3, 0, 0, 0]);
+    }
+
     #[test]
     fn a_reset_starts_over_with_nothing_pending() {
         let mut decoder = spawn(
@@ -649,7 +706,7 @@ mod tests {
         for tag in [1u8, 2, 3] {
             decoder.submit(&[tag, 0, 0, 0]).expect("投递");
         }
-        // 第三帧已经解出来了，但前两帧还压着：结果必须按提交顺序出。
+        // 三帧全还压在解码器里：谁也不能先出结果，只能等 flush 的 drain 按提交顺序补上。
         assert!(decoder.poll_decoded().is_none(), "队头还没出结果");
 
         decoder.flush();

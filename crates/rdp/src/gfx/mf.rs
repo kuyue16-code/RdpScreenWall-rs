@@ -5,6 +5,9 @@
 //! progressive（由本机软件解码）。
 //!
 //! COM 对象全部活在本结构里，而本结构只在解码线程上创建和使用。
+//!
+//! 测试里另走 `MfBackend::with_flags` 用同一套代码驱动本机随手哪种 H.264 解码器 MFT（没有硬件
+//! 解码器的开发机上是系统自带的软件解码器）；产品路径只走 `new()` 的硬件枚举。
 
 use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
@@ -22,10 +25,11 @@ use windows::Win32::Media::MediaFoundation::{
     IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_FRAME_SIZE,
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION, MF2DBuffer_LockFlags_Read,
     MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFMediaType_Video, MFSampleExtension_Discontinuity, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
+    MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_SET_D3D_MANAGER,
+    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+    MFVideoFormat_H264, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::core::{Error, GUID, IUnknown, Interface};
@@ -86,7 +90,8 @@ fn create_device_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager, 
     Ok(manager)
 }
 
-fn create_hardware_decoder() -> Result<IMFTransform, String> {
+/// 按 `flags` 枚举 H.264 解码器 MFT（要求 NV12 输出）并激活第一个；枚举不到返回 `Ok(None)`。
+fn create_decoder(flags: MFT_ENUM_FLAG) -> Result<Option<IMFTransform>, String> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_H264,
@@ -101,14 +106,14 @@ fn create_hardware_decoder() -> Result<IMFTransform, String> {
     unsafe {
         MFTEnumEx(
             MFT_CATEGORY_VIDEO_DECODER,
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            flags,
             Some(&input),
             Some(&output),
             &mut activates,
             &mut count,
         )
     }
-    .map_err(|error| format!("枚举硬件 H.264 解码器失败：{error}"))?;
+    .map_err(|error| format!("枚举 H.264 解码器 MFT 失败：{error}"))?;
 
     if count == 0 || activates.is_null() {
         // 枚举不到也不代表没有分配：数组可能已经建好了只是空的，照样要还回去。
@@ -116,7 +121,7 @@ fn create_hardware_decoder() -> Result<IMFTransform, String> {
             // SAFETY: 数组由 `MFTEnumEx` 分配，调用方负责用 `CoTaskMemFree` 归还。
             unsafe { CoTaskMemFree(Some(activates as *const core::ffi::c_void)) };
         }
-        return Err("这台机器没有硬件 H.264 解码器".to_owned());
+        return Ok(None);
     }
     // SAFETY: 枚举结果是一段 `count` 个 `IMFActivate` 的数组，数组本身由调用方归还。
     let entries = unsafe { core::slice::from_raw_parts_mut(activates, count as usize) };
@@ -131,8 +136,9 @@ fn create_hardware_decoder() -> Result<IMFTransform, String> {
 
     let activate = activate.ok_or_else(|| "枚举结果里没有可用的解码器".to_owned())?;
     // SAFETY: 激活对象在本函数内有效，激活出来的解码器由返回值持有。
-    unsafe { activate.ActivateObject::<IMFTransform>() }
-        .map_err(|error| format!("激活硬件解码器失败：{error}"))
+    let transform = unsafe { activate.ActivateObject::<IMFTransform>() }
+        .map_err(|error| format!("激活 H.264 解码器 MFT 失败：{error}"))?;
+    Ok(Some(transform))
 }
 
 fn set_guid(media_type: &IMFMediaType, key: &GUID, value: &GUID) -> Result<(), String> {
@@ -158,6 +164,17 @@ fn nv12_output_type(transform: &IMFTransform) -> Result<IMFMediaType, String> {
     Err("解码器没有提供 NV12 输出格式".to_owned())
 }
 
+/// 读输出流信息：解码器自己分配不分配样本，以及要我们先给的输出缓冲（字节）。
+fn output_stream_info(transform: &IMFTransform) -> Result<(bool, u32), String> {
+    // SAFETY: 只读一个结构，接口自己填。
+    let info = unsafe { transform.GetOutputStreamInfo(0) }
+        .map_err(|error| format!("读输出流信息失败：{error}"))?;
+    // 标志位在 windows 里是 i32 的新类型，流信息里的 dwFlags 是 u32：换算一次再比。
+    let provides_samples =
+        info.dwFlags & u32::try_from(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0).unwrap_or(0) != 0;
+    Ok((provides_samples, info.cbSize))
+}
+
 /// `MFT_OUTPUT_DATA_BUFFER` 的 `pSample` / `pEvents` 是 `ManuallyDrop`：解码器写进去的那份引用
 /// 归调用方还。漏一次就漏一个样本，连带漏掉它背后的显存表面，几秒钟就能把解码器的表面池耗光，
 /// 而 `NEED_MORE_INPUT` 与输出类型变化那两条提前返回的路同样要还。
@@ -173,7 +190,7 @@ impl Drop for OutputBuffers {
     }
 }
 
-/// 硬件 H.264 解码器。
+/// H.264 解码器 MFT 后端；产品路径只走 `new()`（只认硬件解码器）。
 pub(crate) struct MfBackend {
     transform: IMFTransform,
     /// 解码器自己分配输出样本时为真；否则要我们先给一个空样本。
@@ -183,6 +200,9 @@ pub(crate) struct MfBackend {
     parameters: ParameterSets,
     /// 新码流必须以带参数集的关键帧开头；重置之后重新变成真。
     need_keyframe: bool,
+    /// 上一次 DRAIN 之后还没喂过样本：紧接着的那个样本必须带 discontinuity 属性，
+    /// 否则解码器不接受输入。`FLUSH` 清掉流状态时把这个要求一起作废。
+    needs_discontinuity: bool,
     /// 关键帧的序列参数集给出的画面尺寸。
     frame_size: Option<(usize, usize)>,
     timestamp: i64,
@@ -193,6 +213,13 @@ pub(crate) struct MfBackend {
 
 impl MfBackend {
     pub(crate) fn new() -> Result<Self, String> {
+        Self::with_flags(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)?
+            .ok_or_else(|| "这台机器没有硬件 H.264 解码器".to_owned())
+    }
+
+    /// 测试用构造：`flags` 决定枚举哪一类 H.264 解码器 MFT（产品只走 `new()` 的硬件枚举）。
+    /// 机器上一个解码器都枚举不到时返回 `Ok(None)`，让调用方能把「没有解码器」与初始化出错分开。
+    pub(crate) fn with_flags(flags: MFT_ENUM_FLAG) -> Result<Option<Self>, String> {
         // SAFETY: 在解码线程上第一次调用；COM 初始化失败就当成这一路没有硬解。
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
@@ -201,7 +228,9 @@ impl MfBackend {
 
         let device = create_device()?;
         let manager = create_device_manager(&device)?;
-        let transform = create_hardware_decoder()?;
+        let Some(transform) = create_decoder(flags)? else {
+            return Ok(None);
+        };
 
         // SAFETY: `manager` 在本结构内一直有效；`ulparam` 按接口约定传它的 IUnknown 指针。
         unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize) }
@@ -220,28 +249,24 @@ impl MfBackend {
         unsafe { transform.SetOutputType(0, &output_type, 0) }
             .map_err(|error| format!("设置 NV12 输出类型失败：{error}"))?;
 
-        // SAFETY: 只读一个结构，接口自己填。
-        let info = unsafe { transform.GetOutputStreamInfo(0) }
-            .map_err(|error| format!("读输出流信息失败：{error}"))?;
-        // 标志位在 windows 里是 i32 的新类型，流信息里的 dwFlags 是 u32：换算一次再比。
-        let provides_samples =
-            info.dwFlags & u32::try_from(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0).unwrap_or(0) != 0;
+        let (provides_samples, output_buffer_size) = output_stream_info(&transform)?;
 
         // SAFETY: 开始流式处理之前所有类型都已设好。
         unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }
             .map_err(|error| format!("通知解码器开始流式处理失败：{error}"))?;
 
-        Ok(Self {
+        Ok(Some(Self {
             transform,
             provides_samples,
-            output_buffer_size: info.cbSize,
+            output_buffer_size,
             parameters: ParameterSets::default(),
             need_keyframe: true,
+            needs_discontinuity: false,
             frame_size: None,
             timestamp: 0,
             _manager: manager,
             _device: device,
-        })
+        }))
     }
 
     fn output_size(&self) -> Result<(usize, usize), String> {
@@ -283,17 +308,27 @@ impl MfBackend {
             let sample = MFCreateSample().map_err(describe)?;
             sample.AddBuffer(&buffer).map_err(describe)?;
             sample.SetSampleTime(self.timestamp).map_err(describe)?;
+            if self.needs_discontinuity {
+                // DRAIN 之后必须由客户端在第一个样本上标 discontinuity（文档约定），
+                // 少了属性解码器会把这个样本当成接在旧流尾巴上。
+                sample
+                    .SetUINT32(&MFSampleExtension_Discontinuity as *const GUID, 1)
+                    .map_err(|error| format!("给样本设置 discontinuity 属性失败：{error}"))?;
+            }
             self.timestamp += 33_333;
             self.transform
                 .ProcessInput(0, &sample, 0)
                 .map_err(|error| format!("喂码流失败：{error}"))?;
+            // 属性只标 DRAIN 之后的第一个样本；既然解码器已经收下，就不该再标下一个。
+            self.needs_discontinuity = false;
         }
         Ok(())
     }
 
     fn pull(&mut self) -> Result<Decoded, String> {
         // 输出类型变了（码流换了分辨率）时要重新设一次；只重试一次，避免来回抖动。
-        for attempt in 0..2 {
+        let mut retried = false;
+        loop {
             // 解码器不自己出样本时，得先给它一个空的；大小按它声明的来。
             let provided = if self.provides_samples {
                 None
@@ -329,18 +364,26 @@ impl MfBackend {
                 Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
                     return Ok(Decoded::Withheld);
                 }
-                Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE && attempt == 0 => {
+                Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    if retried {
+                        return Err(format!("输出类型反复变化，放弃这一帧：{error}"));
+                    }
+                    retried = true;
                     let output_type = nv12_output_type(&self.transform)?;
                     // SAFETY: 输出类型在调用期间有效。
                     unsafe { self.transform.SetOutputType(0, &output_type, 0) }
                         .map_err(|error| format!("输出类型变化后重设失败：{error}"))?;
                     self.frame_size = None;
-                    continue;
+                    // 分辨率变了之后流信息可能跟着变：解码器要不要我们先给样本、缓冲要多大，
+                    // 都按重设后的输出类型重新读一遍。
+                    let (provides_samples, output_buffer_size) =
+                        output_stream_info(&self.transform)?;
+                    self.provides_samples = provides_samples;
+                    self.output_buffer_size = output_buffer_size;
                 }
                 Err(error) => return Err(format!("取解码结果失败：{error}")),
             }
         }
-        Err("输出类型反复变化，放弃这一帧".to_owned())
     }
 
     /// 把样本里的 NV12 画面读成 RGBA。
@@ -508,6 +551,15 @@ impl Backend for MfBackend {
     }
 
     fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
+        // 解码器可以一直把解好的帧压到收到 DRAIN 才吐（本机软件解码器 MFT 实测如此）；
+        // 不发 DRAIN 光调 ProcessOutput 只会一直得到 NEED_MORE_INPUT，帧就被管线超时后的
+        // discard 一起扔掉了。
+        // SAFETY: 只发一条 DRAIN 消息；解码器对象在本结构内一直有效。
+        if let Err(error) = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) } {
+            return vec![Err(format!("通知解码器吐出压着的帧失败：{error}"))];
+        }
+        // DRAIN 之后（直到下一次喂样本为止）的第一个样本必须带 discontinuity 属性。
+        self.needs_discontinuity = true;
         let mut frames = Vec::new();
         loop {
             match self.pull() {
@@ -526,6 +578,9 @@ impl Backend for MfBackend {
         // 与 `reset` 的分别就在这里：参数集留着，下一条码流的关键帧还指望着它。
         // 但压着的帧必须扔掉，否则它会在下一次 flush 时顶掉后面那次提交的结果。
         self.need_keyframe = true;
+        // FLUSH 把流里压着的数据清掉，下一个样本按新流开头处理：DRAIN 留下的 discontinuity
+        // 要求随之作废（再带上去反而是在告诉解码器它接在别的流段后面）。
+        self.needs_discontinuity = false;
         // SAFETY: 只发一条 flush 消息；解码器对象在本结构内一直有效。
         let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
         debug!("硬解后端已丢弃压着的帧，参数集留着等下一帧关键帧");
@@ -533,6 +588,7 @@ impl Backend for MfBackend {
 
     fn reset(&mut self) {
         self.need_keyframe = true;
+        self.needs_discontinuity = false;
         self.parameters.clear();
         self.frame_size = None;
         // SAFETY: 只发一条 flush 消息；解码器对象在本结构内一直有效。
@@ -553,15 +609,20 @@ mod tests {
         std::fs::read(path).unwrap_or_else(|error| panic!("读夹具 {path} 失败：{error}"))
     }
 
-    /// 需要真实显卡与 Media Foundation 硬解；夹具由任务里的 ffmpeg 命令生成。
-    #[test]
-    #[ignore = "需要真实显卡与硬件 H.264 解码器"]
-    fn a_key_frame_decodes_to_rgba() {
-        let mut backend = MfBackend::new().expect("这台机器应该有硬件解码器");
-        let outcome = backend.decode(&fixture()).expect("关键帧应该喂得进去");
-        let Decoded::Frame(frame) = outcome else {
-            panic!("关键帧不该被压着");
-        };
+    /// 喂一帧并拿到画面：解码器可以立刻出帧，也可以先压着，等 `drain()` 发 DRAIN 后才吐出来
+    /// （本机的软件解码器 MFT 实测就是压到 DRAIN）。压着时 DRAIN 必须恰好吐出一帧。
+    fn take_frame(backend: &mut MfBackend, data: &[u8]) -> RawFrame {
+        match backend.decode(data).expect("码流应该喂得进去") {
+            Decoded::Frame(frame) => frame,
+            Decoded::Withheld => {
+                let mut drained = backend.drain();
+                assert_eq!(drained.len(), 1, "DRAIN 后应恰好吐出一帧");
+                drained.remove(0).expect("DRAIN 吐出的帧不该失败")
+            }
+        }
+    }
+
+    fn assert_fixture_picture(frame: &RawFrame) {
         assert_eq!((frame.width, frame.height), (320, 240));
         assert_eq!(frame.rgba.len(), 320 * 240 * 4);
         assert!(
@@ -573,6 +634,42 @@ mod tests {
         );
     }
 
+    /// 用本机随便哪种 H.264 解码器 MFT（没有硬件解码器时就是系统自带的软件解码器）把
+    /// 喂码流 → DRAIN 取帧 → 再喂（带 discontinuity）→ discard/FLUSH 后再喂走一遍。
+    /// 机器上装了什么由环境决定：一个 H.264 解码器 MFT 都没有就跳过。
+    #[test]
+    fn whatever_h264_decoder_mft_is_installed_survives_drain_and_flush() {
+        let Some(mut backend) =
+            MfBackend::with_flags(MFT_ENUM_FLAG(0)).expect("枚举 H.264 解码器 MFT 不该失败")
+        else {
+            eprintln!("跳过：这台机器没有任何 H.264 解码器 MFT");
+            return;
+        };
+        let fixture = fixture();
+
+        // 第一次喂：可能立刻出帧，也可能压到 DRAIN 才吐。
+        let first = take_frame(&mut backend, &fixture);
+        assert_fixture_picture(&first);
+
+        // DRAIN 之后第一个样本带 discontinuity，解码器必须能接着解下一帧。
+        let second = take_frame(&mut backend, &fixture);
+        assert_fixture_picture(&second);
+
+        // discard 发的 FLUSH 只清压着的帧与流状态，不用重发 BEGIN_STREAMING 也能接着解关键帧。
+        backend.discard();
+        let third = take_frame(&mut backend, &fixture);
+        assert_fixture_picture(&third);
+    }
+
+    /// 需要真实显卡与 Media Foundation 硬解；夹具由任务里的 ffmpeg 命令生成。
+    #[test]
+    #[ignore = "需要真实显卡与硬件 H.264 解码器"]
+    fn a_key_frame_decodes_to_rgba() {
+        let mut backend = MfBackend::new().expect("这台机器应该有硬件解码器");
+        let frame = take_frame(&mut backend, &fixture());
+        assert_fixture_picture(&frame);
+    }
+
     /// 长度前缀的 AVC 码流也要能吃。
     #[test]
     #[ignore = "需要真实显卡与硬件 H.264 解码器"]
@@ -580,10 +677,7 @@ mod tests {
         let annex_b = fixture();
         let avc = annex_b_to_avc(&annex_b);
         let mut backend = MfBackend::new().expect("这台机器应该有硬件解码器");
-        let Decoded::Frame(frame) = backend.decode(&avc).expect("AVC 码流应该喂得进去")
-        else {
-            panic!("关键帧不该被压着");
-        };
+        let frame = take_frame(&mut backend, &avc);
         assert_eq!((frame.width, frame.height), (320, 240));
     }
 
