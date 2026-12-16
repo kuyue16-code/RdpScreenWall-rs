@@ -1,5 +1,4 @@
 pub mod bulk;
-pub mod failure;
 pub mod host;
 pub mod settings;
 
@@ -9,12 +8,11 @@ use crate::app::App;
 use crate::sidebar;
 use crate::theme;
 
-/// 绘制本任务的所有对话框：添加 / 编辑主机、批量导入、删除二次确认、连接失败详情、设置。
+/// 绘制本任务的所有对话框：添加 / 编辑主机、批量导入、删除二次确认、设置。
 pub fn show(app: &mut App, ctx: &egui::Context) {
     host::show(app, ctx);
     bulk::show(app, ctx);
     confirm_delete(app, ctx);
-    failure::show(app, ctx);
     settings::show(app, ctx);
 }
 

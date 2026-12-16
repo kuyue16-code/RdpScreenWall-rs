@@ -3,19 +3,12 @@ use eframe::egui_wgpu::wgpu;
 use rdp_wall_core::model::{AppData, RdpProfile};
 use rdp_wall_core::store::{self, Store};
 use rdp_wall_rdp::SessionStatus;
-use rdp_wall_rdp::error::FailureDetail;
 use rdp_wall_rdp::manager::DisconnectOutcome;
 
 use crate::dialogs::bulk::BulkDialog;
 use crate::dialogs::host::HostDialog;
 use crate::focus::FocusState;
 use crate::live::{self, Live};
-
-/// 等待用户在详情对话框里确认的一次连接失败。
-pub struct Failure {
-    pub name: String,
-    pub detail: FailureDetail,
-}
 
 pub struct App {
     pub data: AppData,
@@ -37,8 +30,6 @@ pub struct App {
     pub focus: FocusState,
     /// 远程会话：连接、画面纹理与状态。
     pub live: Live,
-    /// 连接失败详情对话框（`None` 表示没有待显示的失败）。
-    pub failure: Option<Failure>,
     /// 上一帧鼠标停在谁的画面里：靠它认出「移出画面」的那一刻，发一次放开键鼠。
     /// 只有 `wall::note_pointer_picture` 会写它，两个视图共用这条规则。
     pub pointer_on: Option<String>,
@@ -91,7 +82,6 @@ impl App {
             focus: FocusState::default(),
             // 把「请求重绘」登记进引擎：会话线程每发布一帧画面就调用它，画面一到就能上屏。
             live: Live::new(&cc.egui_ctx),
-            failure: None,
             pointer_on: None,
             settings_open: false,
             keys_on_remote: false,
@@ -247,20 +237,18 @@ impl App {
         }
     }
 
-    /// 每帧开头取走会话状态与画面，并把状态变化写进状态栏 / 失败详情对话框。
+    /// 每帧开头取走会话状态与画面，并把状态变化写进状态栏。
     fn pump_sessions(&mut self, ctx: &egui::Context) {
-        let mut failures = Vec::new();
         for update in self.live.pump(ctx) {
             let name = self.display_name_of(&update.host_id);
             self.status = live::status_text(&name, &update.status);
             if let SessionStatus::Failed(detail) = update.status {
-                failures.push(Failure { name, detail });
+                // 不弹窗打断：原因在格子与状态栏可见，完整详情（错误码/说明/建议）记进日志。
+                rdp_wall_core::log::write(
+                    self.store.directory(),
+                    &format!("连接失败「{name}」\n{detail}"),
+                );
             }
-        }
-        // 单独点一台失败：弹详情窗。批量连接一次多台失败：不弹窗打断，失败原因写在格子上
-        // （见 `wall::hint_for`），否则要连关好几个窗。
-        if failures.len() == 1 {
-            self.failure = Some(failures.remove(0));
         }
     }
 
@@ -451,11 +439,7 @@ fn handle_keys(app: &mut App, ctx: &egui::Context) {
     }
     // 对话框打开时不抢按键。设置窗口不在列：它没有文本输入，且放大视图的 Esc
     // 必须永远是出口（守卫写在这之上的 Esc 分支之前等于把出口也锁了）。
-    if app.host_dialog.is_some()
-        || app.confirm_delete.is_some()
-        || app.bulk_dialog.is_some()
-        || app.failure.is_some()
-    {
+    if app.host_dialog.is_some() || app.confirm_delete.is_some() || app.bulk_dialog.is_some() {
         return;
     }
     // 键盘被谁拿走了：搜索框（打字优先）、放大视图的远程画面（按键要发到远端）。

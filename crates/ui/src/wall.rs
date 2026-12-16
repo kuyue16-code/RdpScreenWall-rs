@@ -106,7 +106,6 @@ fn modals_open(app: &App, ctx: &egui::Context) -> bool {
     app.host_dialog.is_some()
         || app.confirm_delete.is_some()
         || app.bulk_dialog.is_some()
-        || app.failure.is_some()
         || app.settings_open
         || egui::Popup::is_any_open(ctx)
 }
