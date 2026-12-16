@@ -5,6 +5,34 @@
 看得见的东西升次版本号；**修一个小 bug 也升一次号，走补丁位（`0.2.0` → `0.2.1`）**，让「这次到底
 改了什么」在角标上就能看出来。
 
+## 0.16.0 — 2026-12-16
+
+### 变更
+
+- **硬解不再只认硬件解码器 MFT**：本机没有 `MFT_ENUM_FLAG_HARDWARE` 枚举出来的硬件解码器时，
+  改用系统自带的 H.264 解码器 MFT，并给它挂上 D3D11 设备管理器走 DXVA（开发机 GTX 1650 实测：
+  挂管理器后输出是本机显卡设备上的纹理，1080p 解码进程 CPU 约 0.26ms/帧，纯软件约 9.2ms/帧）。
+  启动自检（解一帧仓库里的 320×240 关键帧夹具、确认输出确实是本机显卡设备上的纹理）不通过的
+  候选不宣告 AVC，也不占硬解名额；仍不做纯 CPU 的 H.264 软解兜底。
+- 提示里「本机硬解：不可用」的原因分类跟着改：没有显卡解码器 / 初始化失败 / 名额已满或初始化中。
+- 起不来的解码器立即归还硬解名额，不再占着直到会话结束。
+
+### 验证
+
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace`（378 项：core 44 / rdp 223 / ui 111；另有 5 项默认 ignored）全绿，
+  `cargo build --release --workspace` 通过。
+- **本机实测（系统自带解码器 MFT + GTX 1650）**：`MfBackend::new()` 能找到候选并通过启动自检
+  （新测试 `a_gpu_backed_decoder_is_found_and_self_checked_on_this_machine` 解出的夹具画面非黑）；
+  `a_plain_memory_buffer_is_not_a_device_texture` 证明系统内存缓冲不算显卡纹理；名额归还由
+  `a_backend_that_cannot_start_is_never_ready` 的断言覆盖。
+- **未做真机验证**：本轮没有连接过任何远程主机。需要在真机上确认：服务端是否真的下发 H.264
+  （桌面程序不输出 tracing 日志，走 `probe_connect` 示例）、`硬解` 耗时与 CPU 占用、
+  8 / 12 / 16 路同屏的名额与降级、`ResetGraphics` / 动态分辨率切换、关掉图形管线开关后与
+  0.15.x 一致。
+- 启动自检只证明「解码器 MFT 把输出落在我们的显卡设备上」，不证明服务端会下发 H.264，
+  也不证明整条管线在真实主机上跑通。
+
 ## 0.15.3 — 2026-12-16
 
 ### 变更
