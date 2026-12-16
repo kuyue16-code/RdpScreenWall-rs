@@ -5,6 +5,26 @@
 看得见的东西升次版本号；**修一个小 bug 也升一次号，走补丁位（`0.2.0` → `0.2.1`）**，让「这次到底
 改了什么」在角标上就能看出来。
 
+## 0.16.1 — 2026-12-16
+
+### 修复
+
+- 候选 D3D 支持检查同时认 `MF_SA_D3D11_AWARE` 与旧的 `MF_SA_D3D_AWARE`：只声明 D3D11
+  支持的硬解 MFT 不再被误拒。
+- 两轮枚举（硬件优先 + 全部候选）改用 MFT 的 CLSID 去重，不再依赖不稳定的 `IMFActivate`
+  接口裸指针；同一解码器不会被自检两次。
+- 启动自检测试收紧跳过条件：只有建不出 D3D11 设备 / 没有任何 H.264 解码器 MFT 才跳过；
+  有设备有候选却过不了自检现在会断言失败，不再静默通过。
+- 解码器初始化只有在「确定起不来」（工厂报错、线程退出或后端明确报失败）时才立刻归还硬解名额；
+  单纯 2 秒超时不再提前归还，避免慢初始化的机器被另一路挤进来变成超配。
+
+### 验证
+
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace`（379 项：core 44 / rdp 224 / ui 111）、release 构建全绿。
+- 本机自检测试 `a_gpu_backed_decoder_is_found_and_self_checked_on_this_machine` 仍真跑通
+  （无「跳过」输出）；新增 `a_slow_start_keeps_its_budget_until_it_reports_failure` 覆盖超时保留名额。
+
 ## 0.16.0 — 2026-12-16
 
 ### 变更
