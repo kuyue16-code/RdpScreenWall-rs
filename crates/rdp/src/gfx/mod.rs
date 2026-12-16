@@ -1,7 +1,8 @@
 //! 图形管线（MS-RDPEGFX）：客户端装配。
 //!
 //! 解码器在独立的线程里跑（见 `decoder`），管线在有结果待取时由会话主循环定期取回。
-//! 后端是 Media Foundation 硬解（见 `mf`）；它起不来时管线不宣告任何 AVC 能力集，
+//! 后端是 Media Foundation 显卡解码（见 `mf`）：硬件解码器 MFT 优先，其次能挂 D3D11 设备
+//! 管理器的自带解码器 MFT，自检通过才宣告 AVC；它起不来时管线不宣告任何 AVC 能力集，
 //! 服务端退回 ClearCodec / progressive，行为与没有解码器时一致。
 
 pub(crate) mod budget;

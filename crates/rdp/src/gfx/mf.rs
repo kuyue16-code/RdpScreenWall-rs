@@ -1,13 +1,13 @@
 //! Media Foundation 硬解后端：H.264 解码器 MFT，输出 NV12。
 //!
-//! 只用硬件解码器（`MFT_ENUM_FLAG_HARDWARE`）并给它挂上 D3D11 设备管理器走 DXVA。枚举不到、
-//! 激活失败、类型设置失败，一律返回 `Err`：调用方据此让这一路不宣告 AVC，服务端退回 ClearCodec /
-//! progressive（由本机软件解码）。
+//! 不只认 `MFT_ENUM_FLAG_HARDWARE` 枚举出来的硬件解码器：枚举所有 H.264→NV12 解码器 MFT，
+//! 硬件优先，每个候选挂上 D3D11 设备管理器后跑一次启动自检（解仓库里的 320×240 关键帧夹具，
+//! 确认输出样本是落在我们给的 D3D11 设备上的纹理）。自检通过的第一个候选就是后端；全部
+//! 不通过就不宣告 AVC，服务端退回 ClearCodec / progressive（由本机软件解码）。
 //!
 //! COM 对象全部活在本结构里，而本结构只在解码线程上创建和使用。
 //!
-//! 测试里另走 `MfBackend::with_flags` 用同一套代码驱动本机随手哪种 H.264 解码器 MFT（没有硬件
-//! 解码器的开发机上是系统自带的软件解码器）；产品路径只走 `new()` 的硬件枚举。
+//! 测试里另走 `MfBackend::with_flags` 用同一套代码驱动单个 MFT。
 
 use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
@@ -19,20 +19,24 @@ use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    ID3D11Texture2D,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer2, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
-    IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION, MF2DBuffer_LockFlags_Read,
-    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFSampleExtension_Discontinuity, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
-    MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_SET_D3D_MANAGER,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
-    MFVideoFormat_H264, MFVideoFormat_NV12,
+    IMF2DBuffer2, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
+    IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D_AWARE, MF_VERSION,
+    MF2DBuffer_LockFlags_Read, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFSampleExtension_Discontinuity, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::core::{Error, GUID, IUnknown, Interface};
+
+#[cfg(test)]
+use windows::Win32::Media::MediaFoundation::MFT_ENUM_FLAG;
 
 use super::convert;
 use super::decoder::{Backend, Decoded, RawFrame};
@@ -90,8 +94,8 @@ fn create_device_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager, 
     Ok(manager)
 }
 
-/// 按 `flags` 枚举 H.264 解码器 MFT（要求 NV12 输出）并激活第一个；枚举不到返回 `Ok(None)`。
-fn create_decoder(flags: MFT_ENUM_FLAG) -> Result<Option<IMFTransform>, String> {
+/// 枚举 H.264→NV12 解码器 MFT，硬件在前、其余在后（同一激活对象只出现一次）。
+fn candidates() -> Result<Vec<IMFActivate>, String> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_H264,
@@ -100,45 +104,109 @@ fn create_decoder(flags: MFT_ENUM_FLAG) -> Result<Option<IMFTransform>, String> 
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_NV12,
     };
-    let mut activates: *mut Option<IMFActivate> = null_mut();
-    let mut count = 0u32;
-    // SAFETY: 类别与两个类型描述都是常量；`activates` 接收一段由调用方负责归还的数组。
-    unsafe {
-        MFTEnumEx(
-            MFT_CATEGORY_VIDEO_DECODER,
-            flags,
-            Some(&input),
-            Some(&output),
-            &mut activates,
-            &mut count,
-        )
-    }
-    .map_err(|error| format!("枚举 H.264 解码器 MFT 失败：{error}"))?;
-
-    if count == 0 || activates.is_null() {
-        // 枚举不到也不代表没有分配：数组可能已经建好了只是空的，照样要还回去。
-        if !activates.is_null() {
-            // SAFETY: 数组由 `MFTEnumEx` 分配，调用方负责用 `CoTaskMemFree` 归还。
-            unsafe { CoTaskMemFree(Some(activates as *const core::ffi::c_void)) };
+    let mut seen: Vec<usize> = Vec::new();
+    let mut candidates = Vec::new();
+    for flags in [
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SORTANDFILTER,
+    ] {
+        let mut activates: *mut Option<IMFActivate> = null_mut();
+        let mut count = 0u32;
+        // SAFETY: 类别与两个类型描述都是常量；`activates` 接收一段由调用方负责归还的数组。
+        unsafe {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_DECODER,
+                flags,
+                Some(&input),
+                Some(&output),
+                &mut activates,
+                &mut count,
+            )
         }
-        return Ok(None);
+        .map_err(|error| format!("枚举 H.264 解码器 MFT 失败：{error}"))?;
+        if count == 0 || activates.is_null() {
+            // 枚举不到也不代表没有分配：数组可能已经建好了只是空的，照样要还回去。
+            if !activates.is_null() {
+                // SAFETY: 数组由 `MFTEnumEx` 分配，调用方负责用 `CoTaskMemFree` 归还。
+                unsafe { CoTaskMemFree(Some(activates as *const core::ffi::c_void)) };
+            }
+            continue;
+        }
+        // SAFETY: 枚举结果是一段 `count` 个 `IMFActivate` 的数组，数组本身由调用方归还。
+        let entries = unsafe { core::slice::from_raw_parts_mut(activates, count as usize) };
+        for entry in entries.iter_mut() {
+            let Some(activate) = entry.take() else {
+                continue;
+            };
+            // 第一轮（硬件）与第二轮（全部）会给出同一个对象：按裸指针去重，保住硬件在前的顺序。
+            let raw = activate.as_raw() as usize;
+            if seen.contains(&raw) {
+                continue;
+            }
+            seen.push(raw);
+            candidates.push(activate);
+        }
+        // SAFETY: 数组由 `MFTEnumEx` 分配，用完还给系统（元素已被 `take`，各自的引用随 `activate` 活着）。
+        unsafe { CoTaskMemFree(Some(activates as *const core::ffi::c_void)) };
     }
-    // SAFETY: 枚举结果是一段 `count` 个 `IMFActivate` 的数组，数组本身由调用方归还。
-    let entries = unsafe { core::slice::from_raw_parts_mut(activates, count as usize) };
-    // 先把要用的那一个克隆出来（克隆自己加一次引用），之后清空数组才不会连它一起放掉。
-    let activate = entries.first().cloned().flatten();
-    // 数组里的每个引用都要自己 Release：`CoTaskMemFree` 只还内存，不动引用计数。
-    for entry in entries.iter_mut() {
-        *entry = None;
-    }
-    // SAFETY: 数组由 `MFTEnumEx` 分配，用完还给系统。
-    unsafe { CoTaskMemFree(Some(activates as *const core::ffi::c_void)) };
+    Ok(candidates)
+}
 
-    let activate = activate.ok_or_else(|| "枚举结果里没有可用的解码器".to_owned())?;
-    // SAFETY: 激活对象在本函数内有效，激活出来的解码器由返回值持有。
+/// 把一个候选激活成后端：挂设备管理器、设好类型、开始流式处理。不做启动自检。
+fn open(
+    activate: &IMFActivate,
+    device: &ID3D11Device,
+    manager: &IMFDXGIDeviceManager,
+) -> Result<MfBackend, String> {
+    // SAFETY: 激活对象在调用期间有效，激活出来的解码器由后端持有。
     let transform = unsafe { activate.ActivateObject::<IMFTransform>() }
         .map_err(|error| format!("激活 H.264 解码器 MFT 失败：{error}"))?;
-    Ok(Some(transform))
+
+    // 不声明 D3D 支持的候选不会用我们给的设备：跳过，免得白白宣告 AVC 却在 CPU 上解。
+    let aware = unsafe { transform.GetAttributes() }
+        .ok()
+        .and_then(|attributes| {
+            unsafe { attributes.GetUINT32(&MF_SA_D3D_AWARE as *const GUID) }.ok()
+        })
+        .unwrap_or(0);
+    if aware == 0 {
+        return Err("候选没有声明 D3D 支持".to_owned());
+    }
+    // SAFETY: `manager` 在后端存活期间一直有效；`ulparam` 按接口约定传它的 IUnknown 指针。
+    unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize) }
+        .map_err(|error| format!("给解码器设置显卡设备管理器失败：{error}"))?;
+
+    let input_type =
+        unsafe { MFCreateMediaType() }.map_err(|error| format!("建输入类型失败：{error}"))?;
+    set_guid(&input_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+    set_guid(&input_type, &MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+    // SAFETY: 输入类型在调用期间有效。
+    unsafe { transform.SetInputType(0, &input_type, 0) }
+        .map_err(|error| format!("设置 H.264 输入类型失败：{error}"))?;
+
+    let output_type = nv12_output_type(&transform)?;
+    // SAFETY: 输出类型在调用期间有效。
+    unsafe { transform.SetOutputType(0, &output_type, 0) }
+        .map_err(|error| format!("设置 NV12 输出类型失败：{error}"))?;
+
+    let (provides_samples, output_buffer_size) = output_stream_info(&transform)?;
+
+    // SAFETY: 开始流式处理之前所有类型都已设好。
+    unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }
+        .map_err(|error| format!("通知解码器开始流式处理失败：{error}"))?;
+
+    Ok(MfBackend {
+        transform,
+        provides_samples,
+        output_buffer_size,
+        parameters: ParameterSets::default(),
+        need_keyframe: true,
+        needs_discontinuity: false,
+        frame_size: None,
+        timestamp: 0,
+        _manager: manager.clone(),
+        _device: device.clone(),
+    })
 }
 
 fn set_guid(media_type: &IMFMediaType, key: &GUID, value: &GUID) -> Result<(), String> {
@@ -190,7 +258,7 @@ impl Drop for OutputBuffers {
     }
 }
 
-/// H.264 解码器 MFT 后端；产品路径只走 `new()`（只认硬件解码器）。
+/// H.264 解码器 MFT 后端；产品路径走 `new()`（枚举全部候选并逐个启动自检）。
 pub(crate) struct MfBackend {
     transform: IMFTransform,
     /// 解码器自己分配输出样本时为真；否则要我们先给一个空样本。
@@ -212,13 +280,42 @@ pub(crate) struct MfBackend {
 }
 
 impl MfBackend {
+    /// 产品路径：枚举所有 H.264 解码器（硬件优先），逐个尝试，第一个通过启动自检的成为后端。
+    ///
+    /// 只在确认解码真的落在我们的 D3D11 设备上时才成功：不开自检的先例是
+    /// 「宣告了 AVC 却由 CPU 解」，在多路同屏时比退回 ClearCodec 更糟。
     pub(crate) fn new() -> Result<Self, String> {
-        Self::with_flags(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)?
-            .ok_or_else(|| "这台机器没有硬件 H.264 解码器".to_owned())
+        // SAFETY: 在解码线程上第一次调用；COM 初始化失败就当成这一路没有硬解。
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .ok()
+            .map_err(|error| format!("COM 初始化失败：{error}"))?;
+        startup()?;
+
+        let device = create_device()?;
+        let manager = create_device_manager(&device)?;
+        let candidates = candidates()?;
+        if candidates.is_empty() {
+            return Err("本机没有可用的 H.264 解码器".to_owned());
+        }
+        let mut last_error = None;
+        for activate in candidates {
+            match open(&activate, &device, &manager) {
+                Ok(mut backend) => match backend.self_check() {
+                    Ok(()) => return Ok(backend),
+                    Err(reason) => last_error = Some(format!("自检未通过：{reason}")),
+                },
+                Err(reason) => last_error = Some(reason),
+            }
+        }
+        Err(format!(
+            "没有能走显卡的 H.264 解码器：{}",
+            last_error.unwrap_or_else(|| "候选都起不来".to_owned())
+        ))
     }
 
-    /// 测试用构造：`flags` 决定枚举哪一类 H.264 解码器 MFT（产品只走 `new()` 的硬件枚举）。
+    /// 测试用构造：`flags` 决定枚举哪一类 H.264 解码器 MFT，取第一个候选、不做启动自检。
     /// 机器上一个解码器都枚举不到时返回 `Ok(None)`，让调用方能把「没有解码器」与初始化出错分开。
+    #[cfg(test)]
     pub(crate) fn with_flags(flags: MFT_ENUM_FLAG) -> Result<Option<Self>, String> {
         // SAFETY: 在解码线程上第一次调用；COM 初始化失败就当成这一路没有硬解。
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
@@ -228,45 +325,96 @@ impl MfBackend {
 
         let device = create_device()?;
         let manager = create_device_manager(&device)?;
-        let Some(transform) = create_decoder(flags)? else {
-            return Ok(None);
+        let mut activates: *mut Option<IMFActivate> = null_mut();
+        let mut count = 0u32;
+        let input = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_H264,
         };
+        let output = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_NV12,
+        };
+        // SAFETY: 类别与两个类型描述都是常量；`activates` 接收一段由调用方负责归还的数组。
+        unsafe {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_DECODER,
+                flags,
+                Some(&input),
+                Some(&output),
+                &mut activates,
+                &mut count,
+            )
+        }
+        .map_err(|error| format!("枚举 H.264 解码器 MFT 失败：{error}"))?;
+        if count == 0 || activates.is_null() {
+            if !activates.is_null() {
+                // SAFETY: 数组由 `MFTEnumEx` 分配，调用方负责用 `CoTaskMemFree` 归还。
+                unsafe { CoTaskMemFree(Some(activates as *const core::ffi::c_void)) };
+            }
+            return Ok(None);
+        }
+        // SAFETY: 枚举结果是一段 `count` 个 `IMFActivate` 的数组，数组本身由调用方归还。
+        let entries = unsafe { core::slice::from_raw_parts_mut(activates, count as usize) };
+        let activate = entries.first().and_then(|entry| entry.clone());
+        for entry in entries.iter_mut() {
+            *entry = None;
+        }
+        // SAFETY: 数组由 `MFTEnumEx` 分配，用完还给系统。
+        unsafe { CoTaskMemFree(Some(activates as *const core::ffi::c_void)) };
+        let activate = activate.ok_or_else(|| "枚举结果里没有可用的解码器".to_owned())?;
+        open(&activate, &device, &manager).map(Some)
+    }
 
-        // SAFETY: `manager` 在本结构内一直有效；`ulparam` 按接口约定传它的 IUnknown 指针。
-        unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize) }
-            .map_err(|error| format!("给解码器设置显卡设备管理器失败：{error}"))?;
+    /// 启动自检：解仓库里的关键帧夹具，确认输出确实是落在我们 D3D11 设备上的纹理。
+    ///
+    /// 只解一帧、只认一帧：夹具只有一个访问单元，多出来的一帧说明解码器状态不对。
+    fn self_check(&mut self) -> Result<(), String> {
+        let fixture = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/h264-idr.annexb"
+        ))
+        .map_err(|error| format!("读自检夹具失败：{error}"))?;
+        self.feed(&fixture)?;
+        let mut frame = match self.pull_sample()? {
+            Some(sample) => Some(self.checked_frame(&sample)?),
+            None => None,
+        };
+        if frame.is_none() {
+            // 解码器压着帧：DRAIN 之后必须吐出来。
+            // SAFETY: 只发一条 DRAIN 消息；解码器对象在本结构内一直有效。
+            unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
+                .map_err(|error| format!("自检发 DRAIN 失败：{error}"))?;
+            self.needs_discontinuity = true;
+            match self.pull_sample()? {
+                Some(sample) => frame = Some(self.checked_frame(&sample)?),
+                None => return Err("自检解不出帧".to_owned()),
+            }
+        }
+        if self.pull_sample()?.is_some() {
+            return Err("自检多解出了一帧".to_owned());
+        }
+        // 自检用过的码流状态不能留给真流：清掉参数集，等真流自己的关键帧。
+        self.reset();
+        let frame = frame.expect("上面两条路径都会给出画面");
+        if !frame
+            .rgba
+            .chunks_exact(4)
+            .any(|pixel| pixel[..3] != [0, 0, 0])
+        {
+            return Err("自检解出的画面全黑".to_owned());
+        }
+        Ok(())
+    }
 
-        let input_type =
-            unsafe { MFCreateMediaType() }.map_err(|error| format!("建输入类型失败：{error}"))?;
-        set_guid(&input_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        set_guid(&input_type, &MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-        // SAFETY: 输入类型在调用期间有效。
-        unsafe { transform.SetInputType(0, &input_type, 0) }
-            .map_err(|error| format!("设置 H.264 输入类型失败：{error}"))?;
-
-        let output_type = nv12_output_type(&transform)?;
-        // SAFETY: 输出类型在调用期间有效。
-        unsafe { transform.SetOutputType(0, &output_type, 0) }
-            .map_err(|error| format!("设置 NV12 输出类型失败：{error}"))?;
-
-        let (provides_samples, output_buffer_size) = output_stream_info(&transform)?;
-
-        // SAFETY: 开始流式处理之前所有类型都已设好。
-        unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }
-            .map_err(|error| format!("通知解码器开始流式处理失败：{error}"))?;
-
-        Ok(Some(Self {
-            transform,
-            provides_samples,
-            output_buffer_size,
-            parameters: ParameterSets::default(),
-            need_keyframe: true,
-            needs_discontinuity: false,
-            frame_size: None,
-            timestamp: 0,
-            _manager: manager,
-            _device: device,
-        }))
+    /// 自检用：检查样本缓冲确实是我们的显卡设备上的纹理，再读成 RGBA。
+    fn checked_frame(&self, sample: &IMFSample) -> Result<RawFrame, String> {
+        // SAFETY: 样本在调用期间有效。
+        let buffer = unsafe { sample.GetBufferByIndex(0) }.map_err(describe)?;
+        if !is_our_device_buffer(&buffer, &self._device)? {
+            return Err("自检帧不是我们显卡设备上的纹理".to_owned());
+        }
+        self.read_nv12(sample)
     }
 
     fn output_size(&self) -> Result<(usize, usize), String> {
@@ -325,7 +473,8 @@ impl MfBackend {
         Ok(())
     }
 
-    fn pull(&mut self) -> Result<Decoded, String> {
+    /// 取一个输出样本；解码器压着帧时返回 `None`（`NEED_MORE_INPUT`）。
+    fn pull_sample(&mut self) -> Result<Option<IMFSample>, String> {
         // 输出类型变了（码流换了分辨率）时要重新设一次；只重试一次，避免来回抖动。
         let mut retried = false;
         loop {
@@ -359,10 +508,10 @@ impl MfBackend {
                     let sample = (*buffers.0[0].pSample)
                         .clone()
                         .ok_or_else(|| "解码器没有给出样本".to_owned())?;
-                    return Ok(Decoded::Frame(self.read_nv12(&sample)?));
+                    return Ok(Some(sample));
                 }
                 Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                    return Ok(Decoded::Withheld);
+                    return Ok(None);
                 }
                 Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     if retried {
@@ -383,6 +532,13 @@ impl MfBackend {
                 }
                 Err(error) => return Err(format!("取解码结果失败：{error}")),
             }
+        }
+    }
+
+    fn pull(&mut self) -> Result<Decoded, String> {
+        match self.pull_sample()? {
+            Some(sample) => Ok(Decoded::Frame(self.read_nv12(&sample)?)),
+            None => Ok(Decoded::Withheld),
         }
     }
 
@@ -516,6 +672,27 @@ unsafe fn copy_planes(
     // SAFETY: 上面的检查保证 `needed` 不超过缓冲自己声明的可用字节，且这段内存已锁定可读。
     let bytes = unsafe { std::slice::from_raw_parts(scanline0 as *const u8, needed) }.to_vec();
     Ok((bytes, stride))
+}
+
+/// 样本缓冲是不是落在 `device` 上的显存纹理：这是「真的走显卡」的唯一可靠判据。
+fn is_our_device_buffer(buffer: &IMFMediaBuffer, device: &ID3D11Device) -> Result<bool, String> {
+    let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() else {
+        return Ok(false);
+    };
+    let mut raw: *mut core::ffi::c_void = null_mut();
+    // SAFETY: 只要纹理接口；`raw` 指向本函数里的局部变量。
+    unsafe { dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw) }
+        .map_err(|error| format!("取输出纹理失败：{error}"))?;
+    if raw.is_null() {
+        return Ok(false);
+    }
+    // SAFETY: `GetResource` 成功时给出一个持有引用的接口指针，交给 `ID3D11Texture2D` 管理。
+    let texture = unsafe { <ID3D11Texture2D as Interface>::from_raw(raw) };
+    // SAFETY: 纹理在调用期间有效。
+    let Ok(theirs) = (unsafe { texture.GetDevice() }) else {
+        return Ok(false);
+    };
+    Ok(theirs.as_raw() == device.as_raw())
 }
 
 impl Backend for MfBackend {
@@ -667,11 +844,37 @@ mod tests {
         assert_fixture_picture(&third);
     }
 
+    /// 产品路径（枚举 + 启动自检）在本机应能找到能走显卡的解码器并解出画面；
+    /// 没有显卡 / 没有解码器 MFT 的机器跳过。
+    #[test]
+    fn a_gpu_backed_decoder_is_found_and_self_checked_on_this_machine() {
+        let mut backend = match MfBackend::new() {
+            Ok(backend) => backend,
+            Err(reason) => {
+                eprintln!("跳过：本机没有能走显卡的 H.264 解码器（{reason}）");
+                return;
+            }
+        };
+        let frame = take_frame(&mut backend, &fixture());
+        assert_fixture_picture(&frame);
+    }
+
+    /// 普通系统内存缓冲不是显卡纹理：自检靠 `is_our_device_buffer` 认这个。
+    #[test]
+    fn a_plain_memory_buffer_is_not_a_device_texture() {
+        let Ok(device) = create_device() else {
+            eprintln!("跳过：本机建不出 D3D11 设备");
+            return;
+        };
+        let buffer = unsafe { MFCreateMemoryBuffer(64) }.expect("内存缓冲");
+        assert!(!is_our_device_buffer(&buffer, &device).expect("内存缓冲不该报错"));
+    }
+
     /// 需要真实显卡与 Media Foundation 硬解；夹具由任务里的 ffmpeg 命令生成。
     #[test]
     #[ignore = "需要真实显卡与硬件 H.264 解码器"]
     fn a_key_frame_decodes_to_rgba() {
-        let mut backend = MfBackend::new().expect("这台机器应该有硬件解码器");
+        let mut backend = MfBackend::new().expect("这台机器应该有能走显卡的解码器");
         let frame = take_frame(&mut backend, &fixture());
         assert_fixture_picture(&frame);
     }
@@ -682,7 +885,7 @@ mod tests {
     fn a_length_prefixed_key_frame_decodes_too() {
         let annex_b = fixture();
         let avc = annex_b_to_avc(&annex_b);
-        let mut backend = MfBackend::new().expect("这台机器应该有硬件解码器");
+        let mut backend = MfBackend::new().expect("这台机器应该有能走显卡的解码器");
         let frame = take_frame(&mut backend, &avc);
         assert_eq!((frame.width, frame.height), (320, 240));
     }

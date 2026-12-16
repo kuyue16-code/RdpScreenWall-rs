@@ -808,7 +808,7 @@ mod tests {
             graphics_pipeline: false,
             graphics_pipeline_active: false,
             hardware_decode_available: false,
-            hardware_decode_note: "未装硬件解码器",
+            hardware_decode_note: "没有显卡解码器",
         };
         assert_eq!(
             metrics_tooltip(&sample, None, BitrateUnit::Megabits),
@@ -1126,7 +1126,7 @@ mod tests {
     fn graphics_pipeline_hint_names_local_and_remote_support() {
         let mut stats = stats(Some(1_200), 30, 375_000, 125_000);
         stats.setup.hardware_decode_available = false;
-        stats.setup.hardware_decode_note = "未装硬件解码器";
+        stats.setup.hardware_decode_note = "没有显卡解码器";
         stats.setup.graphics_pipeline_active = false;
         let text = metrics_tooltip(&stats, None, BitrateUnit::Megabits);
         assert!(

@@ -956,11 +956,11 @@ async fn active_session(
                 let reason = gfx.as_ref().and_then(GfxStatus::local_reason);
                 let note = if local_h264 {
                     "可用"
-                } else if reason
-                    .as_deref()
-                    .is_some_and(|text| text.contains("没有硬件 H.264 解码器"))
-                {
-                    "未装硬件解码器"
+                } else if reason.as_deref().is_some_and(|text| {
+                    text.contains("没有可用的 H.264 解码器")
+                        || text.contains("没有能走显卡的 H.264 解码器")
+                }) {
+                    "没有显卡解码器"
                 } else if reason.is_some() {
                     "初始化失败"
                 } else {

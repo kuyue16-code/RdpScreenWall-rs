@@ -391,13 +391,18 @@ impl H264Decoder for MfH264Decoder {
     }
 
     fn wait_until_ready(&mut self) -> bool {
-        if self.commands.is_none() {
-            return false;
+        let ready = if self.commands.is_none()
+            || self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+        {
+            false
+        } else {
+            self.ready.wait(READY_TIMEOUT)
+        };
+        if !ready {
+            // 这一路根本没有硬解：名额现在归还，别让起不来的实例一直占着，
+            // 把后面真正能硬解的会话挤掉（整条会话结束时 `Drop` 再兜一次）。
+            self.budget.take();
         }
-        if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
-            return false;
-        }
-        let ready = self.ready.wait(READY_TIMEOUT);
         debug!(
             ready,
             holds_budget = self.budget.is_some(),
@@ -717,14 +722,11 @@ mod tests {
 
     #[test]
     fn a_backend_that_cannot_start_is_never_ready() {
-        let factory: BackendFactory = Arc::new(|| Err("没有硬件解码器".to_owned()));
-        let mut decoder = spawn(
-            factory,
-            Arc::new(SharedTiming::default()),
-            &Budget::new(),
-            PLENTY,
-        );
+        let budget = Budget::new();
+        let factory: BackendFactory = Arc::new(|| Err("没有能走显卡的解码器".to_owned()));
+        let mut decoder = spawn(factory, Arc::new(SharedTiming::default()), &budget, PLENTY);
         assert!(!decoder.wait_until_ready());
+        assert_eq!(budget.in_use(), 0, "起不来的解码器要立即归还名额");
         assert!(
             decoder.submit(&[1, 0, 0, 0]).is_err(),
             "不可用的解码器不接码流"
