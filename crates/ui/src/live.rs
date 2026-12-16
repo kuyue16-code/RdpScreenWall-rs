@@ -103,14 +103,13 @@ fn format_upload_timing(timing: Option<Timing>) -> String {
 /// 顺带报出这一路连接实际谈定的画质、线路压缩与图形管线。
 ///
 /// 图形管线特别拆成三句：「本机要了」「本机硬解建没建起来」「远端有没有确认能力集」——
-/// 只说「已开启」会让人误以为远端真的下发 H.264 了。硬解不可用时再说一句原因（本机
-/// 没装硬件解码器 / 初始化失败 / 名额不足），这些信息桌面程序原本只在 tracing 日志里。
+/// 只说「已开启」会让人误以为远端真的下发 H.264 了。
 ///
 /// 固定四行排版：带宽画质 / 图形管线 / 本机硬解 / 五段耗时。行都不长，窄提示框里也不会
 /// 折出孤字（「远端已支持」被拆成两行那种）。
 pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: BitrateUnit) -> String {
     let (graphics, local) = if !stats.setup.graphics_pipeline {
-        ("图形管线：未启用".to_owned(), "本机硬解：不适用".to_owned())
+        ("图形管线：未启用".to_owned(), "本机硬解：不可用".to_owned())
     } else {
         (
             format!(
@@ -124,9 +123,14 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
             if stats.setup.hardware_decode_note == "可用" {
                 "本机硬解：可用".to_owned()
             } else {
-                format!("本机硬解：不可用（{}）", stats.setup.hardware_decode_note)
+                "本机硬解：不可用".to_owned()
             },
         )
+    };
+    let hard = if stats.setup.hardware_decode_available {
+        format_stage_timing(stats.timings.hardware_decode)
+    } else {
+        "不可用".to_owned()
     };
     format!(
         "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{}\n{}\n{}\n解码 {} · 硬解 {} · 发布 {} · 输入 {} · 上屏 {}",
@@ -142,7 +146,7 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
         graphics,
         local,
         format_stage_timing(stats.timings.decode),
-        format_stage_timing(stats.timings.hardware_decode),
+        hard,
         format_stage_timing(stats.timings.publish),
         format_stage_timing(stats.timings.input),
         format_upload_timing(upload),
@@ -808,7 +812,7 @@ mod tests {
         };
         assert_eq!(
             metrics_tooltip(&sample, None, BitrateUnit::Megabits),
-            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭\n图形管线：未启用\n本机硬解：不适用\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭\n图形管线：未启用\n本机硬解：不可用\n解码 -- · 硬解 不可用 · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 
@@ -1126,8 +1130,7 @@ mod tests {
         stats.setup.graphics_pipeline_active = false;
         let text = metrics_tooltip(&stats, None, BitrateUnit::Megabits);
         assert!(
-            text.contains("图形管线：已请求 · 远端未确认")
-                && text.contains("本机硬解：不可用（未装硬件解码器）"),
+            text.contains("图形管线：已请求 · 远端未确认") && text.contains("本机硬解：不可用"),
             "{text}"
         );
 
