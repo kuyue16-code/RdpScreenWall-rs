@@ -87,6 +87,19 @@ fn format_stage_timing(timing: Timing) -> String {
     }
 }
 
+/// 「硬解」这一格专用：`--` 在这里太容易读成「不支持」，而本机支持却没帧
+/// （服务端没下发 H.264）是另一回事。三种状态分开说清楚：
+/// 不可用 / 本秒无帧 / 实测毫秒数。
+fn format_hardware_timing(available: bool, timing: Timing) -> String {
+    if !available {
+        "不可用".to_owned()
+    } else if timing.max_us == 0 {
+        "本秒无帧".to_owned()
+    } else {
+        format_latency(Some(timing.avg_us))
+    }
+}
+
 /// 界面上量到的这一帧上屏耗时：`None` 才是「这一路还没有任何上传样本」。
 ///
 /// `Some` 一律按数值显示——不足 1 微秒会被整微秒截成 0，那是量到的数，不是「没量到」；
@@ -127,11 +140,10 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
             },
         )
     };
-    let hard = if stats.setup.hardware_decode_available {
-        format_stage_timing(stats.timings.hardware_decode)
-    } else {
-        "不可用".to_owned()
-    };
+    let hard = format_hardware_timing(
+        stats.setup.hardware_decode_available,
+        stats.timings.hardware_decode,
+    );
     format!(
         "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{}\n{}\n{}\n解码 {} · 硬解 {} · 发布 {} · 输入 {} · 上屏 {}",
         format_bitrate(stats.rx_bps, unit),
@@ -784,7 +796,7 @@ mod tests {
                 None,
                 BitrateUnit::Megabits
             ),
-            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 本秒无帧 · 发布 -- · 输入 -- · 上屏 --"
         );
         assert_eq!(
             metrics_tooltip(
@@ -792,7 +804,7 @@ mod tests {
                 None,
                 BitrateUnit::Megabytes
             ),
-            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 本秒无帧 · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 
@@ -1107,7 +1119,7 @@ mod tests {
             BitrateUnit::Megabits,
         );
         assert!(text.contains("解码 0.8ms"), "{text}");
-        assert!(text.contains("硬解 --"), "{text}");
+        assert!(text.contains("硬解 本秒无帧"), "{text}");
         assert!(text.contains("发布 0.2ms"), "{text}");
         assert!(text.contains("输入 1.5ms"), "{text}");
         assert!(text.contains("上屏 0.4ms"), "{text}");
@@ -1142,6 +1154,26 @@ mod tests {
             text.contains("图形管线：已请求 · 远端已支持") && text.contains("本机硬解：可用"),
             "{text}"
         );
+    }
+
+    /// 硬解这一格：`--` 太容易读成「不支持」，三种状态要说清楚。
+    #[test]
+    fn hardware_timing_distinguishes_unavailable_no_frames_and_measured() {
+        let mut stats = stats(Some(1_200), 30, 375_000, 125_000);
+        stats.setup.hardware_decode_available = false;
+        stats.timings.hardware_decode = Timing::default();
+        assert!(metrics_tooltip(&stats, None, BitrateUnit::Megabits).contains("硬解 不可用"));
+
+        stats.setup.hardware_decode_available = true;
+        assert!(metrics_tooltip(&stats, None, BitrateUnit::Megabits).contains("硬解 本秒无帧"));
+
+        stats.timings.hardware_decode = Timing {
+            avg_us: 1_300,
+            max_us: 1_500,
+        };
+        let text = metrics_tooltip(&stats, None, BitrateUnit::Megabits);
+        assert!(text.contains("硬解 1.3ms"), "{text}");
+        assert!(!text.contains("本秒无帧"), "{text}");
     }
 
     /// 上传耗时是整微秒截断的，一次真的上传完全可能量出 0：`Some` 里装着的是量到的数，
