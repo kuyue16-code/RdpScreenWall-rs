@@ -135,6 +135,8 @@ pub struct LinkSetup {
     pub graphics_pipeline_active: bool,
     /// 本机是否真的建出了硬件 H.264 解码器。
     pub hardware_decode_available: bool,
+    /// 硬解可用/不可用的短原因（界面提示里直接显示）。
+    pub hardware_decode_note: &'static str,
 }
 
 /// 指标采样通知。
@@ -241,10 +243,17 @@ impl Sampler {
 
     /// 图形管线的支持情况会随会话推进变化（能力集在协商时确认、硬解后端异步建），
     /// 每次结算前刷新一次，界面才不会把「本机要了」误读成「远端同意了」。
-    pub fn set_gfx_status(&mut self, requested: bool, remote_confirmed: bool, local_h264: bool) {
+    pub fn set_gfx_status(
+        &mut self,
+        requested: bool,
+        remote_confirmed: bool,
+        local_h264: bool,
+        note: &'static str,
+    ) {
         self.setup.graphics_pipeline = requested;
         self.setup.graphics_pipeline_active = remote_confirmed;
         self.setup.hardware_decode_available = local_h264;
+        self.setup.hardware_decode_note = note;
     }
 
     /// 结算窗口并把这一秒的指标广播出去。没有订阅者时丢掉就算了，指标不是状态。
@@ -376,6 +385,7 @@ mod tests {
                 graphics_pipeline: true,
                 graphics_pipeline_active: true,
                 hardware_decode_available: true,
+                hardware_decode_note: "可用",
             },
             Arc::new(SharedTiming::default()),
             Arc::new(SharedTiming::default()),

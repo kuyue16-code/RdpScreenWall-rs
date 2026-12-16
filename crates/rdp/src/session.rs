@@ -327,6 +327,7 @@ async fn attempt(
                         .gfx
                         .as_ref()
                         .is_some_and(GfxStatus::local_h264),
+                    hardware_decode_note: "等待解码器",
                 },
                 input_timing.clone(),
                 hardware_decode,
@@ -950,10 +951,26 @@ async fn active_session(
 
             _ = stats_tick.tick() => {
                 // 「本机要了」「本机硬解建起来」「远端确认」是三件事，每次结算都刷新一遍。
+                // 桌面程序不接 tracing，后端建不起来时把原因也一并送到悬停提示里。
+                let local_h264 = gfx.as_ref().is_some_and(GfxStatus::local_h264);
+                let reason = gfx.as_ref().and_then(GfxStatus::local_reason);
+                let note = if local_h264 {
+                    "可用"
+                } else if reason
+                    .as_deref()
+                    .is_some_and(|text| text.contains("没有硬件 H.264 解码器"))
+                {
+                    "未装硬件解码器"
+                } else if reason.is_some() {
+                    "初始化失败"
+                } else {
+                    "名额已满或初始化中"
+                };
                 sampler.set_gfx_status(
                     params.graphics_pipeline,
                     gfx.as_ref().is_some_and(GfxStatus::remote_confirmed),
-                    gfx.as_ref().is_some_and(GfxStatus::local_h264),
+                    local_h264,
+                    note,
                 );
                 sampler.publish(Instant::now());
                 // 写队列积压纳入日志（规格 §8）：积压说明上行线路慢，那是网络问题不是本工程的问题。

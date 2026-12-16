@@ -11,6 +11,7 @@ pub(crate) mod handler;
 pub(crate) mod mf;
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ironrdp_egfx::client::GraphicsPipelineClient;
@@ -32,6 +33,8 @@ pub(crate) struct GfxStatus {
     pub remote_confirmed: Arc<AtomicBool>,
     /// 本机是否成功建出硬件 H.264 解码器（这一路至少用过一次）。
     pub local_h264: Arc<AtomicBool>,
+    /// 建不出来时后端给的原因：桌面程序不接 tracing，得把它带到界面上。
+    pub local_reason: Arc<Mutex<Option<String>>>,
 }
 
 impl GfxStatus {
@@ -42,14 +45,34 @@ impl GfxStatus {
     pub fn local_h264(&self) -> bool {
         self.local_h264.load(Ordering::SeqCst)
     }
+
+    pub fn local_reason(&self) -> Option<String> {
+        self.local_reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
-/// 每条码流各建一个硬解后端；建成功时点亮 `local_h264`，让界面知道本机到底支不支持。
-fn backend_factory(local_h264: Arc<AtomicBool>) -> BackendFactory {
-    Arc::new(move || {
-        let backend = mf::MfBackend::new()?;
-        local_h264.store(true, Ordering::SeqCst);
-        Ok(Box::new(backend) as Box<dyn Backend>)
+/// 每条码流各建一个硬解后端；建成功时点亮 `local_h264`，失败时记下原因给界面看。
+fn backend_factory(
+    local_h264: Arc<AtomicBool>,
+    local_reason: Arc<Mutex<Option<String>>>,
+) -> BackendFactory {
+    Arc::new(move || match mf::MfBackend::new() {
+        Ok(backend) => {
+            local_h264.store(true, Ordering::SeqCst);
+            Ok(Box::new(backend) as Box<dyn Backend>)
+        }
+        Err(reason) => {
+            let mut slot = local_reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(reason.clone());
+            }
+            Err(reason)
+        }
     })
 }
 
@@ -65,7 +88,8 @@ pub(crate) fn client(
     let budget = budget::global();
     let (handler, reset, remote_confirmed) = handler::GfxHandler::with_reset(host_id);
     let local_h264 = Arc::new(AtomicBool::new(false));
-    let factory_backend = backend_factory(Arc::clone(&local_h264));
+    let local_reason = Arc::new(Mutex::new(None));
+    let factory_backend = backend_factory(Arc::clone(&local_h264), Arc::clone(&local_reason));
     let shared = decoder::spawn(
         Arc::clone(&factory_backend),
         Arc::clone(&timing),
@@ -87,6 +111,7 @@ pub(crate) fn client(
             reset,
             remote_confirmed,
             local_h264,
+            local_reason,
         },
     )
 }

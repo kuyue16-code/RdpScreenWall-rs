@@ -103,10 +103,33 @@ fn format_upload_timing(timing: Option<Timing>) -> String {
 /// 顺带报出这一路连接实际谈定的画质、线路压缩与图形管线。
 ///
 /// 图形管线特别拆成三句：「本机要了」「本机硬解建没建起来」「远端有没有确认能力集」——
-/// 只说「已开启」会让人误以为远端真的下发 H.264 了。
+/// 只说「已开启」会让人误以为远端真的下发 H.264 了。硬解不可用时再说一句原因（本机
+/// 没装硬件解码器 / 初始化失败 / 名额不足），这些信息桌面程序原本只在 tracing 日志里。
+///
+/// 固定四行排版：带宽画质 / 图形管线 / 本机硬解 / 五段耗时。行都不长，窄提示框里也不会
+/// 折出孤字（「远端已支持」被拆成两行那种）。
 pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: BitrateUnit) -> String {
+    let (graphics, local) = if !stats.setup.graphics_pipeline {
+        ("图形管线：未启用".to_owned(), "本机硬解：不适用".to_owned())
+    } else {
+        (
+            format!(
+                "图形管线：已请求 · 远端{}",
+                if stats.setup.graphics_pipeline_active {
+                    "已支持"
+                } else {
+                    "未确认"
+                }
+            ),
+            if stats.setup.hardware_decode_note == "可用" {
+                "本机硬解：可用".to_owned()
+            } else {
+                format!("本机硬解：不可用（{}）", stats.setup.hardware_decode_note)
+            },
+        )
+    };
     format!(
-        "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{} · 图形管线{}\n解码 {} · 硬解 {} · 发布 {} · 输入 {} · 上屏 {}",
+        "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{}\n{}\n{}\n解码 {} · 硬解 {} · 发布 {} · 输入 {} · 上屏 {}",
         format_bitrate(stats.rx_bps, unit),
         format_bitrate(stats.tx_bps, unit),
         stats.setup.quality,
@@ -116,23 +139,8 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
         } else {
             "已关闭"
         },
-        if stats.setup.graphics_pipeline {
-            format!(
-                "已请求（本机硬解{} · 远端{}）",
-                if stats.setup.hardware_decode_available {
-                    "可用"
-                } else {
-                    "不可用"
-                },
-                if stats.setup.graphics_pipeline_active {
-                    "已支持"
-                } else {
-                    "未确认"
-                }
-            )
-        } else {
-            "未启用".to_owned()
-        },
+        graphics,
+        local,
         format_stage_timing(stats.timings.decode),
         format_stage_timing(stats.timings.hardware_decode),
         format_stage_timing(stats.timings.publish),
@@ -642,6 +650,7 @@ mod tests {
                 graphics_pipeline: true,
                 graphics_pipeline_active: true,
                 hardware_decode_available: true,
+                hardware_decode_note: "可用",
             },
             timings: rdp_wall_rdp::stats::StageTimings::default(),
         }
@@ -771,7 +780,7 @@ mod tests {
                 None,
                 BitrateUnit::Megabits
             ),
-            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启 · 图形管线已请求（本机硬解可用 · 远端已支持）\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
         );
         assert_eq!(
             metrics_tooltip(
@@ -779,7 +788,7 @@ mod tests {
                 None,
                 BitrateUnit::Megabytes
             ),
-            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启 · 图形管线已请求（本机硬解可用 · 远端已支持）\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 
@@ -795,10 +804,11 @@ mod tests {
             graphics_pipeline: false,
             graphics_pipeline_active: false,
             hardware_decode_available: false,
+            hardware_decode_note: "未装硬件解码器",
         };
         assert_eq!(
             metrics_tooltip(&sample, None, BitrateUnit::Megabits),
-            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭 · 图形管线未启用\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭\n图形管线：未启用\n本机硬解：不适用\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 
@@ -1112,18 +1122,21 @@ mod tests {
     fn graphics_pipeline_hint_names_local_and_remote_support() {
         let mut stats = stats(Some(1_200), 30, 375_000, 125_000);
         stats.setup.hardware_decode_available = false;
+        stats.setup.hardware_decode_note = "未装硬件解码器";
         stats.setup.graphics_pipeline_active = false;
         let text = metrics_tooltip(&stats, None, BitrateUnit::Megabits);
         assert!(
-            text.contains("图形管线已请求（本机硬解不可用 · 远端未确认）"),
+            text.contains("图形管线：已请求 · 远端未确认")
+                && text.contains("本机硬解：不可用（未装硬件解码器）"),
             "{text}"
         );
 
         stats.setup.hardware_decode_available = true;
+        stats.setup.hardware_decode_note = "可用";
         stats.setup.graphics_pipeline_active = true;
         let text = metrics_tooltip(&stats, None, BitrateUnit::Megabits);
         assert!(
-            text.contains("图形管线已请求（本机硬解可用 · 远端已支持）"),
+            text.contains("图形管线：已请求 · 远端已支持") && text.contains("本机硬解：可用"),
             "{text}"
         );
     }
