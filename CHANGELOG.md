@@ -5,6 +5,32 @@
 看得见的东西升次版本号；**修一个小 bug 也升一次号，走补丁位（`0.2.0` → `0.2.1`）**，让「这次到底
 改了什么」在角标上就能看出来。
 
+## 0.16.8 — 2026-12-16
+
+### 修复 / 新增
+
+- **服务端一键开启脚本改为双击可用**：新增 `docs/enable-rdp-gpu-encoding.cmd`，自动申请管理员权限、
+  用 `-ExecutionPolicy Bypass` 调用 ps1，绕开「双击 .ps1 被记事本打开 / 执行策略拦截」；
+  ps1 改为 UTF-8 with BOM（Windows PowerShell 5.1 不再把中文读成乱码），并加了管理员自检。
+
+### 诊断记录（0.16.7 之前的「硬解 本秒无帧」）
+
+- 用 `probe_connect` 连 win10-1（192.168.200.101）抓到：`解码器就绪查询 ready=true`，
+  `Advertising EGFX capabilities avc420=true`，但服务端回
+  `EGFX capabilities confirmed avc420=false avc444=false`、最终协商 `V8_1 SMALL_CACHE`，
+  表面是 `ARgb` 光栅——**服务端确认能力集时关掉了 AVC**，根本没有下发 H.264，
+  所以解码线程没有 `Cmd::Submit`，提示一直是「本秒无帧」。不是客户端 bug。
+- 解决办法：在被控机用上面的脚本开启「硬件图形适配器」+「H.264/AVC 硬件编码」+「AVC444 优先」
+  （策略 ID 与注册表值名均已按本机官方 `TerminalServer.admx` 核对：
+  `TS_DX_USE_FULL_HWGPU` → `bEnumerateHWBeforeSW`；
+  `TS_SERVER_AVC_HW_ENCODE_PREFERRED` → `AVCHardwareEncodePreferred`；
+  `TS_SERVER_AVC444_MODE_PREFERRED` → `AVC444ModePreferred`），注销重登后生效。
+
+### 验证
+
+- 两个脚本语法检查通过；未在开发机上实际修改 RDP 策略（需管理员且属于远端配置）。
+- 本次只改文档/脚本，Rust 代码与 0.16.7 一致（381 项测试、release 构建状态不变）。
+
 ## 0.16.7 — 2026-12-16
 
 ### 修复 / 变更
