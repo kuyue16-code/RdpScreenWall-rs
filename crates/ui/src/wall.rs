@@ -27,6 +27,8 @@ const MAX_COLUMNS: u32 = 20;
 const RATIOS: [&str; 2] = ["16:9", "4:3"];
 /// 放大视图标题行里「键盘现在发给谁」那句话的位置宽度。
 const KEYBOARD_HINT_WIDTH: f32 = 214.0;
+/// 放大视图标题行里每个指标列的宽度；定宽让数值变化时后面的列不左右跳。
+const FIELD_WIDTH: f32 = 90.0;
 
 /// 画面整块用白色描边：纹理本身就是远程画面，不该再叠任何色调。
 const IMAGE_TINT: egui::Color32 = egui::Color32::WHITE;
@@ -251,7 +253,8 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
             ui.advance_cursor_after_rect(line);
             ui.add_space(10.0);
 
-            // 主机名与「地址 · 尺寸 · 延迟/帧率/带宽」同一行：放大看的就是这一台，信息别拆到两条栏上。
+            // 标题行：主机名 → 键盘提示 → 下行/上行/画质/压缩/解硬发入上 → 右端 IP 与分辨率。
+            // 指标逐列给出最小宽度，换数值时列不左右跳。
             let keyboard_hint = ui
                 .horizontal(|ui| {
                     ui.label(
@@ -261,25 +264,29 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                             .size(theme::size::BRAND)
                             .color(theme::TEXT),
                     );
-                    // 状态紧跟主机名：单行紧凑排版，不另占一行。
-                    if let Some(stats) = tile.stats {
-                        let unit =
-                            live::BitrateUnit::from_setting(&app.data.settings.bandwidth_unit);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(live::metrics_line(&stats, tile.upload, unit))
-                                    .monospace()
-                                    .size(theme::size::CAPTION)
-                                    .color(theme::TEXT_FAINT),
-                            )
-                            .selectable(false),
-                        );
-                    }
                     // 「键盘现在发给谁」占的位置：画面有没有焦点要到下面分配完才知道，字留到那时再补。
                     let (keyboard_hint, _) = ui.allocate_exact_size(
                         egui::vec2(KEYBOARD_HINT_WIDTH, 18.0),
                         egui::Sense::hover(),
                     );
+                    // 指标列：每项定宽，数值变化时后面的列不跟着挪。
+                    if let Some(stats) = tile.stats {
+                        let unit =
+                            live::BitrateUnit::from_setting(&app.data.settings.bandwidth_unit);
+                        for field in live::metrics_fields(&stats, tile.upload, unit) {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(FIELD_WIDTH, 18.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().text(
+                                rect.left_top(),
+                                egui::Align2::LEFT_CENTER,
+                                field,
+                                egui::FontId::monospace(theme::size::CAPTION),
+                                theme::TEXT_FAINT,
+                            );
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // 指标已放在主机名旁，右侧只留地址与尺寸，不再重复。
                         let details = format!("{}  ·  {}", tile.endpoint, tile.resolution);
