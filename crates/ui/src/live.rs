@@ -166,9 +166,9 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
 }
 
 /// 放大视图标题旁的字段，按固定顺序返回，调用方逐列渲染做对齐：
-/// 下行 / 上行 / 画质 / 线路压缩 / 解码 / 硬解 / 发布 / 输入 / 上屏。
+/// 下行 / 上行 / 解码 / 硬解 / 发布 / 输入 / 上屏。
 ///
-/// 图形管线与本机硬解的可用性不在这行（标题空间有限），仍看悬停提示与格子。
+/// 画质、线路压缩、图形管线与本机硬解的可用性不在这行（标题空间有限），仍看悬停提示与格子。
 pub fn metrics_fields(
     stats: &SessionStats,
     upload: Option<Timing>,
@@ -177,15 +177,6 @@ pub fn metrics_fields(
     vec![
         format!("下行 {}", format_bitrate(stats.rx_bps, unit)),
         format!("上行 {}", format_bitrate(stats.tx_bps, unit)),
-        format!("画质 {} {}位", stats.setup.quality, stats.setup.color_depth),
-        format!(
-            "线路压缩{}",
-            if stats.setup.compression {
-                "开"
-            } else {
-                "关"
-            }
-        ),
         format!("解码 {}", format_stage_timing(stats.timings.decode)),
         format!(
             "硬解 {}",
@@ -1221,16 +1212,20 @@ mod tests {
         stats.setup.hardware_decode_note = "没有显卡解码器";
         stats.timings.hardware_decode = Timing::default();
         let fields = metrics_fields(&stats, None, BitrateUnit::Megabits);
-        assert_eq!(fields.len(), 9);
+        assert_eq!(fields.len(), 7);
         assert!(fields[0].starts_with("下行 "), "{:?}", fields[0]);
         assert!(fields[1].starts_with("上行 "), "{:?}", fields[1]);
-        assert_eq!(fields[2], "画质 原画 32位");
-        assert!(fields[3].starts_with("线路压缩"), "{:?}", fields[3]);
-        assert!(fields[4].starts_with("解码 "), "{:?}", fields[4]);
-        assert_eq!(fields[5], "硬解 不可用");
-        assert!(fields[6].starts_with("发布 "), "{:?}", fields[6]);
-        assert!(fields[7].starts_with("输入 "), "{:?}", fields[7]);
-        assert!(fields[8].starts_with("上屏 "), "{:?}", fields[8]);
+        assert!(fields[2].starts_with("解码 "), "{:?}", fields[2]);
+        assert_eq!(fields[3], "硬解 不可用");
+        assert!(fields[4].starts_with("发布 "), "{:?}", fields[4]);
+        assert!(fields[5].starts_with("输入 "), "{:?}", fields[5]);
+        assert!(fields[6].starts_with("上屏 "), "{:?}", fields[6]);
+        assert!(
+            !fields
+                .iter()
+                .any(|f| f.contains("画质") || f.contains("压缩")),
+            "画质与线路压缩已不在标题行：{fields:?}"
+        );
         for field in &fields {
             assert!(!field.contains('\n'), "字段要单行：{field}");
         }

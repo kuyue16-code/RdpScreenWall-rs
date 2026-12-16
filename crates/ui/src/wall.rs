@@ -253,7 +253,7 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
             ui.advance_cursor_after_rect(line);
             ui.add_space(10.0);
 
-            // 标题行：主机名 → 键盘提示 → 下行/上行/画质/压缩/解硬发入上 → 右端 IP 与分辨率。
+            // 标题行：主机名 → 键盘提示 → 下行/上行/解硬发入上 → 右端 IP 与分辨率。
             // 指标逐列给出最小宽度，换数值时列不左右跳。
             let keyboard_hint = ui
                 .horizontal(|ui| {
@@ -279,7 +279,7 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                                 egui::Sense::hover(),
                             );
                             ui.painter().text(
-                                rect.left_top(),
+                                rect.left_center(),
                                 egui::Align2::LEFT_CENTER,
                                 field,
                                 egui::FontId::monospace(theme::size::CAPTION),
