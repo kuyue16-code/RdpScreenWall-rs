@@ -5,6 +5,23 @@
 看得见的东西升次版本号；**修一个小 bug 也升一次号，走补丁位（`0.2.0` → `0.2.1`）**，让「这次到底
 改了什么」在角标上就能看出来。
 
+## 0.16.3 — 2026-12-16
+
+### 变更 / 修复
+
+- **悬停提示「硬解」一格的 `--` 改成更准确的三态文案**：本机硬解不可用 → `不可用`；本机可用
+  但这一秒没有 H.264 帧被解码 → `本秒无帧`；有实测样本 → 毫秒数。原先 `--` 容易被误读成
+  「本机不支持硬解」，而实际上「本机解码器自检通过、服务端没下发 H.264」是另一回事。
+- 顺带核实了上游 `ironrdp-egfx` 在 `GraphicsPipelineClient::start()` 里已经按
+  `wait_until_ready()` / `decodes_avc444()` 完整过滤了 AVC 能力集；我们不需要也无法在
+  `GfxHandler::capabilities()` 里重复过滤（重复反而会误伤），故保持上游默认实现。
+
+### 验证
+
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace`（380 项：core 44 / rdp 224 / ui 112）、release 构建全绿。
+- 新增单测 `hardware_timing_distinguishes_unavailable_no_frames_and_measured` 覆盖三态文案。
+
 ## 0.16.2 — 2026-12-16
 
 ### 变更 / 修复
