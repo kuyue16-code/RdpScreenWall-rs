@@ -165,6 +165,51 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
     )
 }
 
+/// 放大视图标题旁的紧凑单行：与悬停提示同源，但压成一行紧跟主机名。
+///
+/// 键名用单字缩写（解/硬/发/入/上），避免长标题把右侧的地址与尺寸挤掉。
+pub fn metrics_line(stats: &SessionStats, upload: Option<Timing>, unit: BitrateUnit) -> String {
+    let gfx = if !stats.setup.graphics_pipeline {
+        "管线未启用".to_owned()
+    } else {
+        format!(
+            "管线{} · 硬解{}",
+            if stats.setup.graphics_pipeline_active {
+                "已确认"
+            } else {
+                "未确认"
+            },
+            if stats.setup.hardware_decode_note == "可用" {
+                "可用"
+            } else {
+                "不可用"
+            }
+        )
+    };
+    format!(
+        "下行 {} 上行 {} · {} {}位 · 压缩{} · {}\n解{} 硬{} 发{} 入{} 上{}",
+        format_bitrate(stats.rx_bps, unit),
+        format_bitrate(stats.tx_bps, unit),
+        stats.setup.quality,
+        stats.setup.color_depth,
+        if stats.setup.compression {
+            "开"
+        } else {
+            "关"
+        },
+        gfx,
+        format_stage_timing(stats.timings.decode),
+        format_hardware_timing(
+            stats.setup.hardware_decode_available,
+            stats.timings.hardware_decode
+        ),
+        format_stage_timing(stats.timings.publish),
+        format_stage_timing(stats.timings.input),
+        format_upload_timing(upload),
+    )
+    .replace('\n', " · ")
+}
+
 /// 设置里的画质 → 连接参数。「自动」原样交给会话，由它按连接时的往返延迟挑档位。
 pub fn quality_of(setting: PictureQuality) -> QualityChoice {
     match setting {
@@ -570,8 +615,8 @@ mod tests {
     use super::status_dot_color;
     use super::status_text;
     use super::{
-        BitrateUnit, Live, connect_label, format_bitrate, format_latency, metrics_text,
-        metrics_tooltip, quality_of, refresh_of, upload,
+        BitrateUnit, Live, connect_label, format_bitrate, format_latency, metrics_line,
+        metrics_text, metrics_tooltip, quality_of, refresh_of, upload,
     };
     use crate::layout::MetricsLevel;
     use crate::theme;
@@ -1174,6 +1219,30 @@ mod tests {
         let text = metrics_tooltip(&stats, None, BitrateUnit::Megabits);
         assert!(text.contains("硬解 1.3ms"), "{text}");
         assert!(!text.contains("本秒无帧"), "{text}");
+    }
+
+    /// 放大视图标题旁的单行状态：一行、带关键状态、不塞完整说明。
+    #[test]
+    fn metrics_line_is_a_single_compact_line() {
+        let mut stats = stats(Some(1_200), 30, 375_000, 125_000);
+        stats.setup.quality = "原画";
+        stats.setup.color_depth = 32;
+        stats.setup.graphics_pipeline = true;
+        stats.setup.graphics_pipeline_active = true;
+        stats.setup.hardware_decode_available = false;
+        stats.setup.hardware_decode_note = "没有显卡解码器";
+        stats.timings.hardware_decode = Timing::default();
+        let line = metrics_line(&stats, None, BitrateUnit::Megabits);
+        assert!(!line.contains('\n'), "必须是单行：{line}");
+        assert!(line.contains("原画 32位"), "{line}");
+        assert!(line.contains("管线已确认"), "{line}");
+        assert!(line.contains("硬解不可用"), "{line}");
+        assert!(line.contains("解--"), "{line}");
+        assert!(
+            line.len() < 160,
+            "标题旁要短，实际 {} 字符：{line}",
+            line.len()
+        );
     }
 
     /// 上传耗时是整微秒截断的，一次真的上传完全可能量出 0：`Some` 里装着的是量到的数，

@@ -261,25 +261,28 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                             .size(theme::size::BRAND)
                             .color(theme::TEXT),
                     );
+                    // 状态紧跟主机名：单行紧凑排版，不另占一行。
+                    if let Some(stats) = tile.stats {
+                        let unit =
+                            live::BitrateUnit::from_setting(&app.data.settings.bandwidth_unit);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(live::metrics_line(&stats, tile.upload, unit))
+                                    .monospace()
+                                    .size(theme::size::CAPTION)
+                                    .color(theme::TEXT_FAINT),
+                            )
+                            .selectable(false),
+                        );
+                    }
                     // 「键盘现在发给谁」占的位置：画面有没有焦点要到下面分配完才知道，字留到那时再补。
                     let (keyboard_hint, _) = ui.allocate_exact_size(
                         egui::vec2(KEYBOARD_HINT_WIDTH, 18.0),
                         egui::Sense::hover(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut details = format!("{}  ·  {}", tile.endpoint, tile.resolution);
-                        if let Some(stats) = tile.stats {
-                            details.push_str(&format!(
-                                "  ·  {}",
-                                live::metrics_text(
-                                    &stats,
-                                    layout::MetricsLevel::Full,
-                                    live::BitrateUnit::from_setting(
-                                        &app.data.settings.bandwidth_unit
-                                    ),
-                                )
-                            ));
-                        }
+                        // 指标已放在主机名旁，右侧只留地址与尺寸，不再重复。
+                        let details = format!("{}  ·  {}", tile.endpoint, tile.resolution);
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(details)
@@ -295,26 +298,6 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                 })
                 .inner;
             ui.add_space(10.0);
-
-            // 放大视图里状态直接写在标题下方，不必再悬停格子看提示：
-            // 与悬停提示同一份文本（四行），连上才显示。
-            if let Some(stats) = tile.stats {
-                let unit = live::BitrateUnit::from_setting(&app.data.settings.bandwidth_unit);
-                let text = live::metrics_tooltip(&stats, tile.upload, unit);
-                egui::Frame::new()
-                    .fill(theme::SURFACE_2)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .corner_radius(6.0)
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(text)
-                                .monospace()
-                                .size(theme::size::AUX)
-                                .color(theme::TEXT_DIM),
-                        );
-                    });
-                ui.add_space(8.0);
-            }
 
             let available = ui.available_size_before_wrap();
             let area = egui::vec2(available.x.max(1.0), available.y.max(1.0));
