@@ -93,6 +93,11 @@ impl ReadyState {
         self.changed.notify_all();
     }
 
+    /// 后端有没有明确报过初始化结果（不等待）。`None` 表示还在初始化。
+    fn settled(&self) -> Option<bool> {
+        *self.lock()
+    }
+
     fn wait(&self, timeout: Duration) -> bool {
         let mut state = self.lock();
         let deadline = Instant::now() + timeout;
@@ -391,16 +396,17 @@ impl H264Decoder for MfH264Decoder {
     }
 
     fn wait_until_ready(&mut self) -> bool {
-        let ready = if self.commands.is_none()
-            || self.thread.as_ref().is_some_and(JoinHandle::is_finished)
-        {
+        let dead =
+            self.commands.is_none() || self.thread.as_ref().is_some_and(JoinHandle::is_finished);
+        let ready = if dead {
             false
         } else {
             self.ready.wait(READY_TIMEOUT)
         };
-        if !ready {
-            // 这一路根本没有硬解：名额现在归还，别让起不来的实例一直占着，
-            // 把后面真正能硬解的会话挤掉（整条会话结束时 `Drop` 再兜一次）。
+        // 只有「确定起不来」才立刻归还名额：`dead` 是工厂报错/线程退出，`settled(false)` 是后端
+        // 明确报了失败。单纯 2 秒超时可能只是这台机器初始化慢，解码线程还在跑；这时名额先留着，
+        // 免得另一路挤进来导致超配——真起不来时 `Drop` 也会兜底归还。
+        if !ready && (dead || self.ready.settled() == Some(false)) {
             self.budget.take();
         }
         debug!(
@@ -580,7 +586,7 @@ mod tests {
 
     #[test]
     fn discarding_drops_the_results_of_earlier_submissions() {
-        let (gate_tx, gate_rx) = std_mpsc::channel();
+        let (gate_tx, gate_rx) = std_mpsc::channel::<()>();
         // `Receiver` 没有 `try_clone`：闸门只有一份，锁里交给第一条码流的后端。
         let gate = Mutex::new(Some(gate_rx));
         let factory: BackendFactory = Arc::new(move || {
@@ -739,6 +745,29 @@ mod tests {
         let _taken = budget.try_acquire(1).expect("占住名额");
         let mut decoder = spawn(solid(), Arc::new(SharedTiming::default()), &budget, 1);
         assert!(!decoder.wait_until_ready());
+    }
+
+    /// 后端还在初始化（2 秒内没就绪）时名额要先留着：超时不等于失败，
+    /// 提前归还会让后面那一路挤进来变成超配。
+    #[test]
+    fn a_slow_start_keeps_its_budget_until_it_reports_failure() {
+        use std::sync::mpsc as std_mpsc;
+
+        let budget = Budget::new();
+        let (gate_tx, gate_rx) = std_mpsc::channel::<()>();
+        let gate_rx = std::sync::Mutex::new(gate_rx);
+        let factory: BackendFactory = Arc::new(move || {
+            let _ = gate_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+            Ok(Box::new(Solid) as Box<dyn Backend>)
+        });
+        let mut decoder = spawn(factory, Arc::new(SharedTiming::default()), &budget, PLENTY);
+        assert!(!decoder.wait_until_ready(), "2 秒内没就绪");
+        assert_eq!(budget.in_use(), 1, "还在初始化的解码器不能提前归还名额");
+        // 放后端收摊，别把线程挂着。
+        drop(gate_tx);
     }
 
     #[test]

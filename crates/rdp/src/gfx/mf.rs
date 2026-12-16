@@ -24,13 +24,14 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
     IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D_AWARE, MF_VERSION,
-    MF2DBuffer_LockFlags_Read, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFSampleExtension_Discontinuity, MFStartup,
-    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D_AWARE, MF_SA_D3D11_AWARE,
+    MF_VERSION, MF2DBuffer_LockFlags_Read, MFCreateDXGIDeviceManager, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSampleExtension_Discontinuity,
+    MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MFTEnumEx, MFVideoFormat_H264,
+    MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::core::{Error, GUID, IUnknown, Interface};
@@ -104,7 +105,7 @@ fn candidates() -> Result<Vec<IMFActivate>, String> {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_NV12,
     };
-    let mut seen: Vec<usize> = Vec::new();
+    let mut seen: Vec<GUID> = Vec::new();
     let mut candidates = Vec::new();
     for flags in [
         MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
@@ -138,12 +139,15 @@ fn candidates() -> Result<Vec<IMFActivate>, String> {
             let Some(activate) = entry.take() else {
                 continue;
             };
-            // 第一轮（硬件）与第二轮（全部）会给出同一个对象：按裸指针去重，保住硬件在前的顺序。
-            let raw = activate.as_raw() as usize;
-            if seen.contains(&raw) {
-                continue;
+            // 第一轮（硬件）与第二轮（全部）会给出同一个 MFT，只是激活对象指针不同：
+            // 按 MFT 的 CLSID 去重，保住硬件在前的顺序。取不到 CLSID 的候选保留（自检会见真章）。
+            let clsid = unsafe { activate.GetGUID(&MFT_TRANSFORM_CLSID_Attribute as *const GUID) };
+            if let Ok(clsid) = clsid {
+                if seen.contains(&clsid) {
+                    continue;
+                }
+                seen.push(clsid);
             }
-            seen.push(raw);
             candidates.push(activate);
         }
         // SAFETY: 数组由 `MFTEnumEx` 分配，用完还给系统（元素已被 `take`，各自的引用随 `activate` 活着）。
@@ -163,10 +167,15 @@ fn open(
         .map_err(|error| format!("激活 H.264 解码器 MFT 失败：{error}"))?;
 
     // 不声明 D3D 支持的候选不会用我们给的设备：跳过，免得白白宣告 AVC 却在 CPU 上解。
+    // 老 MFT 用 MF_SA_D3D_AWARE（D3D9/DXVA2），新的用 MF_SA_D3D11_AWARE，两者有其一即可。
     let aware = unsafe { transform.GetAttributes() }
         .ok()
-        .and_then(|attributes| {
-            unsafe { attributes.GetUINT32(&MF_SA_D3D_AWARE as *const GUID) }.ok()
+        .map(|attributes| {
+            let d3d9 =
+                unsafe { attributes.GetUINT32(&MF_SA_D3D_AWARE as *const GUID) }.unwrap_or(0);
+            let d3d11 =
+                unsafe { attributes.GetUINT32(&MF_SA_D3D11_AWARE as *const GUID) }.unwrap_or(0);
+            d3d9.max(d3d11)
         })
         .unwrap_or(0);
     if aware == 0 {
@@ -845,14 +854,32 @@ mod tests {
     }
 
     /// 产品路径（枚举 + 启动自检）在本机应能找到能走显卡的解码器并解出画面；
-    /// 没有显卡 / 没有解码器 MFT 的机器跳过。
+    /// 只有「建不出 D3D11 设备」或「一个 H.264 解码器 MFT 都没有」才算环境不具备而跳过；
+    /// 有设备、有候选却过不了自检，是真失败，必须断言出来而不是静默跳过。
     #[test]
     fn a_gpu_backed_decoder_is_found_and_self_checked_on_this_machine() {
+        if create_device().is_err() {
+            eprintln!("跳过：本机建不出 D3D11 设备");
+            return;
+        }
+        let candidates = match candidates() {
+            Ok(list) => list,
+            Err(reason) => {
+                eprintln!("跳过：枚举 H.264 解码器 MFT 失败（{reason}）");
+                return;
+            }
+        };
+        if candidates.is_empty() {
+            eprintln!("跳过：本机没有任何 H.264 解码器 MFT");
+            return;
+        }
         let mut backend = match MfBackend::new() {
             Ok(backend) => backend,
             Err(reason) => {
-                eprintln!("跳过：本机没有能走显卡的 H.264 解码器（{reason}）");
-                return;
+                panic!(
+                    "本机有 D3D11 设备和 {} 个 H.264 解码器 MFT，产品路径却过不了启动自检：{reason}",
+                    candidates.len()
+                );
             }
         };
         let frame = take_frame(&mut backend, &fixture());
