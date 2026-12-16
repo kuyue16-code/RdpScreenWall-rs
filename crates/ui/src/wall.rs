@@ -296,6 +296,26 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
                 .inner;
             ui.add_space(10.0);
 
+            // 放大视图里状态直接写在标题下方，不必再悬停格子看提示：
+            // 与悬停提示同一份文本（四行），连上才显示。
+            if let Some(stats) = tile.stats {
+                let unit = live::BitrateUnit::from_setting(&app.data.settings.bandwidth_unit);
+                let text = live::metrics_tooltip(&stats, tile.upload, unit);
+                egui::Frame::new()
+                    .fill(theme::SURFACE_2)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .corner_radius(6.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(text)
+                                .monospace()
+                                .size(theme::size::AUX)
+                                .color(theme::TEXT_DIM),
+                        );
+                    });
+                ui.add_space(8.0);
+            }
+
             let available = ui.available_size_before_wrap();
             let area = egui::vec2(available.x.max(1.0), available.y.max(1.0));
             let (rect, response) = ui.allocate_exact_size(area, egui::Sense::click_and_drag());
