@@ -27,6 +27,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(mut dialog) = app.bulk_dialog.take() else {
         return;
     };
+    // 从剪贴板（Ctrl+V）预填进来的文本没走过 TextEdit.changed()，首帧也补一次解析，
+    // 免得「文本都在了，导入还是灰的」。
+    if !dialog.parsed && dialog.rows.is_empty() && !dialog.text.trim().is_empty() {
+        refresh(&mut dialog, &app.data.profiles);
+    }
 
     let mut open = true;
     let mut action = Action::None;
@@ -42,8 +47,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
     match action {
         Action::Parse => {
-            dialog.rows = csv::parse(&dialog.text, &app.data.profiles, dialog.skip_duplicates);
-            dialog.parsed = true;
+            refresh(&mut dialog, &app.data.profiles);
             app.bulk_dialog = Some(dialog);
         }
         Action::Import => {
@@ -74,9 +78,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
 fn body(ui: &mut egui::Ui, app: &mut App, dialog: &mut BulkDialog, action: &mut Action) {
     ui.label(
-        egui::RichText::new("每行一台主机：名称,主机,端口,用户名,密码")
-            .size(theme::size::AUX)
-            .color(theme::TEXT_DIM),
+        egui::RichText::new(
+            "每行一台主机：名称,主机,端口,用户名,密码（也支持空格 / Tab 分隔的三列：名称 主机 用户名）",
+        )
+        .size(theme::size::AUX)
+        .color(theme::TEXT_DIM),
     );
     let response = ui.add(
         egui::TextEdit::multiline(&mut dialog.text)
@@ -87,7 +93,8 @@ fn body(ui: &mut egui::Ui, app: &mut App, dialog: &mut BulkDialog, action: &mut 
             .desired_width(560.0),
     );
     if response.changed() {
-        invalidate(dialog);
+        // 填入文本就立刻解析：导入按钮随之可用，不再要求先点「解析预览」。
+        refresh(dialog, &app.data.profiles);
     }
 
     ui.horizontal(|ui| {
@@ -101,7 +108,7 @@ fn body(ui: &mut egui::Ui, app: &mut App, dialog: &mut BulkDialog, action: &mut 
                     app.status = format!("无法读取或文件为空：{}", path.display());
                 } else {
                     dialog.text = text;
-                    invalidate(dialog);
+                    refresh(dialog, &app.data.profiles);
                     app.status = format!("已载入文件：{}", path.display());
                 }
             }
@@ -116,7 +123,7 @@ fn body(ui: &mut egui::Ui, app: &mut App, dialog: &mut BulkDialog, action: &mut 
             .checkbox(&mut dialog.skip_duplicates, "跳过重复主机")
             .changed()
         {
-            invalidate(dialog);
+            refresh(dialog, &app.data.profiles);
         }
         ui.checkbox(&mut dialog.auto_connect, "导入后自动连接");
     });
@@ -145,10 +152,10 @@ fn body(ui: &mut egui::Ui, app: &mut App, dialog: &mut BulkDialog, action: &mut 
     });
 }
 
-/// 文本或「跳过重复」变化后预览即过期：清空结果并禁用导入，直到重新解析。
-fn invalidate(dialog: &mut BulkDialog) {
-    dialog.rows.clear();
-    dialog.parsed = false;
+/// 文本或「跳过重复」变化后立刻重算预览：导入按钮跟着变为可用，不再出现「填完了按钮还是灰的」。
+fn refresh(dialog: &mut BulkDialog, existing: &[RdpProfile]) {
+    dialog.rows = csv::parse(&dialog.text, existing, dialog.skip_duplicates);
+    dialog.parsed = true;
 }
 
 fn preview(ui: &mut egui::Ui, dialog: &BulkDialog) {
@@ -265,5 +272,38 @@ mod tests {
         let rows = csv::parse("财务,10.0.0.1,3389,admin,p\n", &existing(), true);
         assert!(rows[0].skipped);
         assert!(collect_importable(&rows).is_empty());
+    }
+
+    /// 填入四行「名称 主机 用户名」后按钮应立即可用（不需要再点「解析预览」）。
+    #[test]
+    fn filling_valid_lines_enables_import_right_away() {
+        let text = "win10-1 192.168.200.101 administrator\n\
+                    win10-2 192.168.200.102 administrator\n\
+                    win10-3 192.168.200.103 administrator\n\
+                    win10-4 192.168.200.104 administrator\n";
+        let mut dialog = BulkDialog {
+            text: text.to_owned(),
+            ..BulkDialog::default()
+        };
+        // 模拟用户填入文本这一刻：body 里 response.changed() 会调 refresh。
+        refresh(&mut dialog, &[]);
+        assert!(dialog.parsed, "预览应自动算好");
+        assert_eq!(dialog.rows.len(), 4);
+        assert!(
+            dialog.rows.iter().any(ImportRow::is_valid),
+            "只要有可导入行，导入按钮就可用"
+        );
+
+        // 已存在 win10-1 时，重复行之外仍有三台可导入。
+        let with_existing = vec![RdpProfile {
+            name: "win10-1".into(),
+            host: "192.168.200.101".into(),
+            port: 3389,
+            username: "administrator".into(),
+            ..RdpProfile::default()
+        }];
+        refresh(&mut dialog, &with_existing);
+        assert!(dialog.rows.iter().any(ImportRow::is_valid));
+        assert_eq!(collect_importable(&dialog.rows).len(), 3);
     }
 }

@@ -100,9 +100,10 @@ fn format_upload_timing(timing: Option<Timing>) -> String {
 
 /// 悬停时把上下行拆开：屏幕上那一个带宽是两者之和，不说明容易被看成只有下行。
 ///
-/// 顺带报出这一路连接实际谈定的画质、线路压缩与图形管线。三样都在连接时一次定下、中途不变：
-/// 选了「自动」的人得有地方看到它最终选了哪一档；压缩或图形管线被自动关掉（协议出错后的兜底）
-/// 时也只在这里看得到。
+/// 顺带报出这一路连接实际谈定的画质、线路压缩与图形管线。
+///
+/// 图形管线特别拆成三句：「本机要了」「本机硬解建没建起来」「远端有没有确认能力集」——
+/// 只说「已开启」会让人误以为远端真的下发 H.264 了。
 pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: BitrateUnit) -> String {
     format!(
         "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{} · 图形管线{}\n解码 {} · 硬解 {} · 发布 {} · 输入 {} · 上屏 {}",
@@ -116,9 +117,21 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
             "已关闭"
         },
         if stats.setup.graphics_pipeline {
-            "已开启"
+            format!(
+                "已请求（本机硬解{} · 远端{}）",
+                if stats.setup.hardware_decode_available {
+                    "可用"
+                } else {
+                    "不可用"
+                },
+                if stats.setup.graphics_pipeline_active {
+                    "已支持"
+                } else {
+                    "未确认"
+                }
+            )
         } else {
-            "已关闭"
+            "未启用".to_owned()
         },
         format_stage_timing(stats.timings.decode),
         format_stage_timing(stats.timings.hardware_decode),
@@ -627,6 +640,8 @@ mod tests {
                 color_depth: 24,
                 compression: true,
                 graphics_pipeline: true,
+                graphics_pipeline_active: true,
+                hardware_decode_available: true,
             },
             timings: rdp_wall_rdp::stats::StageTimings::default(),
         }
@@ -756,7 +771,7 @@ mod tests {
                 None,
                 BitrateUnit::Megabits
             ),
-            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启 · 图形管线已开启\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启 · 图形管线已请求（本机硬解可用 · 远端已支持）\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
         );
         assert_eq!(
             metrics_tooltip(
@@ -764,7 +779,7 @@ mod tests {
                 None,
                 BitrateUnit::Megabytes
             ),
-            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启 · 图形管线已开启\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启 · 图形管线已请求（本机硬解可用 · 远端已支持）\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 
@@ -778,10 +793,12 @@ mod tests {
             color_depth: 16,
             compression: false,
             graphics_pipeline: false,
+            graphics_pipeline_active: false,
+            hardware_decode_available: false,
         };
         assert_eq!(
             metrics_tooltip(&sample, None, BitrateUnit::Megabits),
-            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭 · 图形管线已关闭\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭 · 图形管线未启用\n解码 -- · 硬解 -- · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 
@@ -1088,6 +1105,27 @@ mod tests {
         let text = metrics_tooltip(&stats, None, BitrateUnit::Megabits);
         assert!(text.contains("解码 --"), "{text}");
         assert!(text.contains("上屏 --"), "{text}");
+    }
+
+    /// 「请求了图形管线」不等于「本机硬解能用」也不等于「远端同意」——三件事分开写。
+    #[test]
+    fn graphics_pipeline_hint_names_local_and_remote_support() {
+        let mut stats = stats(Some(1_200), 30, 375_000, 125_000);
+        stats.setup.hardware_decode_available = false;
+        stats.setup.graphics_pipeline_active = false;
+        let text = metrics_tooltip(&stats, None, BitrateUnit::Megabits);
+        assert!(
+            text.contains("图形管线已请求（本机硬解不可用 · 远端未确认）"),
+            "{text}"
+        );
+
+        stats.setup.hardware_decode_available = true;
+        stats.setup.graphics_pipeline_active = true;
+        let text = metrics_tooltip(&stats, None, BitrateUnit::Megabits);
+        assert!(
+            text.contains("图形管线已请求（本机硬解可用 · 远端已支持）"),
+            "{text}"
+        );
     }
 
     /// 上传耗时是整微秒截断的，一次真的上传完全可能量出 0：`Some` 里装着的是量到的数，

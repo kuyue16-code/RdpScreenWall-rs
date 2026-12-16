@@ -18,17 +18,22 @@ use tracing::{debug, info, warn};
 pub(crate) struct GfxHandler {
     host_id: String,
     reset: Arc<AtomicBool>,
+    /// 服务端是否真的回过图形管线能力集：界面据此区分「本机要了」与「远端同意了」。
+    confirmed: Arc<AtomicBool>,
 }
 
 impl GfxHandler {
-    pub(crate) fn with_reset(host_id: &str) -> (Self, Arc<AtomicBool>) {
+    pub(crate) fn with_reset(host_id: &str) -> (Self, Arc<AtomicBool>, Arc<AtomicBool>) {
         let reset = Arc::new(AtomicBool::new(false));
+        let confirmed = Arc::new(AtomicBool::new(false));
         (
             Self {
                 host_id: host_id.to_owned(),
                 reset: Arc::clone(&reset),
+                confirmed: Arc::clone(&confirmed),
             },
             reset,
+            confirmed,
         )
     }
 }
@@ -36,6 +41,7 @@ impl GfxHandler {
 impl GraphicsPipelineHandler for GfxHandler {
     fn on_capabilities_confirmed(&mut self, caps: &CapabilitySet) {
         info!(host_id = %self.host_id, ?caps, "图形管线能力集已确认");
+        self.confirmed.store(true, Ordering::SeqCst);
     }
 
     fn on_reset_graphics(&mut self, width: u32, height: u32) {
@@ -83,10 +89,23 @@ mod tests {
     /// 服务端重置图形输出时要留下信号：会话侧据此把帧缓冲降级成「未确认画满」。
     #[test]
     fn a_graphics_reset_raises_the_signal_once() {
-        let (mut handler, reset) = GfxHandler::with_reset("win10-1");
+        let (mut handler, reset, _) = GfxHandler::with_reset("win10-1");
         assert!(!reset.swap(false, Ordering::SeqCst));
         handler.on_reset_graphics(1920, 1080);
         assert!(reset.swap(false, Ordering::SeqCst));
         assert!(!reset.swap(false, Ordering::SeqCst), "信号读一次就清掉");
+    }
+
+    /// 服务端确认能力集后界面才能显示「远端已支持」。
+    #[test]
+    fn a_confirmed_capability_set_raises_the_remote_support_signal() {
+        let (mut handler, _, confirmed) = GfxHandler::with_reset("win10-1");
+        assert!(!confirmed.load(Ordering::SeqCst));
+        let caps = GraphicsPipelineHandler::capabilities(&handler)
+            .into_iter()
+            .next()
+            .expect("至少有一组能力集");
+        handler.on_capabilities_confirmed(&caps);
+        assert!(confirmed.load(Ordering::SeqCst));
     }
 }

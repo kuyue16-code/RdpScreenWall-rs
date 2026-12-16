@@ -131,6 +131,10 @@ pub struct LinkSetup {
     pub compression: bool,
     /// 这一路是否向服务端要了图形管线（MS-RDPEGFX）。
     pub graphics_pipeline: bool,
+    /// 服务端是否真的确认了图形管线能力集（「要了」不等于「拿到了」）。
+    pub graphics_pipeline_active: bool,
+    /// 本机是否真的建出了硬件 H.264 解码器。
+    pub hardware_decode_available: bool,
 }
 
 /// 指标采样通知。
@@ -233,6 +237,14 @@ impl Sampler {
     /// 点一格「向界面送出了一帧」。
     pub fn count_frame(&mut self) {
         self.frames += 1;
+    }
+
+    /// 图形管线的支持情况会随会话推进变化（能力集在协商时确认、硬解后端异步建），
+    /// 每次结算前刷新一次，界面才不会把「本机要了」误读成「远端同意了」。
+    pub fn set_gfx_status(&mut self, requested: bool, remote_confirmed: bool, local_h264: bool) {
+        self.setup.graphics_pipeline = requested;
+        self.setup.graphics_pipeline_active = remote_confirmed;
+        self.setup.hardware_decode_available = local_h264;
     }
 
     /// 结算窗口并把这一秒的指标广播出去。没有订阅者时丢掉就算了，指标不是状态。
@@ -362,6 +374,8 @@ mod tests {
                 color_depth: 24,
                 compression: true,
                 graphics_pipeline: true,
+                graphics_pipeline_active: true,
+                hardware_decode_available: true,
             },
             Arc::new(SharedTiming::default()),
             Arc::new(SharedTiming::default()),

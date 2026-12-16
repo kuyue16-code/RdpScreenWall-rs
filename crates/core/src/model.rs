@@ -176,7 +176,7 @@ fn default_sidebar_width() -> u32 {
     292
 }
 fn default_hardware_decode_limit() -> u32 {
-    8
+    10
 }
 fn default_bandwidth_unit() -> String {
     BANDWIDTH_UNIT_MBPS.to_string()
@@ -869,15 +869,15 @@ mod tests {
         assert!(!off.graphics_pipeline);
     }
 
-    /// 硬解上限超出范围时夹回 1..=32；缺项与 null 都回到默认的 8 路。
+    /// 硬解上限超出范围时夹回 1..=32；缺项与 null 都回到默认的 10 路。
     #[test]
-    fn the_hardware_decode_limit_is_clamped_and_defaults_to_eight() {
+    fn the_hardware_decode_limit_is_clamped_and_defaults_to_ten() {
         let missing: AppSettings = serde_json::from_str("{}").expect("空对象");
-        assert_eq!(missing.hardware_decode_limit, 8);
+        assert_eq!(missing.hardware_decode_limit, 10);
 
         let null: AppSettings =
             serde_json::from_str(r#"{"HardwareDecodeLimit":null}"#).expect("显式 null");
-        assert_eq!(null.hardware_decode_limit, 8);
+        assert_eq!(null.hardware_decode_limit, 10);
 
         let mut too_small = AppSettings {
             hardware_decode_limit: 0,

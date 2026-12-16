@@ -22,7 +22,7 @@
 use std::error::Error;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ironrdp_connector::connection_activation::{
@@ -64,6 +64,7 @@ use crate::display;
 use crate::engine::Wake;
 use crate::error::{self, FailureDetail, SessionError};
 use crate::frame::{self, Dirty, FrameBuffer, FrameSink};
+use crate::gfx::GfxStatus;
 use crate::pacing::{Due, Refresh};
 use crate::quality::{PictureProfile, QualityChoice, QualityLevel};
 use crate::stats::{self, LinkSetup, Sampler, SharedTiming, StatsUpdate};
@@ -117,7 +118,7 @@ impl Default for SessionParams {
             compression: true,
             audio: true,
             graphics_pipeline: true,
-            hardware_decode_limit: 8,
+            hardware_decode_limit: 10,
         }
     }
 }
@@ -318,6 +319,14 @@ async fn attempt(
                     color_depth: u8::try_from(connected.profile.color_depth).unwrap_or(u8::MAX),
                     compression: params.compression,
                     graphics_pipeline: params.graphics_pipeline,
+                    graphics_pipeline_active: connected
+                        .gfx
+                        .as_ref()
+                        .is_some_and(GfxStatus::remote_confirmed),
+                    hardware_decode_available: connected
+                        .gfx
+                        .as_ref()
+                        .is_some_and(GfxStatus::local_h264),
                 },
                 input_timing.clone(),
                 hardware_decode,
@@ -336,7 +345,7 @@ async fn attempt(
                 clipboard,
                 sampler,
                 hooks,
-                connected.gfx_reset,
+                connected.gfx,
             )
             .await
         }
@@ -378,8 +387,8 @@ struct Connected {
     probe: Option<stats::TcpProbe>,
     level: QualityLevel,
     profile: PictureProfile,
-    /// 图形输出被重置的信号；没开图形管线时为 `None`。
-    gfx_reset: Option<Arc<AtomicBool>>,
+    /// 图形管线状态：重置信号、远端是否确认、本机硬解是否建起来；没开管线时为 `None`。
+    gfx: Option<GfxStatus>,
 }
 
 /// TCP → TLS →（NLA）→ 连接序列。返回活动阶段需要的结果与升级后的帧通道。
@@ -400,7 +409,7 @@ async fn connect(
     let level = params.quality.resolve(Some(handshake));
     let profile = level.profile(params.color_depth_cap);
     let mut connector = ClientConnector::new(connector_config(params, profile), client_addr);
-    let gfx_reset = attach_static_channels(&mut connector, params, clipboard, hardware_decode);
+    let gfx = attach_static_channels(&mut connector, params, clipboard, hardware_decode);
 
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
 
@@ -441,7 +450,7 @@ async fn connect(
         probe,
         level,
         profile,
-        gfx_reset,
+        gfx,
     })
 }
 
@@ -449,27 +458,27 @@ async fn connect(
 ///
 /// 挂上去的通道会写进连接时发给服务端的通道清单，服务端只会往清单里的通道发数据。
 ///
-/// 返回「服务端重置过图形输出」的信号；没开图形管线时为 `None`。
+/// 返回图形管线的三个状态信号；没开图形管线时为 `None`。
 fn attach_static_channels(
     connector: &mut ClientConnector,
     params: &SessionParams,
     clipboard: Option<&clipboard::SessionClipboard>,
     hardware_decode: Arc<SharedTiming>,
-) -> Option<Arc<AtomicBool>> {
+) -> Option<GfxStatus> {
     let mut drdynvc =
         DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|capabilities| {
             debug!(?capabilities, "服务端支持动态分辨率");
             Ok(Vec::new())
         }));
-    let mut gfx_reset = None;
+    let mut gfx = None;
     if params.graphics_pipeline {
-        let (client, reset) = crate::gfx::client(
+        let (client, status) = crate::gfx::client(
             &params.host_id,
             hardware_decode,
             params.hardware_decode_limit as usize,
         );
         drdynvc = drdynvc.with_dynamic_channel(client);
-        gfx_reset = Some(reset);
+        gfx = Some(status);
     }
     connector.attach_static_channel(drdynvc);
     if let Some(clipboard) = clipboard {
@@ -478,7 +487,7 @@ fn attach_static_channels(
     if params.audio {
         connector.attach_static_channel(crate::audio::AudioChannel::new());
     }
-    gfx_reset
+    gfx
 }
 
 /// 解析地址、建立 TCP 连接，量下握手花了多久，然后关掉 Nagle 算法。
@@ -769,7 +778,7 @@ async fn active_session(
     clipboard: &mut Option<clipboard::SessionClipboard>,
     mut sampler: Sampler,
     hooks: &Hooks,
-    gfx_reset: Option<Arc<AtomicBool>>,
+    gfx: Option<GfxStatus>,
 ) -> SessionStatus {
     let host_id = params.host_id.clone();
     let desktop_size = result.desktop_size;
@@ -940,6 +949,12 @@ async fn active_session(
             }
 
             _ = stats_tick.tick() => {
+                // 「本机要了」「本机硬解建起来」「远端确认」是三件事，每次结算都刷新一遍。
+                sampler.set_gfx_status(
+                    params.graphics_pipeline,
+                    gfx.as_ref().is_some_and(GfxStatus::remote_confirmed),
+                    gfx.as_ref().is_some_and(GfxStatus::local_h264),
+                );
                 sampler.publish(Instant::now());
                 // 写队列积压纳入日志（规格 §8）：积压说明上行线路慢，那是网络问题不是本工程的问题。
                 let backlog = writes.backlog();
@@ -1184,9 +1199,9 @@ async fn active_session(
         // 保留 `invalidate()` 与随后按服务端声明过的能力补要一次整屏重绘（防服务端不主动重画），
         // 但会不会出黑块要等真机确认（设计 §8 / 更新记录的真机待测清单）：上游把真实 damage
         // 抹成整屏后客户端手里没有可恢复的信息，真机复现之前不改 `frame.rs` 的同步语义。
-        if gfx_reset
+        if gfx
             .as_ref()
-            .is_some_and(|reset| reset.swap(false, Ordering::SeqCst))
+            .is_some_and(|status| status.reset.swap(false, Ordering::SeqCst))
         {
             buffer.invalidate();
             if redraw.any() {
