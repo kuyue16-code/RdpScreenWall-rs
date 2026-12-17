@@ -99,6 +99,8 @@ pub struct SessionParams {
     pub graphics_pipeline: bool,
     /// 这一路最多允许占用的硬解名额（来自设置）。
     pub hardware_decode_limit: u32,
+    /// 图形管线要服务端用哪种 H.264 编码（决定解码器交 YUV 平面还是 RGBA，也决定读回量）。
+    pub graphics_codec: crate::gfx::GraphicsCodec,
 }
 
 impl Default for SessionParams {
@@ -119,6 +121,7 @@ impl Default for SessionParams {
             audio: true,
             graphics_pipeline: true,
             hardware_decode_limit: 10,
+            graphics_codec: crate::gfx::GraphicsCodec::default(),
         }
     }
 }
@@ -477,6 +480,7 @@ fn attach_static_channels(
             &params.host_id,
             hardware_decode,
             params.hardware_decode_limit as usize,
+            params.graphics_codec,
         );
         drdynvc = drdynvc.with_dynamic_channel(client);
         gfx = Some(status);

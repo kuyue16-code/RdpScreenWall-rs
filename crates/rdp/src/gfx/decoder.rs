@@ -80,6 +80,11 @@ pub(crate) trait Backend {
     fn discard(&mut self);
     /// 码流结束了：丢掉内部状态，准备接下一条以关键帧开头的新码流。
     fn reset(&mut self);
+    /// 上一次 `decode` / `drain` 里花在「读回」上的时间（显卡表面 → 内存 → 拆平面），
+    /// 取走即清零。硬解指标要把这部分单独记：它通常比显卡解码本身贵一个数量级。
+    fn take_readback(&mut self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// 结果带着投递时的代号一起回来：接收端据此认出已经作废的那几代。
@@ -295,7 +300,10 @@ fn run(
             } => {
                 let started = Instant::now();
                 let outcome = backend.decode(&data);
-                timing.record(started.elapsed());
+                let elapsed = started.elapsed();
+                let readback = backend.take_readback();
+                timing.record(elapsed.saturating_sub(readback));
+                timing.record_readback(readback);
                 queue.push_back(Slot {
                     generation: submitted,
                     result: None,
@@ -314,7 +322,10 @@ fn run(
             Cmd::Flush => {
                 let started = Instant::now();
                 let drained = backend.drain();
-                timing.record(started.elapsed());
+                let elapsed = started.elapsed();
+                let readback = backend.take_readback();
+                timing.record(elapsed.saturating_sub(readback));
+                timing.record_readback(readback);
                 for outcome in drained {
                     if !has_empty_slot(&queue) {
                         break;

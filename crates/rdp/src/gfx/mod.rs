@@ -23,6 +23,20 @@ use crate::stats::SharedTiming;
 use self::decoder::{Backend, BackendFactory};
 use self::mf::{Codec, OutputMode};
 
+/// 图形管线要服务端用哪种 H.264 编码——也就是解码器交什么形式。
+///
+/// 直接决定读回量：AVC444 每个画面是**两个** 4:2:0 视图（主 + 色度），AVC420 只有一个。
+/// 读回（显卡表面 → 内存）是硬解里最贵的一步，1080p 一帧实测 7–10ms，AVC420 能省一半。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphicsCodec {
+    /// AVC444：两路 H.264 合成 4:4:4。**Windows 的 RDP 服务端只在客户端宣告它时才启用
+    /// H.264 硬件编码**，所以这是默认档。
+    #[default]
+    Avc444,
+    /// AVC420：单路 H.264、4:2:0。读回量减半，但 Windows 10 服务端多半仍会退回 ClearCodec。
+    Avc420,
+}
+
 /// 本机硬解是否真的建起来、服务端是否确认了图形管线能力集、图形输出是否被重置。
 ///
 /// 三个信号都由 `Arc<AtomicBool>` 跨线程带回会话线程，再随指标送到界面：
@@ -62,25 +76,30 @@ impl GfxStatus {
 fn backend_factory(
     local_h264: Arc<AtomicBool>,
     local_reason: Arc<Mutex<Option<String>>>,
+    yuv_output: bool,
 ) -> BackendFactory {
-    // 交 YUV 4:2:0 平面：管线据此宣告 AVC444，Windows 服务端才会启用 H.264 硬件编码。
-    Arc::new(
-        move || match mf::MfBackend::new_for(Codec::H264, OutputMode::Yuv) {
-            Ok(backend) => {
-                local_h264.store(true, Ordering::SeqCst);
-                Ok(Box::new(backend) as Box<dyn Backend>)
+    // 交 YUV 4:2:0 平面：管线据此宣告 AVC444，Windows 服务端才会启用 H.264 硬件编码；
+    // 交 RGBA 则只宣告 AVC420（读回量减半，见 `GraphicsCodec`）。
+    let output = if yuv_output {
+        OutputMode::Yuv
+    } else {
+        OutputMode::Rgba
+    };
+    Arc::new(move || match mf::MfBackend::new_for(Codec::H264, output) {
+        Ok(backend) => {
+            local_h264.store(true, Ordering::SeqCst);
+            Ok(Box::new(backend) as Box<dyn Backend>)
+        }
+        Err(reason) => {
+            let mut slot = local_reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(reason.clone());
             }
-            Err(reason) => {
-                let mut slot = local_reason
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if slot.is_none() {
-                    *slot = Some(reason.clone());
-                }
-                Err(reason)
-            }
-        },
-    )
+            Err(reason)
+        }
+    })
 }
 
 /// 这一路会话的图形管线客户端，以及三个供界面显示的信号。
@@ -91,20 +110,26 @@ pub(crate) fn client(
     host_id: &str,
     timing: Arc<SharedTiming>,
     limit: usize,
+    codec: GraphicsCodec,
 ) -> (GraphicsPipelineClient, GfxStatus) {
     let budget = budget::global();
     let (handler, reset, remote_confirmed) = handler::GfxHandler::with_reset(host_id);
     let local_h264 = Arc::new(AtomicBool::new(false));
     let local_reason = Arc::new(Mutex::new(None));
     let decode_ready = Arc::new(tokio::sync::Notify::new());
-    let factory_backend = backend_factory(Arc::clone(&local_h264), Arc::clone(&local_reason));
+    let yuv_output = codec == GraphicsCodec::Avc444;
+    let factory_backend = backend_factory(
+        Arc::clone(&local_h264),
+        Arc::clone(&local_reason),
+        yuv_output,
+    );
     let shared = decoder::spawn_with_wake(
         Arc::clone(&factory_backend),
         Arc::clone(&timing),
         &budget,
         limit,
         Arc::clone(&decode_ready),
-        true,
+        yuv_output,
     );
     let factory_wake = Arc::clone(&decode_ready);
     let factory: DecoderFactory = Box::new(move || {
@@ -114,7 +139,7 @@ pub(crate) fn client(
             &budget,
             limit,
             Arc::clone(&factory_wake),
-            true,
+            yuv_output,
         )))
     });
     (

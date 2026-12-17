@@ -9,7 +9,7 @@
 
 use eframe::egui;
 use rdp_wall_core::model::{
-    BANDWIDTH_UNIT_MB_PER_SEC, BANDWIDTH_UNIT_MBPS, PictureQuality, RefreshRate,
+    BANDWIDTH_UNIT_MB_PER_SEC, BANDWIDTH_UNIT_MBPS, GraphicsCodec, PictureQuality, RefreshRate,
 };
 
 use crate::app::App;
@@ -480,6 +480,31 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             "让远端用显卡把画面编成 H.264、本机用显卡解码，延迟更低、占用更少。",
                             "远端没有显卡或本机没有能走显卡的 H.264 解码器时这一路不宣告 AVC，服务端退回 ClearCodec / progressive（由本机软件解码）；改动后重连才生效。",
                             "本机硬解是否建起来、远端有没有确认能力集，连上后悬停格子可见。"
+                        )));
+                        ui.add_space(10.0);
+                        // 编码选择：AVC444 交 YUV 平面（服务端硬件编码的前提），AVC420 读回省一半。
+                        ui.label(egui::RichText::new("图形管线编码").size(LABEL_SIZE));
+                        ui.add_space(2.0);
+                        let codec_now = app.data.settings.graphics_codec;
+                        let codec_picked = egui::ComboBox::from_id_salt("graphics-codec")
+                            .selected_text(codec_now.label())
+                            .show_ui(ui, |ui| {
+                                for choice in GraphicsCodec::ALL {
+                                    ui.selectable_value(
+                                        &mut app.data.settings.graphics_codec,
+                                        choice,
+                                        choice.label(),
+                                    );
+                                }
+                            });
+                        if codec_picked.response.changed() {
+                            changed = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(caption(concat!(
+                            "AVC444：两路 H.264 合成 4:4:4，Windows 远端只在这一档才启用显卡编码；",
+                            "AVC420：单路 4:2:0，本机读回量减半（1080p 一帧的读回实测 7–10ms，是硬解里最贵的一步），",
+                            "但 Windows 10 远端多半仍会退回 ClearCodec。改动后重连才生效。"
                         )));
                         ui.add_space(10.0);
                         ui.separator();

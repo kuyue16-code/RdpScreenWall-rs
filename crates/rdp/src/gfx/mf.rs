@@ -301,6 +301,7 @@ fn open(
         needs_discontinuity: false,
         frame_size: None,
         timestamp: 0,
+        last_readback: std::time::Duration::ZERO,
         codec,
         output,
         _manager: manager.clone(),
@@ -391,6 +392,8 @@ pub(crate) struct MfBackend {
     /// 关键帧的序列参数集给出的画面尺寸。
     frame_size: Option<(usize, usize)>,
     timestamp: i64,
+    /// 上一次 `pull` 里花在「锁表面 + 拆平面」上的时间；`take_readback` 取走即清零。
+    last_readback: std::time::Duration,
     /// 这一路吃哪种码流。
     codec: Codec,
     /// 交出去的是 RGBA 还是 YUV 平面。
@@ -707,7 +710,12 @@ impl MfBackend {
 
     fn pull(&mut self) -> Result<Decoded, String> {
         match self.pull_sample()? {
-            Some(sample) => Ok(Decoded::Frame(self.read_nv12(&sample)?)),
+            Some(sample) => {
+                let started = std::time::Instant::now();
+                let frame = self.read_nv12(&sample)?;
+                self.last_readback = started.elapsed();
+                Ok(Decoded::Frame(frame))
+            }
             None => Ok(Decoded::Withheld),
         }
     }
@@ -884,6 +892,10 @@ fn has_content(frame: &RawFrame) -> bool {
 }
 
 impl Backend for MfBackend {
+    fn take_readback(&mut self) -> std::time::Duration {
+        std::mem::take(&mut self.last_readback)
+    }
+
     fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
         let annex_b = if convert::looks_like_annex_b(data) {
             data.to_vec()

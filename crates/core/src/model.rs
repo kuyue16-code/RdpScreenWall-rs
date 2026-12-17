@@ -120,6 +120,47 @@ impl RenderBackend {
     }
 }
 
+/// 图形管线（MS-RDPEGFX）要服务端用哪种 H.264 编码——也就是客户端解码器交什么形式。
+///
+/// 这直接决定读回量：AVC444 每个画面是**两个** 4:2:0 视图（主 + 色度），AVC420 只有一个。
+/// 读回（显卡表面 → 内存）是硬解里最贵的一步，1080p 一帧实测 7–10ms，AVC420 能省一半。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub enum GraphicsCodec {
+    /// AVC444：两路 H.264 合成 4:4:4。**Windows 的 RDP 服务端只在客户端宣告它时才启用
+    /// H.264 硬件编码**，所以这是默认档。
+    #[default]
+    Avc444,
+    /// AVC420：单路 H.264、4:2:0。读回量减半，但 Windows 10 服务端多半仍会退回
+    /// ClearCodec（不给 H.264），只有别的服务端（Windows Server、xrdp 等）才吃这一档。
+    Avc420,
+}
+
+impl<'de> Deserialize<'de> for GraphicsCodec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Option::<String>::deserialize(deserializer)? {
+            None => Self::default(),
+            Some(text) => match text.as_str() {
+                "Avc444" => Self::Avc444,
+                "Avc420" => Self::Avc420,
+                _ => Self::default(),
+            },
+        })
+    }
+}
+
+impl GraphicsCodec {
+    /// 设置窗口里的全部选项，按推荐程度排列。
+    pub const ALL: [Self; 2] = [Self::Avc444, Self::Avc420];
+
+    /// 选项在设置窗口里显示的名字。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Avc444 => "AVC444（硬件编码，画质最好）",
+            Self::Avc420 => "AVC420（读回省一半）",
+        }
+    }
+}
+
 /// 画面刷新率的上限。
 ///
 /// 这是上限而不是目标：远端画面只在有变化时才更新，上限高于服务端实际出帧率时不会让画面更快。
@@ -480,6 +521,10 @@ pub struct AppSettings {
         deserialize_with = "de_null_hardware_decode_limit"
     )]
     pub hardware_decode_limit: u32,
+    /// 图形管线要服务端用哪种 H.264 编码（决定解码器交 YUV 平面还是 RGBA，也决定读回量）。
+    /// 改动后重连才生效。
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub graphics_codec: GraphicsCodec,
 }
 
 impl Default for AppSettings {
@@ -506,6 +551,7 @@ impl Default for AppSettings {
             audio_playback: true,
             graphics_pipeline: true,
             hardware_decode_limit: default_hardware_decode_limit(),
+            graphics_codec: GraphicsCodec::default(),
         }
     }
 }
@@ -687,6 +733,7 @@ mod tests {
             "BitmapCache",
             "Columns",
             "FixedFrameRate",
+            "GraphicsCodec",
             "GraphicsPipeline",
             "HardwareAcceleration",
             "HardwareDecodeLimit",
@@ -915,6 +962,26 @@ mod tests {
         let off: AppSettings =
             serde_json::from_str(r#"{"GraphicsPipeline":false}"#).expect("显式关闭");
         assert!(!off.graphics_pipeline);
+    }
+
+    /// 图形管线编码默认 AVC444（Windows 远端只在这一档才启用显卡编码）；
+    /// 缺项、null 与认不出的写法都回到默认。
+    #[test]
+    fn the_graphics_codec_defaults_to_avc444() {
+        let missing: AppSettings = serde_json::from_str("{}").expect("空对象");
+        assert_eq!(missing.graphics_codec, GraphicsCodec::Avc444);
+
+        let null: AppSettings =
+            serde_json::from_str(r#"{"GraphicsCodec":null}"#).expect("显式 null");
+        assert_eq!(null.graphics_codec, GraphicsCodec::Avc444);
+
+        let unknown: AppSettings =
+            serde_json::from_str(r#"{"GraphicsCodec":"Hevc"}"#).expect("认不出的写法");
+        assert_eq!(unknown.graphics_codec, GraphicsCodec::Avc444);
+
+        let avc420: AppSettings =
+            serde_json::from_str(r#"{"GraphicsCodec":"Avc420"}"#).expect("显式 AVC420");
+        assert_eq!(avc420.graphics_codec, GraphicsCodec::Avc420);
     }
 
     /// 硬解上限超出范围时夹回 1..=32；缺项与 null 都回到默认的 10 路。

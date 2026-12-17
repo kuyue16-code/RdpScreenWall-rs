@@ -70,6 +70,8 @@ impl TimingWindow {
 #[derive(Debug, Default)]
 pub struct SharedTiming {
     window: Mutex<TimingWindow>,
+    /// 读回（显卡表面 → 内存 → 拆平面）的耗时，与解码分开记。
+    readback: Mutex<TimingWindow>,
 }
 
 impl SharedTiming {
@@ -79,6 +81,21 @@ impl SharedTiming {
 
     pub fn take(&self) -> Timing {
         self.lock().take()
+    }
+
+    /// 记一次读回耗时（解码线程里量到的「锁表面 + 拆平面」）。
+    pub fn record_readback(&self, elapsed: Duration) {
+        self.readback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(elapsed);
+    }
+
+    pub fn take_readback(&self) -> Timing {
+        self.readback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     fn lock(&self) -> MutexGuard<'_, TimingWindow> {
@@ -98,6 +115,10 @@ pub struct StageTimings {
     pub input: Timing,
     /// 解码线程实测的每帧硬解耗时（没有硬解、或这一秒没有解码时两个数都是 0）。
     pub hardware_decode: Timing,
+    /// 解码线程实测的每帧读回耗时（显卡表面 → 内存 → 拆平面）。
+    ///
+    /// 硬解里最贵的一步：1080p 一帧实测 7–10ms，真正的显卡解码只有 0.4ms 左右。
+    pub hardware_readback: Timing,
 }
 
 /// 一段采样窗口末了上，这一路会话的指标。
@@ -281,6 +302,7 @@ impl Sampler {
                 publish: self.publish.take(),
                 input: self.input.take(),
                 hardware_decode: self.hardware_decode.take(),
+                hardware_readback: self.hardware_decode.take_readback(),
             },
         };
         self.last = info.map(|info| WireTotals {

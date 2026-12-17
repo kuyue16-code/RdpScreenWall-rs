@@ -16,7 +16,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use rdp_wall_core::model::{AppSettings, PictureQuality, RdpProfile, RefreshRate};
+use rdp_wall_core::model::{
+    AppSettings, GraphicsCodec as GraphicsCodecSetting, PictureQuality, RdpProfile, RefreshRate,
+};
+use rdp_wall_rdp::GraphicsCodec;
 use rdp_wall_rdp::StatusReceiver;
 use rdp_wall_rdp::command::SessionCommand;
 use rdp_wall_rdp::engine::{Engine, FrameReceiver, StatsReceiver};
@@ -180,7 +183,7 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
         stats.timings.hardware_decode,
     );
     format!(
-        "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{}\n{}\n{}\n解码 {} · 硬解 {} · 发布 {} · 输入 {} · 上屏 {}",
+        "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{}\n{}\n{}\n解码 {} · 硬解 {} · 读回 {} · 发布 {} · 输入 {} · 上屏 {}",
         format_bitrate(stats.rx_bps, unit),
         format_bitrate(stats.tx_bps, unit),
         stats.setup.quality,
@@ -194,6 +197,7 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
         local,
         format_stage_timing(stats.timings.decode),
         hard,
+        format_stage_timing(stats.timings.hardware_readback),
         format_stage_timing(stats.timings.publish),
         format_stage_timing(stats.timings.input),
         format_upload_timing(upload),
@@ -243,6 +247,15 @@ pub fn refresh_of(rate: RefreshRate, fixed: bool) -> Refresh {
     match rate.hertz() {
         Some(hertz) => Refresh::capped(hertz, fixed),
         None => Refresh::Auto,
+    }
+}
+
+/// 设置里的「图形管线编码」→ 连接参数。AVC444 交 YUV 平面（服务端硬件编码的前提），
+/// AVC420 自己换算成 RGBA、读回量减半。
+pub fn graphics_codec_of(setting: GraphicsCodecSetting) -> GraphicsCodec {
+    match setting {
+        GraphicsCodecSetting::Avc444 => GraphicsCodec::Avc444,
+        GraphicsCodecSetting::Avc420 => GraphicsCodec::Avc420,
     }
 }
 
@@ -414,6 +427,7 @@ impl Live {
             audio: settings.audio_playback,
             graphics_pipeline: settings.graphics_pipeline,
             hardware_decode_limit: settings.hardware_decode_limit,
+            graphics_codec: graphics_codec_of(settings.graphics_codec),
         };
         // 帧通道按主机复用，重连后拿到的还是同一条，这里只是确保本端订阅过。
         let receiver = self.engine.frames(&profile.id);
@@ -865,7 +879,7 @@ mod tests {
                 None,
                 BitrateUnit::Megabits
             ),
-            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 本秒无帧 · 发布 -- · 输入 -- · 上屏 --"
+            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 本秒无帧 · 读回 -- · 发布 -- · 输入 -- · 上屏 --"
         );
         assert_eq!(
             metrics_tooltip(
@@ -873,7 +887,7 @@ mod tests {
                 None,
                 BitrateUnit::Megabytes
             ),
-            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 本秒无帧 · 发布 -- · 输入 -- · 上屏 --"
+            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 本秒无帧 · 读回 -- · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 
@@ -893,7 +907,7 @@ mod tests {
         };
         assert_eq!(
             metrics_tooltip(&sample, None, BitrateUnit::Megabits),
-            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭\n图形管线：未启用\n本机硬解：不可用\n解码 -- · 硬解 不可用 · 发布 -- · 输入 -- · 上屏 --"
+            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭\n图形管线：未启用\n本机硬解：不可用\n解码 -- · 硬解 不可用 · 读回 -- · 发布 -- · 输入 -- · 上屏 --"
         );
     }
 

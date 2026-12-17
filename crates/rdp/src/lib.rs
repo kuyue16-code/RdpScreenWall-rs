@@ -19,6 +19,7 @@ mod clipboard;
 pub use clipboard::fileclip::publish_files_to_clipboard;
 pub use engine::{Engine, FrameReceiver, StatsReceiver, StatusReceiver, UpdateReceiver};
 pub use frame::{FrameSink, Region, Upload};
+pub use gfx::GraphicsCodec;
 pub use pacing::Refresh;
 pub use quality::{QualityChoice, QualityLevel};
 pub use session::{SessionParams, SessionStatus, StatusUpdate};
