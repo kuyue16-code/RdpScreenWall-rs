@@ -5,6 +5,26 @@
 看得见的东西升次版本号；**修一个小 bug 也升一次号，走补丁位（`0.2.0` → `0.2.1`）**，让「这次到底
 改了什么」在角标上就能看出来。
 
+## 0.20.1 — 2026-12-17
+
+### 修复 / 优化
+
+- **读回改用自己复用的 staging 纹理**（`CopySubresourceRegion` + `Map`），不再每帧走
+  MF 的 `Lock2DSize`。实测 win10-1（RTX 3090 Ti，1280×1024）：读回从 **5.5–10ms 降到约
+  2.5ms**（首帧 4–6ms，之后稳定在 2.5ms 左右）。做法参考 LAVFilters 的 D3D11VA 读回
+  （staging 纹理只在尺寸/格式变化时重建）与 RetroArch 的 `d3d11vd_readback`。
+  源纹理可能是 `Texture2DArray`，所以按子资源拷第 0 层——`CopyResource` 对形状不一致的资源
+  会静默不拷贝，staging 留着一片零、自检就会读出全黑。
+- 拿不到显存纹理时仍退回 `Lock2DSize`，行为不变。
+- 放大视图标题行也加「读回」一格（下行 / 上行 / 解码 / 硬解 / 读回 / 发布 / 输入 / 上屏）。
+
+### 验证
+
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace`（390 项：core 45 / rdp 230 / ui 115）、release 构建全绿。
+- 探针实测：能力集仍是 V10.6（avc420+avc444），解码器自检通过，全部帧走 staging 读回，
+  读回耗时 2.5–6.3ms（首帧偏高，之后稳定）。
+
 ## 0.20.0 — 2026-12-17
 
 ### 新增 / 变更
