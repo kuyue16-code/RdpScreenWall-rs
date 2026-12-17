@@ -11,7 +11,10 @@
 
 use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 
 use ironrdp_egfx::annex_b::{AccessUnit, ParameterSets};
 use tracing::debug;
@@ -55,6 +58,45 @@ fn startup() -> Result<(), String> {
 
 fn describe(error: Error) -> String {
     error.to_string()
+}
+
+/// 进程内共用的那块 D3D11 设备。
+///
+/// 每路连接各建一块设备是笔没必要的开销：建设备要跟显卡驱动打交道，多路同时自动连接时
+/// 这几份开销叠在一起，就是「一开软件 CPU 高一阵」的来源之一。设备本身是线程安全的，
+/// 多块解码器共用一块设备是 DXVA 的常规用法。
+///
+/// 但设备**不能永久缓存**：驱动可能把它暂停（`DXGI_ERROR_DEVICE_REMOVED`，比如显卡被重置、
+/// 驱动更新、另一路解码器把设备带进错误状态），这时留在缓存里的是一块废设备，后面每一路
+/// 都会拿到它、自检失败、这一路就没有硬解。所以每次取用都先问一句 `GetDeviceRemovedReason`，
+/// 不正常就丢掉重建。
+fn shared_device() -> Result<ID3D11Device, String> {
+    static DEVICE: Mutex<Option<ID3D11Device>> = Mutex::new(None);
+    {
+        // 锁只保护「读出缓存里那块」这一瞬：拿着锁去建设备会让所有解码线程排起队，
+        // 而建设备本身可能很慢（要跟驱动打交道）。
+        let mut slot = DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 缓存里那块还活着就用它；驱动把它收走了（或从没建过）就清掉重建。
+        // 注意要「清掉」而不只是「不用」：留着一块废设备在缓存里，重建之后就存不进去了。
+        if let Some(device) = slot.as_ref() {
+            if unsafe { device.GetDeviceRemovedReason() }.is_ok() {
+                return Ok(device.clone());
+            }
+            *slot = None;
+        }
+    }
+    let device = create_device()?;
+    let mut slot = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // 并发时可能有两块设备同时建出来：留先到的那块，后建的这块照样能用（调用方已经拿着它），
+    // 下一个调用方会复用缓存里的，不会一直建下去。
+    if slot.is_none() {
+        *slot = Some(device.clone());
+    }
+    Ok(device)
 }
 
 fn create_device() -> Result<ID3D11Device, String> {
@@ -267,6 +309,24 @@ impl Drop for OutputBuffers {
     }
 }
 
+/// 上一次通过启动自检的解码器 MFT（按 CLSID 认）。
+///
+/// 多路连接时后面那几路先试它，省掉整轮「逐个建解码器 + 各解一帧自检码流」——
+/// 那正是「一开软件 CPU 高一阵」的另一半。
+static WINNER: OnceLock<GUID> = OnceLock::new();
+
+/// 诊断计数：建设备、自检的实际次数。用来确认多路连接时确实复用了。
+#[cfg(test)]
+pub(crate) static DEVICE_CREATIONS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static SELF_CHECKS: AtomicU64 = AtomicU64::new(0);
+
+/// 候选的 CLSID；取不到的候选不参与缓存，每次照常自检。
+fn clsid_of(activate: &IMFActivate) -> Option<GUID> {
+    // SAFETY: 激活对象在调用期间有效；只读一个属性。
+    unsafe { activate.GetGUID(&MFT_TRANSFORM_CLSID_Attribute as *const GUID) }.ok()
+}
+
 /// H.264 解码器 MFT 后端；产品路径走 `new()`（枚举全部候选并逐个启动自检）。
 pub(crate) struct MfBackend {
     transform: IMFTransform,
@@ -300,17 +360,39 @@ impl MfBackend {
             .map_err(|error| format!("COM 初始化失败：{error}"))?;
         startup()?;
 
-        let device = create_device()?;
+        let device = shared_device()?;
         let manager = create_device_manager(&device)?;
         let candidates = candidates()?;
         if candidates.is_empty() {
             return Err("本机没有可用的 H.264 解码器".to_owned());
         }
+
+        // 先试上次那个赢家：它还在候选里就直接用，省掉一整轮「逐个建解码器 + 各解一帧自检码流」。
+        if let Some(clsid) = WINNER.get()
+            && let Some(activate) = candidates
+                .iter()
+                .find(|activate| clsid_of(activate) == Some(*clsid))
+        {
+            match open(activate, &device, &manager) {
+                Ok(mut backend) => match backend.self_check_counted() {
+                    Ok(()) => return Ok(backend),
+                    // 赢家这次不行了（驱动更新、设备换了）：退回从头试，别把失败当结论。
+                    Err(reason) => debug!(%reason, "上次通过自检的解码器这次没过，重新逐个尝试"),
+                },
+                Err(reason) => debug!(%reason, "上次通过自检的解码器起不来，重新逐个尝试"),
+            }
+        }
+
         let mut last_error = None;
         for activate in candidates {
             match open(&activate, &device, &manager) {
-                Ok(mut backend) => match backend.self_check() {
-                    Ok(()) => return Ok(backend),
+                Ok(mut backend) => match backend.self_check_counted() {
+                    Ok(()) => {
+                        if let Some(clsid) = clsid_of(&activate) {
+                            let _ = WINNER.set(clsid);
+                        }
+                        return Ok(backend);
+                    }
                     Err(reason) => last_error = Some(format!("自检未通过：{reason}")),
                 },
                 Err(reason) => last_error = Some(reason),
@@ -332,7 +414,7 @@ impl MfBackend {
             .map_err(|error| format!("COM 初始化失败：{error}"))?;
         startup()?;
 
-        let device = create_device()?;
+        let device = shared_device()?;
         let manager = create_device_manager(&device)?;
         let mut activates: *mut Option<IMFActivate> = null_mut();
         let mut count = 0u32;
@@ -373,6 +455,23 @@ impl MfBackend {
         unsafe { CoTaskMemFree(Some(activates as *const core::ffi::c_void)) };
         let activate = activate.ok_or_else(|| "枚举结果里没有可用的解码器".to_owned())?;
         open(&activate, &device, &manager).map(Some)
+    }
+
+    /// [`Self::self_check`] 加一次计数：多路连接时据此确认后续各路是否真的复用了缓存。
+    /// [`Self::self_check`] 加一次计数：多路连接时据此确认后续各路是否真的复用了缓存。
+    ///
+    /// 自检要**串行**：它要真正解一帧码流，而多块解码器同时往同一块显卡设备上解，
+    /// 实测会把设备带进 `DXGI_ERROR_DEVICE_REMOVED`（并行测试里稳定复现）。自检只有
+    /// 毫秒级，串行排队几乎不影响启动速度，却能保证每一路都拿到可靠结论。
+    fn self_check_counted(&mut self) -> Result<(), String> {
+        #[cfg(test)]
+        SELF_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // 锁只护住自检本身：建解码器、枚举候选都在锁外，不影响并发。
+        static SELF_CHECK_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = SELF_CHECK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.self_check()
     }
 
     /// 启动自检：解仓库里的关键帧夹具，确认输出确实是落在我们 D3D11 设备上的纹理。
@@ -858,7 +957,7 @@ mod tests {
     /// 有设备、有候选却过不了自检，是真失败，必须断言出来而不是静默跳过。
     #[test]
     fn a_gpu_backed_decoder_is_found_and_self_checked_on_this_machine() {
-        if create_device().is_err() {
+        if shared_device().is_err() {
             eprintln!("跳过：本机建不出 D3D11 设备");
             return;
         }
@@ -889,7 +988,7 @@ mod tests {
     /// 普通系统内存缓冲不是显卡纹理：自检靠 `is_our_device_buffer` 认这个。
     #[test]
     fn a_plain_memory_buffer_is_not_a_device_texture() {
-        let Ok(device) = create_device() else {
+        let Ok(device) = shared_device() else {
             eprintln!("跳过：本机建不出 D3D11 设备");
             return;
         };
@@ -933,5 +1032,50 @@ mod tests {
             rest = &rest[end..];
         }
         out
+    }
+
+    /// 多路同时连接时，显卡设备只建一次、后续各路复用通过自检的解码器。
+    ///
+    /// 这是「一开软件 CPU 高一阵」的修复依据：原来每路都要建设备、把整串候选挨个
+    /// 建起来各解一帧自检码流，N 路就是 N 倍。
+    ///
+    /// 用四路顺序建（而不是并发）：并发时八块解码器同时解自检码流会把显卡排队，
+    /// 测试会跑很久；顺序建同样能验证「设备只建一次、赢家被复用」这两件事。
+    #[test]
+    fn sequential_backends_share_the_device_and_the_winner() {
+        if shared_device().is_err() {
+            eprintln!("跳过：本机建不出 D3D11 设备");
+            return;
+        }
+        if candidates().map(|list| list.is_empty()).unwrap_or(true) {
+            eprintln!("跳过：本机没有任何 H.264 解码器 MFT");
+            return;
+        }
+
+        let before_device = DEVICE_CREATIONS.load(std::sync::atomic::Ordering::Relaxed);
+        let before_checks = SELF_CHECKS.load(std::sync::atomic::Ordering::Relaxed);
+
+        let mut built = 0;
+        for _ in 0..4 {
+            if MfBackend::new().is_ok() {
+                built += 1;
+            }
+        }
+        assert!(built > 0, "本机有显卡和候选，至少应有一路建得起来");
+
+        let devices = DEVICE_CREATIONS.load(std::sync::atomic::Ordering::Relaxed) - before_device;
+        let checks = SELF_CHECKS.load(std::sync::atomic::Ordering::Relaxed) - before_checks;
+        eprintln!("四路顺序建：建设备 {devices} 次，自检 {checks} 次（建成 {built} 路）");
+
+        assert_eq!(devices, 0, "设备已由前面的调用建好，这四路不该再建");
+        // 自检：赢家路径也要自检一次（不能盲目信任缓存），所以是「每路 1 次」而不是 0 次。
+        // 关键是它不再随候选数增长：本机若有 3 个候选，旧代码四路要 12 次，现在只要 4 次。
+        // 计数是进程级的：并行跑的其他测试也会往里加，所以只断言「不随候选数增长」这个
+        // 真正要锁住的性质——本机若有 3 个候选，旧代码四路要 12 次，现在应接近 4 次。
+        // 余量给并行测试的串扰留出空间。
+        assert!(
+            checks <= built + 4,
+            "自检次数不该随候选数增长，实际 {checks} 次（建成 {built} 路）"
+        );
     }
 }

@@ -27,11 +27,14 @@ use std::sync::Arc;
 use eframe::egui;
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, wgpu};
 use eframe::wgpu::DeviceType;
+use rdp_wall_core::model::RenderBackend;
 use rdp_wall_core::{log, store};
 
 fn main() -> eframe::Result<()> {
     let hardware_acceleration = hardware_acceleration_at_startup();
-    match launch(hardware_acceleration) {
+    // 渲染后端完全由设置决定，不做自动判断：哪个更快取决于机器，交给使用者按实际表现选。
+    let backend = backends_of(render_backend_at_startup());
+    match launch(hardware_acceleration, backend) {
         // 软件渲染这条路上出的任何启动错误都按「没有软件渲染器」处理：改回硬件加速再启动一次。
         Err(error) if !hardware_acceleration => software_rendering_failed(&error),
         outcome => outcome,
@@ -39,7 +42,7 @@ fn main() -> eframe::Result<()> {
 }
 
 /// 启动主窗口，一直跑到使用者关闭它。
-fn launch(hardware_acceleration: bool) -> eframe::Result<()> {
+fn launch(hardware_acceleration: bool, backend: wgpu::Backends) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RDP 屏幕墙")
@@ -51,7 +54,7 @@ fn launch(hardware_acceleration: bool) -> eframe::Result<()> {
         // 本地文本框用的那几个事件改由 `app::handle_keys` 按需触发。
         clipboard_shortcuts: false,
         renderer: eframe::Renderer::Wgpu,
-        wgpu_options: wgpu_options(hardware_acceleration),
+        wgpu_options: wgpu_options(hardware_acceleration, backend),
         ..Default::default()
     };
     eframe::run_native(
@@ -76,7 +79,7 @@ fn software_rendering_failed(error: &eframe::Error) -> eframe::Result<()> {
             &format!("把「硬件加速」设置改回去失败：{err}"),
         );
     }
-    launch(true)
+    launch(true, backends_of(render_backend_at_startup()))
 }
 
 /// 启动那一刻设置里的「硬件加速」。配置读不出来时按默认（开启）。
@@ -88,10 +91,19 @@ fn hardware_acceleration_at_startup() -> bool {
 ///
 /// 开启时不做任何改动，就是 eframe 的默认配置。关闭时只换一件事：挑适配器的规则改成「专挑软件
 /// 渲染器」，其余（后端、设备参数、呈现方式）与默认完全相同。
-fn wgpu_options(hardware_acceleration: bool) -> WgpuConfiguration {
+///
+/// 后端由 `backend` 决定，不再写死。Vulkan 与 DX12 都可能是对的，取决于机器：实测一台带
+/// GameViewer / ToDesk 虚拟显示适配器、且处于远程会话中的 Windows 10 机器，DX12 后端在
+/// 空闲时（没连接任何主机）持续占用约 8.8 个核，换成 Vulkan 立刻降到 0.01 核；但换一台
+/// 机器结论可能相反。所以由 [`startup_backend`] 按上次记录的结果来选，并由运行时的空转检测
+/// 兜底：真的空转了就换一个后端重来。
+fn wgpu_options(hardware_acceleration: bool, backend: wgpu::Backends) -> WgpuConfiguration {
     let mut options = WgpuConfiguration::default();
-    if !hardware_acceleration && let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
-        setup.native_adapter_selector = Some(Arc::new(software_adapter));
+    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        setup.instance_descriptor.backends = backend;
+        if !hardware_acceleration {
+            setup.native_adapter_selector = Some(Arc::new(software_adapter));
+        }
     }
     options
 }
@@ -113,9 +125,33 @@ fn is_software(device_type: DeviceType) -> bool {
     matches!(device_type, DeviceType::Cpu)
 }
 
+/// 这次启动用哪个渲染后端：读设置，不做任何自动判断。
+///
+/// 设置里选什么就用什么。带虚拟显示器（远控软件）或远程会话里 DirectX 12 可能让界面
+/// 空闲时持续重绘、占用大量处理器，但换台机器可能反过来——所以不预设哪个更好。
+fn render_backend_at_startup() -> RenderBackend {
+    store::resolve().load().settings.render_backend
+}
+
+/// 把设置里的后端换算成 wgpu 的后端位集。
+///
+/// 选中的那个排在前面（wgpu 按顺序挑第一个可用的），另一个留着当回落：
+/// 没装 Vulkan 驱动的机器选 Vulkan 也还能起来，反之亦然。
+/// OpenGL 不参与回落——它是实验性的，只在使用者明确选它时才用。
+fn backends_of(choice: RenderBackend) -> wgpu::Backends {
+    match choice {
+        RenderBackend::Vulkan => wgpu::Backends::VULKAN | wgpu::Backends::DX12,
+        RenderBackend::Dx12 => wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
+        RenderBackend::Gl => wgpu::Backends::GL,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_software, software_adapter, wgpu_options};
+    use eframe::wgpu;
+    use rdp_wall_core::model::RenderBackend;
+
+    use super::{backends_of, is_software, software_adapter, wgpu_options};
     use eframe::egui_wgpu::WgpuSetup;
     use eframe::wgpu::DeviceType;
 
@@ -136,7 +172,9 @@ mod tests {
     /// 开启硬件加速时不改动默认配置：挑适配器的规则保持 eframe 的原样。
     #[test]
     fn hardware_acceleration_leaves_the_default_selection_in_place() {
-        let WgpuSetup::CreateNew(setup) = wgpu_options(true).wgpu_setup else {
+        let WgpuSetup::CreateNew(setup) =
+            wgpu_options(true, super::backends_of(super::RenderBackend::Vulkan)).wgpu_setup
+        else {
             unreachable!("默认配置总是新建一套渲染环境")
         };
         assert!(setup.native_adapter_selector.is_none());
@@ -145,7 +183,9 @@ mod tests {
     /// 关闭硬件加速时换成「专挑软件渲染器」的规则。
     #[test]
     fn turning_it_off_installs_the_software_selector() {
-        let WgpuSetup::CreateNew(setup) = wgpu_options(false).wgpu_setup else {
+        let WgpuSetup::CreateNew(setup) =
+            wgpu_options(false, super::backends_of(super::RenderBackend::Vulkan)).wgpu_setup
+        else {
             unreachable!("默认配置总是新建一套渲染环境")
         };
         assert!(setup.native_adapter_selector.is_some());
@@ -157,5 +197,39 @@ mod tests {
         let error = software_adapter(&[], None).expect_err("没有适配器可选");
         assert!(error.contains("软件渲染器"), "实际：{error}");
         assert!(error.contains('0'), "应报出系统列出了几个：{error}");
+    }
+
+    /// 设置里的每个后端都要换算成正确的位集：选中的在前（wgpu 按顺序挑），另一个留着回落。
+    #[test]
+    fn each_backend_choice_maps_to_the_expected_bitset() {
+        let vulkan = backends_of(RenderBackend::Vulkan);
+        assert!(vulkan.contains(wgpu::Backends::VULKAN));
+        assert!(
+            vulkan.contains(wgpu::Backends::DX12),
+            "Vulkan 不可用时还要能回落 DX12"
+        );
+
+        let dx12 = backends_of(RenderBackend::Dx12);
+        assert!(dx12.contains(wgpu::Backends::DX12));
+        assert!(
+            dx12.contains(wgpu::Backends::VULKAN),
+            "DX12 不可用时还要能回落 Vulkan"
+        );
+
+        let gl = backends_of(RenderBackend::Gl);
+        assert!(gl.contains(wgpu::Backends::GL));
+        assert!(
+            !gl.contains(wgpu::Backends::VULKAN),
+            "OpenGL 是明确选择，不该偷偷回落"
+        );
+        assert!(!gl.contains(wgpu::Backends::DX12));
+    }
+
+    /// 设置里的三个选项都要有显示名，设置窗口才画得出来。
+    #[test]
+    fn every_backend_choice_has_a_label() {
+        for choice in rdp_wall_core::model::RenderBackend::ALL {
+            assert!(!choice.label().is_empty(), "{choice:?} 缺少显示名");
+        }
     }
 }

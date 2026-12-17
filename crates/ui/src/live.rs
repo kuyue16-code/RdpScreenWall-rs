@@ -12,7 +12,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rdp_wall_core::model::{AppSettings, PictureQuality, RdpProfile, RefreshRate};
@@ -30,6 +31,40 @@ use crate::layout::MetricsLevel;
 
 /// 指标一秒一跳，界面要按同样的节奏醒过来一次。
 const STATS_REPAINT_AFTER: Duration = Duration::from_millis(1_100);
+
+/// 外部重绘请求的合并窗口：一个窗口内来的多次请求只触发一次重绘。
+///
+/// 取 16ms（约 60Hz）：比大多数显示器的刷新周期略短，既不会让画面明显变迟，又能把
+/// 多路同屏时每秒几百次的请求压到每秒最多 60 次。
+const REPAINT_MERGE_WINDOW: Duration = Duration::from_millis(16);
+
+/// 上一次外部重绘请求的时刻；用来按 [`REPAINT_MERGE_WINDOW`] 合并请求。
+static LAST_REPAINT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 会话线程「有新画面了」时叫醒界面，但按节拍合并。
+///
+/// 会话线程每帧都会调一次。多路同屏时这是每秒几百次，而 egui 每次重绘都要重走整个界面；
+/// 拖动窗口时系统本身也在连续重绘，叠加起来就是「挪一下窗口 CPU 很高」。
+///
+/// 合并的代价是画面最多晚一个节拍（约 16ms），与「固定帧率」模式一致。
+/// 注意用 `request_repaint`（立刻重绘）而不是 `request_repaint_after`：后者是「最晚多久之后
+/// 重绘」，在界面本来就醒着的时候不会额外触发重绘，起不到合并作用。
+fn request_repaint_throttled(ctx: &egui::Context) {
+    let now = Instant::now();
+    let mut last = LAST_REPAINT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let due = match *last {
+        Some(at) => now.saturating_duration_since(at) >= REPAINT_MERGE_WINDOW,
+        None => true,
+    };
+    if !due {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    ctx.request_repaint();
+}
 
 /// 状态栏里显示这一路会话状态的那句话。
 pub fn status_text(name: &str, status: &SessionStatus) -> String {
@@ -329,8 +364,16 @@ impl Live {
     pub fn new(ctx: &egui::Context) -> Self {
         // 会话线程每发布一帧就请求一次重绘。`request_repaint` 可以从任何线程调用；界面正忙着
         // 绘制时来的请求会并入下一帧，不会堆积。
+        //
+        // 但「每帧都请求」在多路同屏时会变成重绘风暴：N 路 × 每秒帧数 = 每秒几百次请求，
+        // 而 egui 每次重绘都要重新走完整个界面（布局、文字、纹理上传）。拖动窗口时系统本身
+        // 也在连续重绘，两者叠加就是「挪一下窗口 CPU 就很高」。
+        //
+        // 这里按显示刷新率合并：一个节拍内来的多次请求只触发一次重绘。画面最多晚一个节拍
+        // （约 16ms），与「固定帧率」模式的代价一致。
         let ctx = ctx.clone();
-        let engine = Engine::with_wake(Arc::new(move || ctx.request_repaint()));
+        let wake = Arc::new(move || request_repaint_throttled(&ctx));
+        let engine = Engine::with_wake(wake);
         let statuses = engine.subscribe_status();
         let samples = engine.subscribe_stats();
         Self {

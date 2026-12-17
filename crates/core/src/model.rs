@@ -77,6 +77,49 @@ impl PictureQuality {
     }
 }
 
+/// 界面绘制用的渲染后端。
+///
+/// 只列 Windows 桌面上真正能跑的三个（wgpu 另有 Metal 与 BrowserWebGpu，分别只在
+/// macOS 与网页上可用，列出来也选不了）。默认 Vulkan：实测带虚拟显示适配器、处于远程
+/// 会话的机器上，DX12 后端空闲时会持续重绘、占用大量处理器，Vulkan 不会。
+/// 但这不是普适结论——换台机器可能反过来，所以留给使用者按实际表现选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub enum RenderBackend {
+    #[default]
+    Vulkan,
+    Dx12,
+    /// OpenGL（经 ANGLE）。wgpu 对它是二等支持、实验性，留作前两个都不行时的退路。
+    Gl,
+}
+
+impl<'de> Deserialize<'de> for RenderBackend {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Option::<String>::deserialize(deserializer)? {
+            None => Self::default(),
+            Some(text) => match text.as_str() {
+                "Vulkan" => Self::Vulkan,
+                "Dx12" => Self::Dx12,
+                "Gl" => Self::Gl,
+                _ => Self::default(),
+            },
+        })
+    }
+}
+
+impl RenderBackend {
+    /// 设置窗口里的全部选项，按推荐程度排列。
+    pub const ALL: [Self; 3] = [Self::Vulkan, Self::Dx12, Self::Gl];
+
+    /// 选项在设置窗口里显示的名字。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vulkan => "Vulkan",
+            Self::Dx12 => "DirectX 12",
+            Self::Gl => "OpenGL（实验性）",
+        }
+    }
+}
+
 /// 画面刷新率的上限。
 ///
 /// 这是上限而不是目标：远端画面只在有变化时才更新，上限高于服务端实际出帧率时不会让画面更快。
@@ -420,6 +463,9 @@ pub struct AppSettings {
     /// 是否开启硬件加速（界面绘制交给显卡）。关闭后改用软件渲染，重启程序后生效。
     #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub hardware_acceleration: bool,
+    /// 界面绘制用的渲染后端。改动后重启程序才生效。
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub render_backend: RenderBackend,
     /// 是否把远程主机的声音搬到本机播放（MS-RDPEA，rdpsnd 通道）。改动后重连才生效。
     #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub audio_playback: bool,
@@ -456,6 +502,7 @@ impl Default for AppSettings {
             refresh_rate: RefreshRate::default(),
             fixed_frame_rate: false,
             hardware_acceleration: true,
+            render_backend: RenderBackend::Vulkan,
             audio_playback: true,
             graphics_pipeline: true,
             hardware_decode_limit: default_hardware_decode_limit(),
@@ -646,6 +693,7 @@ mod tests {
             "LowBandwidthMode",
             "PictureQuality",
             "RefreshRate",
+            "RenderBackend",
             "SidebarHidden",
             "SidebarWidth",
             "WindowHeight",

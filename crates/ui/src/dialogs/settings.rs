@@ -439,6 +439,31 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             ui.label(caption(format!("本次运行：{rendering}")));
                         }
                         ui.add_space(10.0);
+                        // 渲染后端：不再自动判断，由使用者按实际表现选。
+                        ui.label(egui::RichText::new("渲染后端").size(LABEL_SIZE));
+                        ui.add_space(2.0);
+                        let current = app.data.settings.render_backend;
+                        let selected = egui::ComboBox::from_id_salt("render-backend")
+                            .selected_text(current.label())
+                            .show_ui(ui, |ui| {
+                                for choice in rdp_wall_core::model::RenderBackend::ALL {
+                                    ui.selectable_value(
+                                        &mut app.data.settings.render_backend,
+                                        choice,
+                                        choice.label(),
+                                    );
+                                }
+                            });
+                        if selected.response.changed() {
+                            changed = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(caption(concat!(
+                            "界面绘制走哪套显卡接口。带虚拟显示器（远控软件）或远程会话里，",
+                            "DirectX 12 可能让界面空闲时持续重绘、占用大量处理器；",
+                            "遇到这种情况换 Vulkan。改完重启程序生效。"
+                        )));
+                        ui.add_space(10.0);
                         ui.separator();
                         ui.add_space(10.0);
                         if ui
