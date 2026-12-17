@@ -407,7 +407,8 @@ pub(crate) struct MfBackend {
     timestamp: i64,
     /// 这一路吃哪种码流。
     codec: Codec,
-    /// 交出去的是 RGBA 还是 YUV 平面。
+    /// 交出去的是 RGBA 还是 YUV 平面（实际读回时用的是 `read_ctx.output`）。
+    #[allow(dead_code)]
     output: OutputMode,
     /// 读回那一半（staging 纹理 + 显卡上下文 + 最近一次读回耗时）。
     read_ctx: ReadContext,
@@ -434,6 +435,7 @@ struct Staging {
 /// 白等它；拆出来之后解码线程提交完就走，显卡可以立刻开始解下一帧。
 ///
 /// 载荷里的样本要先包一层 [`SendSample`]：windows-rs 的接口类型没实现 `Send`。
+#[allow(dead_code)]
 struct MfReader {
     read_ctx: ReadContext,
     /// 这条线程做过 COM 初始化没有（样本是 COM 对象）。
@@ -445,11 +447,14 @@ struct MfReader {
 /// MF 样本可以在另一条线程上读（读回线程自己会做 COM 初始化），但 windows-rs 的接口类型
 /// 用 `NonNull` 存指针、没实现 `Send`。这里显式承诺：样本只被读回线程独占使用，
 /// 引用计数交给 COM 管理，不会有两个线程同时碰同一个样本。
+#[allow(dead_code)]
 struct SendSample(IMFSample);
 
 // SAFETY: 见 `SendSample` 的说明——载荷只在读回线程上使用，且该线程已做 COM 初始化。
+#[allow(dead_code)]
 unsafe impl Send for SendSample {}
 
+#[allow(dead_code)]
 impl Reader for MfReader {
     fn read(&mut self, pending: Pending) -> Result<RawFrame, String> {
         if !self.com_ready {
@@ -1225,16 +1230,12 @@ impl Backend for MfBackend {
     }
 
     fn take_reader(&mut self) -> Option<Box<dyn Reader>> {
-        Some(Box::new(MfReader {
-            read_ctx: ReadContext {
-                staging: None,
-                context: self.read_ctx.context.clone(),
-                device: self.read_ctx.device.clone(),
-                output: self.output,
-                last_readback: std::time::Duration::ZERO,
-            },
-            com_ready: false,
-        }))
+        // 暂时不启用读回线程：解码线程与读回线程拿到的其实是**同一个立即上下文**
+        // （COM 引用计数，克隆不复制对象），而立即上下文不是线程安全的——两条线程同时用它
+        // 拷纹理、映射内存，画面就会读出垃圾（实测先是红屏、随后整屏黑）。
+        // 回到「解码线程自己读回」之后行为与 0.20.3 一致。要再拆线程，得给读回线程一条
+        // 独立的 deferred context 并显式同步，那需要另外验证。
+        None
     }
 
     fn read_inline(&mut self, pending: Pending) -> Result<RawFrame, String> {
