@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use ironrdp_egfx::decode::{
     DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderResult, H264Decoder,
+    Yuv420Frame,
 };
 use tracing::{debug, warn};
 
@@ -31,12 +32,34 @@ use crate::stats::SharedTiming;
 /// 管线在通道打开时同步问一次，等太久会把整条连接的建立拖住。
 pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// 一帧解码出来的 RGBA 画面。
-#[derive(Debug)]
-pub(crate) struct RawFrame {
-    pub(crate) rgba: Vec<u8>,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
+/// 一帧解码出来的画面：RGBA，或者 YUV 4:2:0 平面。
+///
+/// YUV 平面是 AVC444 的前提：管线拿两个 4:2:0 视图合成 4:4:4，而 Windows 的 RDP 服务端
+/// 只有在客户端宣告 AVC444 时才启用 H.264 硬件编码（只宣告 AVC420 时它会退回 ClearCodec）。
+pub(crate) enum RawFrame {
+    Rgba {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    Yuv(Yuv420Frame),
+}
+
+impl std::fmt::Debug for RawFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rgba { width, height, .. } => f
+                .debug_struct("RawFrame::Rgba")
+                .field("width", width)
+                .field("height", height)
+                .finish(),
+            Self::Yuv(picture) => f
+                .debug_struct("RawFrame::Yuv")
+                .field("width", &picture.width())
+                .field("height", &picture.height())
+                .finish(),
+        }
+    }
 }
 
 /// 一次提交的结果：出来了，还是解码器还压着它。
@@ -134,6 +157,8 @@ pub(crate) struct MfH264Decoder {
     /// 这一路占着的硬解名额；解码器丢弃时归还。
     budget: Option<BudgetGuard>,
     thread: Option<JoinHandle<()>>,
+    /// 这一路产出 YUV 4:2:0 平面（宣告 AVC444）；否则产出 RGBA（只宣告 AVC420）。
+    yuv_output: bool,
 }
 
 impl MfH264Decoder {
@@ -141,6 +166,7 @@ impl MfH264Decoder {
         results: mpsc::Receiver<TaggedResult>,
         generation: Arc<AtomicU64>,
         ready: Arc<ReadyState>,
+        yuv_output: bool,
     ) -> Self {
         Self {
             commands: None,
@@ -150,6 +176,7 @@ impl MfH264Decoder {
             pending: 0,
             budget: None,
             thread: None,
+            yuv_output,
         }
     }
 
@@ -171,11 +198,33 @@ impl MfH264Decoder {
 
 /// 起一条解码线程。名额用完、后端起不来、线程起不来，都得到一个「不可用」的解码器：
 /// 管线随后不宣告任何 AVC 能力集，服务端退回 ClearCodec / progressive（由本机软件解码）。
+#[cfg(test)]
 pub(crate) fn spawn(
     factory: BackendFactory,
     timing: Arc<SharedTiming>,
     budget: &Arc<Budget>,
     limit: usize,
+) -> MfH264Decoder {
+    spawn_with_wake(
+        factory,
+        timing,
+        budget,
+        limit,
+        Arc::new(tokio::sync::Notify::new()),
+        false,
+    )
+}
+
+/// 同 [`spawn`]，另外：
+/// - 解码线程每次把结果交回时叫醒 `wake` 的等待者（会话循环据此立刻取结果，不等轮询节拍）；
+/// - `yuv_output` 为真时后端产出 YUV 4:2:0 平面，管线据此宣告 AVC444。
+pub(crate) fn spawn_with_wake(
+    factory: BackendFactory,
+    timing: Arc<SharedTiming>,
+    budget: &Arc<Budget>,
+    limit: usize,
+    wake: Arc<tokio::sync::Notify>,
+    yuv_output: bool,
 ) -> MfH264Decoder {
     let ready = Arc::new(ReadyState::default());
     let generation = Arc::new(AtomicU64::new(0));
@@ -187,7 +236,7 @@ pub(crate) fn spawn(
             limit, "硬解实例已达上限，这一路不宣告 AVC"
         );
         ready.signal(false);
-        return MfH264Decoder::unavailable(results, generation, ready);
+        return MfH264Decoder::unavailable(results, generation, ready, yuv_output);
     };
 
     let (commands, command_rx) = mpsc::channel();
@@ -195,7 +244,7 @@ pub(crate) fn spawn(
         let ready = Arc::clone(&ready);
         std::thread::Builder::new()
             .name("h264-decode".to_owned())
-            .spawn(move || run(factory, command_rx, result_tx, ready, timing))
+            .spawn(move || run(factory, command_rx, result_tx, ready, timing, wake))
     };
 
     match worker {
@@ -207,11 +256,12 @@ pub(crate) fn spawn(
             pending: 0,
             budget: Some(guard),
             thread: Some(thread),
+            yuv_output,
         },
         Err(source) => {
             warn!(error = %source, "解码线程起不来，这一路不宣告 AVC");
             ready.signal(false);
-            MfH264Decoder::unavailable(results, generation, ready)
+            MfH264Decoder::unavailable(results, generation, ready, yuv_output)
         }
     }
 }
@@ -222,6 +272,7 @@ fn run(
     results: Sender<TaggedResult>,
     ready: Arc<ReadyState>,
     timing: Arc<SharedTiming>,
+    wake: Arc<tokio::sync::Notify>,
 ) {
     let mut backend = match factory() {
         Ok(backend) => {
@@ -287,6 +338,7 @@ fn run(
         }
 
         // 只有队头填满了才发；接收端已经收摊（解码器被丢弃）时线程跟着结束。
+        let mut sent = false;
         while let Some(slot) = queue.front() {
             if slot.result.is_none() {
                 break;
@@ -298,13 +350,25 @@ fn run(
                 debug!("解码结果没人取了，解码线程结束");
                 return;
             }
+            sent = true;
+        }
+        if sent {
+            // 结果一到就叫醒会话循环：它立刻 poll，不必等 8ms 的轮询节拍。
+            wake.notify_one();
         }
     }
     debug!("解码线程结束");
 }
 
 fn frame_to_picture(frame: RawFrame) -> DecodedPicture {
-    DecodedPicture::Rgba(DecodedFrame::new(frame.rgba, frame.width, frame.height))
+    match frame {
+        RawFrame::Rgba {
+            rgba,
+            width,
+            height,
+        } => DecodedPicture::Rgba(DecodedFrame::new(rgba, width, height)),
+        RawFrame::Yuv(picture) => DecodedPicture::Yuv420(picture),
+    }
 }
 
 fn has_empty_slot(queue: &VecDeque<Slot>) -> bool {
@@ -346,6 +410,11 @@ impl H264Decoder for MfH264Decoder {
         let Some(commands) = self.commands.as_ref() else {
             return Err(DecoderError::msg("解码器不可用"));
         };
+        // 后端已明确报过起不来：解码线程随后就退出，指令接收端可能还没丢掉；
+        // 这时 `send` 还会成功，所以在这里挡下来（不能靠通道断开当唯一判据）。
+        if self.ready.settled() == Some(false) {
+            return Err(DecoderError::msg("解码器不可用"));
+        }
         let generation = self.generation.load(Ordering::SeqCst);
         commands
             .send(Cmd::Submit {
@@ -355,6 +424,12 @@ impl H264Decoder for MfH264Decoder {
             .map_err(|_| DecoderError::msg("解码线程已退出"))?;
         self.pending += 1;
         Ok(DecodeStatus::Pending)
+    }
+
+    /// 这一路产出 YUV 4:2:0 平面：管线据此宣告 AVC444，而 Windows 的 RDP 服务端
+    /// 只有在客户端宣告 AVC444 时才启用 H.264 硬件编码（只宣告 AVC420 时退回 ClearCodec）。
+    fn submit_returns_yuv420(&self) -> bool {
+        self.yuv_output
     }
 
     fn poll_decoded(&mut self) -> Option<DecoderResult<DecodedPicture>> {
@@ -442,7 +517,7 @@ mod tests {
     fn marker_frame(width: u32, height: u32, data: &[u8]) -> RawFrame {
         let mut rgba = vec![0u8; (width * height * 4) as usize];
         rgba[..4].copy_from_slice(&data[..4]);
-        RawFrame {
+        RawFrame::Rgba {
             rgba,
             width,
             height,
@@ -468,6 +543,41 @@ mod tests {
 
     fn solid() -> BackendFactory {
         Arc::new(|| Ok(Box::new(Solid) as Box<dyn Backend>))
+    }
+
+    /// 把码流的前 4 个字节写进 Y 平面第一行，产出 YUV 4:2:0 画面。
+    fn yuv_marker_frame(width: u32, height: u32, data: &[u8]) -> RawFrame {
+        let w = u16::try_from(width).expect("测试宽");
+        let h = u16::try_from(height).expect("测试高");
+        let mut y = vec![0u8; usize::from(w) * usize::from(h)];
+        y[..4].copy_from_slice(&data[..4]);
+        let chroma_w = usize::from(w).div_ceil(2);
+        let chroma_h = usize::from(h).div_ceil(2);
+        let chroma = vec![0u8; chroma_w * chroma_h];
+        let picture = Yuv420Frame::new(w, h, y, usize::from(w), chroma.clone(), chroma, chroma_w)
+            .expect("测试的 YUV420 画面要合法");
+        RawFrame::Yuv(picture)
+    }
+
+    /// 立刻出 YUV 平面结果的后端（对应产品路径：交平面、宣告 AVC444）。
+    struct SolidYuv;
+
+    impl Backend for SolidYuv {
+        fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
+            Ok(Decoded::Frame(yuv_marker_frame(16, 16, data)))
+        }
+
+        fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
+            Vec::new()
+        }
+
+        fn discard(&mut self) {}
+
+        fn reset(&mut self) {}
+    }
+
+    fn solid_yuv() -> BackendFactory {
+        Arc::new(|| Ok(Box::new(SolidYuv) as Box<dyn Backend>))
     }
 
     /// 前几帧先压着不出结果，`drain` 按提交顺序把压着的帧吐出来。
@@ -582,6 +692,55 @@ mod tests {
         );
         ready(&mut decoder);
         assert!(decoder.poll_decoded().is_none());
+    }
+
+    /// 解码器产出 YUV 4:2:0 平面并据此宣告 AVC444——Windows RDP 服务端只在 AVC444 下
+    /// 才启用 H.264 硬件编码；没有这个标志它会回到 ClearCodec 光栅。
+    #[test]
+    fn the_decoder_advertises_avc444_by_returning_yuv_planes() {
+        let mut decoder = spawn_with_wake(
+            solid_yuv(),
+            Arc::new(SharedTiming::default()),
+            &Budget::new(),
+            PLENTY,
+            Arc::new(tokio::sync::Notify::new()),
+            true,
+        );
+        ready(&mut decoder);
+        assert!(decoder.submit_returns_yuv420());
+        decoder.submit(&[7, 0, 0, 0]).expect("投递");
+        match poll_until(&mut decoder) {
+            DecodedPicture::Yuv420(picture) => {
+                assert_eq!((picture.width(), picture.height()), (16, 16));
+            }
+            other => panic!("应产出 YUV 4:2:0 平面：{other:?}"),
+        }
+    }
+
+    /// 解码线程出结果后要叫醒会话循环：否则主循环只能等 8ms 的轮询节拍，白白多出延迟。
+    #[test]
+    fn a_decoded_picture_wakes_the_waiter() {
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let mut decoder = spawn_with_wake(
+            solid(),
+            Arc::new(SharedTiming::default()),
+            &Budget::new(),
+            PLENTY,
+            Arc::clone(&wake),
+            false,
+        );
+        ready(&mut decoder);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio 运行时");
+        runtime.block_on(async {
+            decoder.submit(&[5, 0, 0, 0]).expect("投递");
+            tokio::time::timeout(Duration::from_secs(2), wake.notified())
+                .await
+                .expect("解码出结果应立刻唤醒等待者");
+            assert_eq!(marker(&poll_until(&mut decoder)), [5, 0, 0, 0]);
+        });
     }
 
     #[test]

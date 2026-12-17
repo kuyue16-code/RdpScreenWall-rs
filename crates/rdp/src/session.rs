@@ -588,6 +588,14 @@ fn connector_config(params: &SessionParams, profile: PictureProfile) -> ironrdp_
     }
 }
 
+/// 等解码线程「结果出来了」的通知；没开图形管线时永不触发。
+async fn wait_decode_ready(notify: Option<&tokio::sync::Notify>) {
+    match notify {
+        Some(notify) => notify.notified().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// 压着帧确认的那个响应，是不是真的只是一条帧确认。
 ///
 /// 快速路径那一包的响应里只可能有帧确认——协议库只在收到帧结束标记时往响应里写东西。但
@@ -850,6 +858,8 @@ async fn active_session(
     gfx_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // 图形管线要的是「进程内单调时钟的毫秒读数」，与帧节拍用的那个时间轴无关。
     let monotonic_origin = Instant::now();
+    // 解码线程一有结果就通知这里：不必等 8ms 的轮询节拍（解码通常 1ms 内就完）。
+    let decode_ready = gfx.as_ref().map(|status| Arc::clone(&status.decode_ready));
 
     let status = 'session: loop {
         let gfx_pending = stage
@@ -1012,6 +1022,22 @@ async fn active_session(
             }
 
             _ = gfx_tick.tick(), if gfx_pending => {
+                let started = Instant::now();
+                let now = ironrdp_core::MonotonicInstant::from_millis(
+                    u64::try_from(monotonic_origin.elapsed().as_millis()).unwrap_or(u64::MAX),
+                );
+                let outputs = match stage.poll_graphics_pipeline(&mut image, now) {
+                    Ok(outputs) => outputs,
+                    Err(source) => {
+                        warn!(error = %source, "取回异步解码结果失败");
+                        break failed(SessionError::Protocol { reason: source.to_string() });
+                    }
+                };
+                sampler.record_decode(started.elapsed());
+                (outputs, None, false)
+            }
+
+            _ = wait_decode_ready(decode_ready.as_deref()), if gfx_pending => {
                 let started = Instant::now();
                 let now = ironrdp_core::MonotonicInstant::from_millis(
                     u64::try_from(monotonic_origin.elapsed().as_millis()).unwrap_or(u64::MAX),

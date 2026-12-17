@@ -21,6 +21,7 @@ use ironrdp_egfx::decode::DecoderFactory;
 use crate::stats::SharedTiming;
 
 use self::decoder::{Backend, BackendFactory};
+use self::mf::{Codec, OutputMode};
 
 /// 本机硬解是否真的建起来、服务端是否确认了图形管线能力集、图形输出是否被重置。
 ///
@@ -36,6 +37,8 @@ pub(crate) struct GfxStatus {
     pub local_h264: Arc<AtomicBool>,
     /// 建不出来时后端给的原因：桌面程序不接 tracing，得把它带到界面上。
     pub local_reason: Arc<Mutex<Option<String>>>,
+    /// 解码线程一有结果就 `notify_one`：会话循环用它立刻取回结果，不必等轮询节拍。
+    pub decode_ready: Arc<tokio::sync::Notify>,
 }
 
 impl GfxStatus {
@@ -60,21 +63,24 @@ fn backend_factory(
     local_h264: Arc<AtomicBool>,
     local_reason: Arc<Mutex<Option<String>>>,
 ) -> BackendFactory {
-    Arc::new(move || match mf::MfBackend::new() {
-        Ok(backend) => {
-            local_h264.store(true, Ordering::SeqCst);
-            Ok(Box::new(backend) as Box<dyn Backend>)
-        }
-        Err(reason) => {
-            let mut slot = local_reason
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.is_none() {
-                *slot = Some(reason.clone());
+    // 交 YUV 4:2:0 平面：管线据此宣告 AVC444，Windows 服务端才会启用 H.264 硬件编码。
+    Arc::new(
+        move || match mf::MfBackend::new_for(Codec::H264, OutputMode::Yuv) {
+            Ok(backend) => {
+                local_h264.store(true, Ordering::SeqCst);
+                Ok(Box::new(backend) as Box<dyn Backend>)
             }
-            Err(reason)
-        }
-    })
+            Err(reason) => {
+                let mut slot = local_reason
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(reason.clone());
+                }
+                Err(reason)
+            }
+        },
+    )
 }
 
 /// 这一路会话的图形管线客户端，以及三个供界面显示的信号。
@@ -90,19 +96,25 @@ pub(crate) fn client(
     let (handler, reset, remote_confirmed) = handler::GfxHandler::with_reset(host_id);
     let local_h264 = Arc::new(AtomicBool::new(false));
     let local_reason = Arc::new(Mutex::new(None));
+    let decode_ready = Arc::new(tokio::sync::Notify::new());
     let factory_backend = backend_factory(Arc::clone(&local_h264), Arc::clone(&local_reason));
-    let shared = decoder::spawn(
+    let shared = decoder::spawn_with_wake(
         Arc::clone(&factory_backend),
         Arc::clone(&timing),
         &budget,
         limit,
+        Arc::clone(&decode_ready),
+        true,
     );
+    let factory_wake = Arc::clone(&decode_ready);
     let factory: DecoderFactory = Box::new(move || {
-        Some(Box::new(decoder::spawn(
+        Some(Box::new(decoder::spawn_with_wake(
             Arc::clone(&factory_backend),
             Arc::clone(&timing),
             &budget,
             limit,
+            Arc::clone(&factory_wake),
+            true,
         )))
     });
     (
@@ -113,6 +125,7 @@ pub(crate) fn client(
             remote_confirmed,
             local_h264,
             local_reason,
+            decode_ready,
         },
     )
 }

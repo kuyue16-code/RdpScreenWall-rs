@@ -1,5 +1,7 @@
 //! 码流格式与像素格式的转换。全部是纯函数，输入都当作不可信数据处理，绝不越界、绝不 panic。
 
+use ironrdp_egfx::decode::Yuv420Frame;
+
 /// Annex B 码流以起始码开头：三个或四个字节的 0 后跟一个 1。
 pub(crate) fn looks_like_annex_b(data: &[u8]) -> bool {
     data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1])
@@ -75,9 +77,94 @@ pub(crate) fn nv12_to_rgba(
     Some(rgba)
 }
 
+/// NV12 → 紧凑的 Y/U/V 平面（AVC444 要 YUV 4:2:0 平面，由管线自己做颜色转换与 4:4:4 合成）。
+///
+/// 与 [`nv12_to_rgba`] 不同，这里不做逐像素换算：亮度逐行 `copy_from_slice`，
+/// 色度按行拆 U/V 交错对（`chunks_exact(2)`）。1080p 一帧约 2MB 亮度 + 1MB 色度的纯拷贝，
+/// 比先整块拷出 NV12 再逐像素换算省一遍内存往返——解码线程里每帧都跑，直接加在延迟上。
+///
+/// `width`/`height` 是可见尺寸，`luma_rows` 是按宏块对齐的亮度行数（≥ `height`）：
+/// 色度平面紧跟在整块亮度平面之后，拿可见高度去算偏移会把色度读早。
+pub(crate) fn nv12_to_planes(
+    data: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    luma_rows: usize,
+) -> Option<Yuv420Frame> {
+    if luma_rows < height || stride < width {
+        return None;
+    }
+    let chroma_w = width.div_ceil(2);
+    let chroma_h = height.div_ceil(2);
+    let chroma_base = stride.checked_mul(luma_rows)?;
+    let mut needed = chroma_base.checked_add(stride.checked_mul(luma_rows.div_ceil(2))?)?;
+    // 奇数宽度且行距正好等于宽度时，最后一行最后一个色度对要读到色度平面之外一格：
+    // 缓冲没有这一格就整帧丢掉，绝不越界读。
+    if width % 2 == 1 && stride == width {
+        needed = needed.checked_add(1)?;
+    }
+    if data.len() < needed {
+        return None;
+    }
+
+    // 亮度：只抄可见宽度，行距按 `width` 紧凑排（丢掉行尾填充）。
+    let mut y = vec![0u8; width.checked_mul(height)?];
+    for row in 0..height {
+        let from = row * stride;
+        y[row * width..(row + 1) * width].copy_from_slice(data.get(from..from + width)?);
+    }
+
+    // 色度：NV12 里 U/V 交错，按行拆成各自紧凑的平面。
+    let plane_len = chroma_w.checked_mul(chroma_h)?;
+    let mut u = vec![0u8; plane_len];
+    let mut v = vec![0u8; plane_len];
+    for row in 0..chroma_h {
+        let base = chroma_base + row * stride;
+        let line = data.get(base..base + chroma_w * 2)?;
+        let u_row = &mut u[row * chroma_w..(row + 1) * chroma_w];
+        let v_row = &mut v[row * chroma_w..(row + 1) * chroma_w];
+        for (out, pair) in u_row.iter_mut().zip(line.chunks_exact(2)) {
+            *out = pair[0];
+        }
+        for (out, pair) in v_row.iter_mut().zip(line.chunks_exact(2)) {
+            *out = pair[1];
+        }
+    }
+
+    Yuv420Frame::new(
+        u16::try_from(width).ok()?,
+        u16::try_from(height).ok()?,
+        y,
+        width,
+        u,
+        v,
+        chroma_w,
+    )
+    .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nv12_splits_into_separate_yuv_planes() {
+        // 2x2 NV12：亮度 10,20 / 30,40，一对色度 (U=90, V=240)。
+        let nv12 = [10u8, 20, 30, 40, 90, 240];
+        let frame = nv12_to_planes(&nv12, 2, 2, 2, 2).expect("合法的 NV12");
+        assert_eq!((frame.width(), frame.height()), (2, 2));
+        assert_eq!(frame.luma_row(0).expect("第 0 行"), &[10, 20]);
+        assert_eq!(frame.luma_row(1).expect("第 1 行"), &[30, 40]);
+        assert_eq!(frame.u_row(0).expect("U 第 0 行"), &[90]);
+        assert_eq!(frame.v_row(0).expect("V 第 0 行"), &[240]);
+    }
+
+    #[test]
+    fn a_truncated_nv12_yields_no_yuv_picture() {
+        // 只有亮度平面、缺色度：整帧丢掉。
+        assert!(nv12_to_planes(&[0u8; 4], 2, 2, 2, 2).is_none());
+    }
 
     #[test]
     fn annex_b_is_recognised_by_its_start_code() {

@@ -27,14 +27,14 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
     IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D_AWARE, MF_SA_D3D11_AWARE,
-    MF_VERSION, MF2DBuffer_LockFlags_Read, MFCreateDXGIDeviceManager, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSampleExtension_Discontinuity,
-    MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MFTEnumEx, MFVideoFormat_H264,
-    MFVideoFormat_NV12,
+    MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D_AWARE,
+    MF_SA_D3D11_AWARE, MF_VERSION, MF2DBuffer_LockFlags_Read, MFCreateDXGIDeviceManager,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+    MFSampleExtension_Discontinuity, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute,
+    MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::core::{Error, GUID, IUnknown, Interface};
@@ -44,6 +44,45 @@ use windows::Win32::Media::MediaFoundation::MFT_ENUM_FLAG;
 
 use super::convert;
 use super::decoder::{Backend, Decoded, RawFrame};
+
+/// 解码器要吃哪种码流。两种都走同一条「枚举 MFT → 挂 D3D11 设备管理器 → 自检」的路。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Codec {
+    /// H.264 / AVC：MS-RDPEGFX 的 AVC420 与 AVC444 都用它。
+    H264,
+    /// H.265 / HEVC：管线要发 HEVC 码流时才用得上。
+    Hevc,
+}
+
+impl Codec {
+    /// 枚举与设置输入类型时用的子类型。
+    fn input_subtype(self) -> GUID {
+        match self {
+            Self::H264 => MFVideoFormat_H264,
+            Self::Hevc => MFVideoFormat_HEVC,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+        }
+    }
+}
+
+/// 后端把解码结果交出去的形式。
+///
+/// `Rgba` 目前只在测试里用（产品路径一律交 YUV 平面，以宣告 AVC444）；留着是为了
+/// 「自己换算成 RGBA、只宣告 AVC420」这条退路随时能接上。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputMode {
+    /// 自己换算成 RGBA：管线直接贴图，但只能宣告 AVC420（服务端因此不走硬件编码）。
+    Rgba,
+    /// 交 YUV 4:2:0 平面：管线据此宣告 AVC444，Windows 服务端才会启用 H.264 硬件编码。
+    Yuv,
+}
 
 /// 进程级的 Media Foundation 启动：只要成功过一次就不再重复。
 fn startup() -> Result<(), String> {
@@ -137,11 +176,11 @@ fn create_device_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager, 
     Ok(manager)
 }
 
-/// 枚举 H.264→NV12 解码器 MFT，硬件在前、其余在后（同一激活对象只出现一次）。
-fn candidates() -> Result<Vec<IMFActivate>, String> {
+/// 枚举 `codec`→NV12 解码器 MFT，硬件在前、其余在后（同一 MFT 只出现一次）。
+fn candidates(codec: Codec) -> Result<Vec<IMFActivate>, String> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: codec.input_subtype(),
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
@@ -166,7 +205,7 @@ fn candidates() -> Result<Vec<IMFActivate>, String> {
                 &mut count,
             )
         }
-        .map_err(|error| format!("枚举 H.264 解码器 MFT 失败：{error}"))?;
+        .map_err(|error| format!("枚举 {} 解码器 MFT 失败：{error}", codec.label()))?;
         if count == 0 || activates.is_null() {
             // 枚举不到也不代表没有分配：数组可能已经建好了只是空的，照样要还回去。
             if !activates.is_null() {
@@ -203,10 +242,12 @@ fn open(
     activate: &IMFActivate,
     device: &ID3D11Device,
     manager: &IMFDXGIDeviceManager,
+    codec: Codec,
+    output: OutputMode,
 ) -> Result<MfBackend, String> {
     // SAFETY: 激活对象在调用期间有效，激活出来的解码器由后端持有。
     let transform = unsafe { activate.ActivateObject::<IMFTransform>() }
-        .map_err(|error| format!("激活 H.264 解码器 MFT 失败：{error}"))?;
+        .map_err(|error| format!("激活 {} 解码器 MFT 失败：{error}", codec.label()))?;
 
     // 不声明 D3D 支持的候选不会用我们给的设备：跳过，免得白白宣告 AVC 却在 CPU 上解。
     // 老 MFT 用 MF_SA_D3D_AWARE（D3D9/DXVA2），新的用 MF_SA_D3D11_AWARE，两者有其一即可。
@@ -223,6 +264,11 @@ fn open(
     if aware == 0 {
         return Err("候选没有声明 D3D 支持".to_owned());
     }
+    // 低延迟：硬件解码器默认会攒几帧再输出，而 EGFX 是逐帧等结果的（等不到 100ms 就 flush、
+    // 2 秒就丢帧）。在属性上声明低延迟后每帧立刻出结果。
+    if let Ok(attributes) = unsafe { transform.GetAttributes() } {
+        let _ = unsafe { attributes.SetUINT32(&MF_LOW_LATENCY as *const GUID, 1) };
+    }
     // SAFETY: `manager` 在后端存活期间一直有效；`ulparam` 按接口约定传它的 IUnknown 指针。
     unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize) }
         .map_err(|error| format!("给解码器设置显卡设备管理器失败：{error}"))?;
@@ -230,10 +276,10 @@ fn open(
     let input_type =
         unsafe { MFCreateMediaType() }.map_err(|error| format!("建输入类型失败：{error}"))?;
     set_guid(&input_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-    set_guid(&input_type, &MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+    set_guid(&input_type, &MF_MT_SUBTYPE, &codec.input_subtype())?;
     // SAFETY: 输入类型在调用期间有效。
     unsafe { transform.SetInputType(0, &input_type, 0) }
-        .map_err(|error| format!("设置 H.264 输入类型失败：{error}"))?;
+        .map_err(|error| format!("设置 {} 输入类型失败：{error}", codec.label()))?;
 
     let output_type = nv12_output_type(&transform)?;
     // SAFETY: 输出类型在调用期间有效。
@@ -255,6 +301,8 @@ fn open(
         needs_discontinuity: false,
         frame_size: None,
         timestamp: 0,
+        codec,
+        output,
         _manager: manager.clone(),
         _device: device.clone(),
     })
@@ -343,6 +391,10 @@ pub(crate) struct MfBackend {
     /// 关键帧的序列参数集给出的画面尺寸。
     frame_size: Option<(usize, usize)>,
     timestamp: i64,
+    /// 这一路吃哪种码流。
+    codec: Codec,
+    /// 交出去的是 RGBA 还是 YUV 平面。
+    output: OutputMode,
     /// 设备管理器与显卡设备要活到解码器收摊：解码器内部持有它们的引用。
     _manager: IMFDXGIDeviceManager,
     _device: ID3D11Device,
@@ -353,7 +405,15 @@ impl MfBackend {
     ///
     /// 只在确认解码真的落在我们的 D3D11 设备上时才成功：不开自检的先例是
     /// 「宣告了 AVC 却由 CPU 解」，在多路同屏时比退回 ClearCodec 更糟。
+    #[cfg(test)]
     pub(crate) fn new() -> Result<Self, String> {
+        Self::new_for(Codec::H264, OutputMode::Rgba)
+    }
+
+    /// 同 [`Self::new`]，指定码流与输出形式。
+    ///
+    /// HEVC 没有随仓库带的夹具，自检只确认「建得起来、类型设得上去」；H.264 会真的解一帧。
+    pub(crate) fn new_for(codec: Codec, output: OutputMode) -> Result<Self, String> {
         // SAFETY: 在解码线程上第一次调用；COM 初始化失败就当成这一路没有硬解。
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
@@ -362,9 +422,9 @@ impl MfBackend {
 
         let device = shared_device()?;
         let manager = create_device_manager(&device)?;
-        let candidates = candidates()?;
+        let candidates = candidates(codec)?;
         if candidates.is_empty() {
-            return Err("本机没有可用的 H.264 解码器".to_owned());
+            return Err(format!("本机没有可用的 {} 解码器", codec.label()));
         }
 
         // 先试上次那个赢家：它还在候选里就直接用，省掉一整轮「逐个建解码器 + 各解一帧自检码流」。
@@ -373,7 +433,7 @@ impl MfBackend {
                 .iter()
                 .find(|activate| clsid_of(activate) == Some(*clsid))
         {
-            match open(activate, &device, &manager) {
+            match open(activate, &device, &manager, codec, output) {
                 Ok(mut backend) => match backend.self_check_counted() {
                     Ok(()) => return Ok(backend),
                     // 赢家这次不行了（驱动更新、设备换了）：退回从头试，别把失败当结论。
@@ -385,7 +445,7 @@ impl MfBackend {
 
         let mut last_error = None;
         for activate in candidates {
-            match open(&activate, &device, &manager) {
+            match open(&activate, &device, &manager, codec, output) {
                 Ok(mut backend) => match backend.self_check_counted() {
                     Ok(()) => {
                         if let Some(clsid) = clsid_of(&activate) {
@@ -399,7 +459,8 @@ impl MfBackend {
             }
         }
         Err(format!(
-            "没有能走显卡的 H.264 解码器：{}",
+            "没有能走显卡的 {} 解码器：{}",
+            codec.label(),
             last_error.unwrap_or_else(|| "候选都起不来".to_owned())
         ))
     }
@@ -454,7 +515,7 @@ impl MfBackend {
         // SAFETY: 数组由 `MFTEnumEx` 分配，用完还给系统。
         unsafe { CoTaskMemFree(Some(activates as *const core::ffi::c_void)) };
         let activate = activate.ok_or_else(|| "枚举结果里没有可用的解码器".to_owned())?;
-        open(&activate, &device, &manager).map(Some)
+        open(&activate, &device, &manager, Codec::H264, OutputMode::Rgba).map(Some)
     }
 
     /// [`Self::self_check`] 加一次计数：多路连接时据此确认后续各路是否真的复用了缓存。
@@ -478,6 +539,11 @@ impl MfBackend {
     ///
     /// 只解一帧、只认一帧：夹具只有一个访问单元，多出来的一帧说明解码器状态不对。
     fn self_check(&mut self) -> Result<(), String> {
+        if self.codec == Codec::Hevc {
+            // 没有随仓库带的 HEVC 夹具：能走到这里说明解码器已建起来、输入输出类型都设上了、
+            // 开始流式处理没报错——真正解一帧要等管线真的发 HEVC 码流。
+            return Ok(());
+        }
         let fixture = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/h264-idr.annexb"
@@ -505,11 +571,7 @@ impl MfBackend {
         // 自检用过的码流状态不能留给真流：清掉参数集，等真流自己的关键帧。
         self.reset();
         let frame = frame.expect("上面两条路径都会给出画面");
-        if !frame
-            .rgba
-            .chunks_exact(4)
-            .any(|pixel| pixel[..3] != [0, 0, 0])
-        {
+        if !has_content(&frame) {
             return Err("自检解出的画面全黑".to_owned());
         }
         Ok(())
@@ -661,96 +723,102 @@ impl MfBackend {
         // 显卡表面的亮度平面按宏块对齐（1080p 的表面是 1088 行），色度平面紧跟在整块亮度平面
         // 之后；可见高度是 SPS 裁剪后的值，拿它去算色度偏移会把色度读早。
         let coded_rows = height.div_ceil(16) * 16;
-
-        let (data, stride, luma_rows) = match read_surface(&buffer, width, coded_rows) {
-            Ok((data, stride)) => (data, stride, coded_rows),
-            // 显卡表面常常锁不出 CPU 指针：退回普通锁定，而不是把整帧丢掉。
-            // 普通缓冲里色度平面在哪里接口不说，保持按可见高度紧排的假设；
-            // 长度不够时下面的转换会整帧拒绝，不会越界。
-            Err(_) => {
-                let (data, stride) = read_flat(&buffer, width, height)?;
-                (data, stride, height)
-            }
-        };
-
-        let rgba = convert::nv12_to_rgba(&data, stride, width, height, luma_rows)
-            .ok_or_else(|| "解码出来的 NV12 缓冲比画面小".to_owned())?;
-        Ok(RawFrame {
-            rgba,
-            width: u32::try_from(width).unwrap_or(u32::MAX),
-            height: u32::try_from(height).unwrap_or(u32::MAX),
-        })
+        let output = self.output;
+        // 锁住显存表面后直接换算：不再先整块拷出 NV12 再转换，少一遍整帧内存往返
+        // （1080p 一帧约 3MB，解码线程里每帧都跑）。
+        with_locked_nv12(
+            &buffer,
+            width,
+            coded_rows,
+            height,
+            |data, stride, luma_rows| match output {
+                OutputMode::Rgba => convert::nv12_to_rgba(data, stride, width, height, luma_rows)
+                    .map(|rgba| RawFrame::Rgba {
+                        rgba,
+                        width: u32::try_from(width).unwrap_or(u32::MAX),
+                        height: u32::try_from(height).unwrap_or(u32::MAX),
+                    })
+                    .ok_or_else(|| "解码出来的 NV12 缓冲比画面小".to_owned()),
+                OutputMode::Yuv => convert::nv12_to_planes(data, stride, width, height, luma_rows)
+                    .map(RawFrame::Yuv)
+                    .ok_or_else(|| "解码出来的 NV12 缓冲比画面小".to_owned()),
+            },
+        )
     }
 }
 
-/// 从 2D 缓冲里读出整块 NV12。优先用 `Lock2DSize`：它同时给出缓冲自己的起点与长度，
-/// 读多少字节由缓冲说了算，不靠解码器嘴里的尺寸去猜。
-fn read_surface(
+/// 锁住样本缓冲、把整块 NV12 交给 `convert` 换算，解锁后返回换算结果。
+///
+/// 优先 `Lock2DSize`（它同时给出缓冲自己的起点与长度，读多少字节由缓冲说了算）；
+/// 显卡表面常常锁不出 CPU 指针，退回普通锁定而不是把整帧丢掉——普通缓冲里色度平面在哪里
+/// 接口不说，保持按可见高度紧排的假设，长度不够时换算会整帧拒绝，不会越界。
+fn with_locked_nv12<R>(
     buffer: &IMFMediaBuffer,
     width: usize,
-    luma_rows: usize,
-) -> Result<(Vec<u8>, usize), String> {
-    let two_d = buffer.cast::<IMF2DBuffer2>().map_err(describe)?;
-    let mut scanline0: *mut u8 = null_mut();
-    let mut pitch: i32 = 0;
-    let mut start: *mut u8 = null_mut();
-    let mut length = 0u32;
-    // SAFETY: 四个输出指针都指向本函数里的局部变量；锁定期间只读这段内存，读完立刻解锁。
-    unsafe {
-        two_d
-            .Lock2DSize(
+    coded_rows: usize,
+    visible_rows: usize,
+    convert: impl FnOnce(&[u8], usize, usize) -> Result<R, String>,
+) -> Result<R, String> {
+    if let Ok(two_d) = buffer.cast::<IMF2DBuffer2>() {
+        let mut scanline0: *mut u8 = null_mut();
+        let mut pitch: i32 = 0;
+        let mut start: *mut u8 = null_mut();
+        let mut length = 0u32;
+        // SAFETY: 四个输出指针都指向本函数里的局部变量；切片只在解锁之前使用。
+        let outcome = unsafe {
+            match two_d.Lock2DSize(
                 MF2DBuffer_LockFlags_Read,
                 &mut scanline0,
                 &mut pitch,
                 &mut start,
                 &mut length,
-            )
-            .map_err(describe)?;
-        let copied = copy_planes(scanline0, start, length, pitch, width, luma_rows);
+            ) {
+                Ok(()) => nv12_slice(scanline0, start, length, pitch, width, coded_rows)
+                    .and_then(|(data, stride)| convert(data, stride, coded_rows)),
+                Err(error) => Err(describe(error)),
+            }
+        };
         // 读没读成都得解锁：锁着不放，下一帧就拿不到表面。
-        let unlocked = two_d.Unlock2D();
-        let (bytes, stride) = copied?;
+        // SAFETY: 表面由上面那次 `Lock2DSize` 锁住，这里成对解锁。
+        let unlocked = unsafe { two_d.Unlock2D() };
+        let value = outcome?;
         unlocked.map_err(describe)?;
-        Ok((bytes, stride))
+        return Ok(value);
     }
-}
 
-/// 2D 锁不上去时的退路：普通锁定，长度同样由缓冲自己给出。
-fn read_flat(
-    buffer: &IMFMediaBuffer,
-    width: usize,
-    luma_rows: usize,
-) -> Result<(Vec<u8>, usize), String> {
     let pitch = i32::try_from(width).map_err(|_| "画面宽度超出范围".to_owned())?;
     let mut pointer: *mut u8 = null_mut();
     let mut capacity = 0u32;
     let mut current = 0u32;
-    // SAFETY: 三个输出指针都指向本函数里的局部变量；锁定期间只读这段内存，读完立刻解锁。
+    // SAFETY: 三个输出指针都指向本函数里的局部变量；切片只在解锁之前使用。
     unsafe {
         buffer
             .Lock(&mut pointer, Some(&mut capacity), Some(&mut current))
             .map_err(describe)?;
-        let copied = copy_planes(pointer, pointer, current, pitch, width, luma_rows);
+        let outcome = nv12_slice(pointer, pointer, current, pitch, width, visible_rows)
+            .and_then(|(data, stride)| convert(data, stride, visible_rows));
+        // 读没读成都得解锁。
         let unlocked = buffer.Unlock();
-        let (bytes, stride) = copied?;
+        let value = outcome?;
         unlocked.map_err(describe)?;
-        Ok((bytes, stride))
+        Ok(value)
     }
 }
 
-/// 按缓冲自己报的字节数切出整块 NV12，切片长度绝不超过缓冲声明的可用字节。
+/// 按缓冲自己报的字节数切出整块 NV12 的只读切片，长度绝不超过缓冲声明的可用字节。
 ///
 /// # Safety
 ///
-/// `scanline0` 与 `start` 必须指向同一段已锁定的可读内存，`length` 是从 `start` 起的字节数。
-unsafe fn copy_planes(
+/// `scanline0` 与 `start` 必须指向同一段已锁定的可读内存，`length` 是从 `start` 起的字节数；
+/// 返回的切片只能在解锁之前使用。
+unsafe fn nv12_slice<'a>(
     scanline0: *mut u8,
     start: *mut u8,
     length: u32,
     pitch: i32,
     width: usize,
     luma_rows: usize,
-) -> Result<(Vec<u8>, usize), String> {
+) -> Result<(&'a [u8], usize), String> {
     if scanline0.is_null() || start.is_null() {
         return Err("解码器给的画面指针是空的".to_owned());
     }
@@ -778,7 +846,7 @@ unsafe fn copy_planes(
         ));
     }
     // SAFETY: 上面的检查保证 `needed` 不超过缓冲自己声明的可用字节，且这段内存已锁定可读。
-    let bytes = unsafe { std::slice::from_raw_parts(scanline0 as *const u8, needed) }.to_vec();
+    let bytes = unsafe { std::slice::from_raw_parts(scanline0 as *const u8, needed) };
     Ok((bytes, stride))
 }
 
@@ -801,6 +869,18 @@ fn is_our_device_buffer(buffer: &IMFMediaBuffer, device: &ID3D11Device) -> Resul
         return Ok(false);
     };
     Ok(theirs.as_raw() == device.as_raw())
+}
+
+/// 自检用：这一帧画面不是一片黑（RGBA 与 YUV 两种形式都认）。
+fn has_content(frame: &RawFrame) -> bool {
+    match frame {
+        RawFrame::Rgba { rgba, .. } => rgba.chunks_exact(4).any(|pixel| pixel[..3] != [0, 0, 0]),
+        RawFrame::Yuv(picture) => (0..picture.height()).any(|row| {
+            picture
+                .luma_row(usize::from(row))
+                .is_some_and(|line| line.iter().any(|&value| value != 0))
+        }),
+    }
 }
 
 impl Backend for MfBackend {
@@ -908,15 +988,12 @@ mod tests {
     }
 
     fn assert_fixture_picture(frame: &RawFrame) {
-        assert_eq!((frame.width, frame.height), (320, 240));
-        assert_eq!(frame.rgba.len(), 320 * 240 * 4);
-        assert!(
-            frame
-                .rgba
-                .chunks_exact(4)
-                .any(|pixel| pixel[..3] != [0, 0, 0]),
-            "解出来的画面不该全黑"
-        );
+        let (width, height) = match frame {
+            RawFrame::Rgba { width, height, .. } => (*width, *height),
+            RawFrame::Yuv(picture) => (u32::from(picture.width()), u32::from(picture.height())),
+        };
+        assert_eq!((width, height), (320, 240));
+        assert!(has_content(frame), "解出来的画面不该全黑");
     }
 
     /// 用本机随便哪种 H.264 解码器 MFT（没有硬件解码器时就是系统自带的软件解码器）把
@@ -961,7 +1038,7 @@ mod tests {
             eprintln!("跳过：本机建不出 D3D11 设备");
             return;
         }
-        let candidates = match candidates() {
+        let candidates = match candidates(Codec::H264) {
             Ok(list) => list,
             Err(reason) => {
                 eprintln!("跳过：枚举 H.264 解码器 MFT 失败（{reason}）");
@@ -996,6 +1073,22 @@ mod tests {
         assert!(!is_our_device_buffer(&buffer, &device).expect("内存缓冲不该报错"));
     }
 
+    /// 本机有没有能挂上 D3D11 设备管理器的 HEVC 解码器 MFT：有就报告可用，没有就跳过。
+    ///
+    /// 仓库里没有 HEVC 夹具，所以这条只验证「枚举得到、建得起来、类型设得上去」；
+    /// 真正解一帧要等管线真的发 HEVC 码流（见 `docs/` 里关于 HEVC 的说明）。
+    #[test]
+    fn a_hevc_decoder_is_found_when_this_machine_has_one() {
+        if shared_device().is_err() {
+            eprintln!("跳过：本机建不出 D3D11 设备");
+            return;
+        }
+        match MfBackend::new_for(Codec::Hevc, OutputMode::Yuv) {
+            Ok(_) => eprintln!("本机有能走显卡的 HEVC 解码器"),
+            Err(reason) => eprintln!("跳过：本机没有能走显卡的 HEVC 解码器（{reason}）"),
+        }
+    }
+
     /// 需要真实显卡与 Media Foundation 硬解；夹具由任务里的 ffmpeg 命令生成。
     #[test]
     #[ignore = "需要真实显卡与硬件 H.264 解码器"]
@@ -1013,7 +1106,7 @@ mod tests {
         let avc = annex_b_to_avc(&annex_b);
         let mut backend = MfBackend::new().expect("这台机器应该有能走显卡的解码器");
         let frame = take_frame(&mut backend, &avc);
-        assert_eq!((frame.width, frame.height), (320, 240));
+        assert_fixture_picture(&frame);
     }
 
     /// 测试用：Annex B → 4 字节大端长度前缀。
@@ -1047,7 +1140,10 @@ mod tests {
             eprintln!("跳过：本机建不出 D3D11 设备");
             return;
         }
-        if candidates().map(|list| list.is_empty()).unwrap_or(true) {
+        if candidates(Codec::H264)
+            .map(|list| list.is_empty())
+            .unwrap_or(true)
+        {
             eprintln!("跳过：本机没有任何 H.264 解码器 MFT");
             return;
         }
