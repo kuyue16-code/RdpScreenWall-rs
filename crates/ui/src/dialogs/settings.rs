@@ -405,9 +405,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             changed = true;
                         }
                         ui.add_space(4.0);
-                        ui.label(caption(
-                            "关掉后改用软件渲染（由处理器画，不占用显卡）；显卡驱动不兼容时可试试。下次启动生效。",
-                        ));
+                        ui.label(caption(concat!(
+                            "开：本机这个程序的界面（窗口、文字、把远端画面贴上去的纹理合成）由本机显卡来画；",
+                            "关：改用软件渲染（由处理器画界面，不占用显卡）——显卡驱动不兼容时的退路。",
+                            "它只管本机界面绘制，跟远端画面的解码（「图形管线」的硬解）无关；下次启动生效。"
+                        )));
                         // 本次运行实际用的是哪一个：开关有没有生效，看这一行就行。
                         if let Some(rendering) = &app.rendering {
                             ui.add_space(4.0);
@@ -458,9 +460,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                         ui.add_space(4.0);
                         ui.label(caption(concat!(
-                            "让远端用显卡把画面编成 H.264、本机用显卡解码，延迟更低、占用更少。",
-                            "远端没有显卡或本机没有能走显卡的 H.264 解码器时这一路不宣告 AVC，服务端退回 ClearCodec / progressive（由本机软件解码）；改动后重连才生效。",
-                            "本机硬解是否建起来、远端有没有确认能力集，连上后悬停格子可见。"
+                            "开：连接时向服务端请求 MS-RDPEGFX 图形管线——远端用它的显卡把画面编成 H.264，本机用显卡解码，延迟更低、占用更少。",
+                            "关：不走图形管线，退回老的位图路径（ClearCodec / progressive，全程 CPU）。",
+                            "远端没有显卡或本机没有能走显卡的 H.264 解码器时这一路不宣告 AVC，服务端也退回 ClearCodec / progressive。",
+                            "改动后重连才生效；本机硬解是否建起来、远端有没有确认能力集，连上后悬停格子可见。"
                         )));
                         ui.add_space(10.0);
                         // 编码选择：AVC444 交 YUV 平面（服务端硬件编码的前提），AVC420 读回省一半。
@@ -483,9 +486,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                         ui.add_space(4.0);
                         ui.label(caption(concat!(
-                            "AVC444：两路 H.264 合成 4:4:4，Windows 远端只在这一档才启用显卡编码；",
-                            "AVC420：单路 4:2:0，本机读回量减半（1080p 一帧的读回实测 7–10ms，是硬解里最贵的一步），",
-                            "但 Windows 10 远端多半仍会退回 ClearCodec。改动后重连才生效。"
+                            "AVC444（默认）：两路 H.264 合成 4:4:4；Windows 的 RDP 服务端只在客户端宣告这一档时才启用 H.264 硬件编码。",
+                            "AVC420：单路 4:2:0，本机读回量减半；但 Windows 10 服务端不认这一档，会退回 ClearCodec 光栅（不给 H.264 码流）——",
+                            "这时「硬解」显示「本秒无帧」、「读回」是 --，画面走 CPU 的光栅路径。只适合 Windows Server / xrdp 等认 AVC420 的服务端。",
+                            "改动后重连才生效。"
                         )));
                         ui.add_space(10.0);
                         ui.separator();
