@@ -5,6 +5,37 @@
 看得见的东西升次版本号；**修一个小 bug 也升一次号，走补丁位（`0.2.0` → `0.2.1`）**，让「这次到底
 改了什么」在角标上就能看出来。
 
+## 0.19.0 — 2026-12-17
+
+### 新增 / 变更
+
+- **硬解支持 AVC444（交 YUV 4:2:0 平面）**：解码器不再自己换算 RGBA，而是交 YUV 平面
+  （`OutputMode::Yuv` + `submit_returns_yuv420`），连接时宣告 `avc420=true avc444=true`。
+  Windows 的 RDP 服务端**只在客户端宣告 AVC444 时才启用 H.264 硬件编码**；只宣告 AVC420 时
+  它会把能力集确认成不带 AVC 的 V8.1、画面走 ClearCodec，客户端一块 H.264 都收不到
+  （悬停提示里「硬解」一直是「本秒无帧」）。
+- **解码器支持 HEVC / H.265**：`MfBackend::new_for(Codec::Hevc, …)` 走同一条
+  「枚举 → 挂 D3D11 设备管理器 → 设类型」的路；自检只确认建得起来（仓库里没有 HEVC 夹具）。
+  协议侧仍受限：HEVC 走 RDPGFX 用的是未公开的 Azure 能力集，上游 `ironrdp-egfx` 0.5.1 不认，
+  所以现在收不到 HEVC 码流——详见 `docs/hardware-decode.md`。
+- **解码器声明低延迟**（`MF_LOW_LATENCY`）：硬件解码器默认攒几帧才输出，而 EGFX 逐帧等结果
+  （100ms flush、2 秒丢帧）；设低延迟后每帧立刻出结果。
+- **解码结果一到就叫醒会话循环**：解码线程交回结果后 `Notify` 唤醒主循环立刻
+  `poll_graphics_pipeline`，不再等 8ms 的轮询节拍（定时轮询留作超时兜底）。
+- **读回少一遍整帧拷贝**：锁住显存表面后直接换算（`with_locked_nv12` + `nv12_to_planes`），
+  不再先整块拷出 NV12 再转换；亮度按可见宽度紧凑排、色度按行拆 U/V。
+- `submit` 在后端明确报失败后立刻拒绝，不再依赖指令通道断开的时序。
+
+### 验证
+
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace`（389 项：core 44 / rdp 230 / ui 115）、release 构建全绿。
+- 探针实测 win10-1（RTX 3090 Ti）：`Advertising EGFX capabilities avc420=true avc444=true` →
+  `capabilities confirmed version=656896 avc420=true avc444=true`（V10.6），overdue=0、收到画面。
+- 新增单测：`nv12_splits_into_separate_yuv_planes`、`a_truncated_nv12_yields_no_yuv_picture`、
+  `the_decoder_advertises_avc444_by_returning_yuv_planes`、`a_decoded_picture_wakes_the_waiter`、
+  `a_hevc_decoder_is_found_when_this_machine_has_one`。
+
 ## 0.18.0 — 2026-12-17
 
 ### 修复
