@@ -45,7 +45,7 @@ use windows::core::{Error, GUID, IUnknown, Interface};
 use windows::Win32::Media::MediaFoundation::MFT_ENUM_FLAG;
 
 use super::convert;
-use super::decoder::{Backend, Pending, RawFrame, Reader};
+use super::decoder::{Backend, Decoded, RawFrame};
 
 /// 解码器要吃哪种码流。两种都走同一条「枚举 MFT → 挂 D3D11 设备管理器 → 自检」的路。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,17 +308,11 @@ fn open(
         needs_discontinuity: false,
         frame_size: None,
         timestamp: 0,
-        warmup: WARMUP_FRAMES,
-        skip_result: false,
+        last_readback: std::time::Duration::ZERO,
         codec,
         output,
-        read_ctx: ReadContext {
-            staging: None,
-            context,
-            device: device.clone(),
-            output,
-            last_readback: std::time::Duration::ZERO,
-        },
+        staging: None,
+        context,
         _manager: manager.clone(),
         _device: device.clone(),
     })
@@ -379,51 +373,6 @@ impl Drop for OutputBuffers {
 /// 那正是「一开软件 CPU 高一阵」的另一半。
 static WINNER: OnceLock<GUID> = OnceLock::new();
 
-/// 新码流开头当作「预热」的帧数：这几帧里读到一整片纯色就整帧丢掉（见 [`MfBackend::read_inline`]）。
-const WARMUP_FRAMES: u32 = 4;
-
-/// 这一帧是不是一整片纯色（RGBA 与 YUV 两种形式都认）。
-///
-/// 采样四角与中心五个位置：整片纯红的预热帧在哪都一样；正常画面里五个点同一个颜色的
-/// 概率很低，就算真巧了也只是丢一帧，下一帧马上到。
-fn is_flat(frame: &RawFrame) -> bool {
-    let (w, h) = match frame {
-        RawFrame::Rgba { width, height, .. } => (*width as usize, *height as usize),
-        RawFrame::Yuv(picture) => (usize::from(picture.width()), usize::from(picture.height())),
-    };
-    if w == 0 || h == 0 {
-        return false;
-    }
-    let corners = [
-        (0usize, 0usize),
-        (w - 1, 0),
-        (0, h - 1),
-        (w - 1, h - 1),
-        (w / 2, h / 2),
-    ];
-    // 逐点取颜色：RGBA 取 RGB 三通道，YUV 取亮度值当灰度。
-    let color = |x: usize, y: usize| -> Option<[u8; 3]> {
-        match frame {
-            RawFrame::Rgba { rgba, width, .. } => {
-                let base = (y * *width as usize + x) * 4;
-                rgba.get(base + 2)
-                    .map(|_| [rgba[base], rgba[base + 1], rgba[base + 2]])
-            }
-            RawFrame::Yuv(picture) => picture
-                .luma_row(y)
-                .and_then(|row| row.get(x))
-                .map(|&value| [value, value, value]),
-        }
-    };
-    let first = match color(corners[0].0, corners[0].1) {
-        Some(value) => value,
-        None => return false,
-    };
-    corners[1..]
-        .iter()
-        .all(|&(x, y)| color(x, y) == Some(first))
-}
-
 /// 诊断计数：建设备、自检的实际次数。用来确认多路连接时确实复用了。
 #[cfg(test)]
 pub(crate) static DEVICE_CREATIONS: AtomicU64 = AtomicU64::new(0);
@@ -452,17 +401,16 @@ pub(crate) struct MfBackend {
     /// 关键帧的序列参数集给出的画面尺寸。
     frame_size: Option<(usize, usize)>,
     timestamp: i64,
+    /// 上一次 `pull` 里花在「锁表面 + 拆平面」上的时间；`take_readback` 取走即清零。
+    last_readback: std::time::Duration,
     /// 这一路吃哪种码流。
     codec: Codec,
-    /// 交出去的是 RGBA 还是 YUV 平面（实际读回时用的是 `read_ctx.output`）。
-    #[allow(dead_code)]
+    /// 交出去的是 RGBA 还是 YUV 平面。
     output: OutputMode,
-    /// 读回那一半（staging 纹理 + 显卡上下文 + 最近一次读回耗时）。
-    read_ctx: ReadContext,
-    /// 新码流头几帧的预热计数：这几帧里读到一片纯色就整帧丢掉（见 `read_inline`）。
-    warmup: u32,
-    /// 刚读回的这一帧要不要静默跳过（`take_skip` 取走即清零）。
-    skip_result: bool,
+    /// 复用的 staging 纹理（尺寸/格式不变就一直用同一块）。
+    staging: Option<Staging>,
+    /// 立即上下文：只在解码线程上用。
+    context: ID3D11DeviceContext,
     /// 设备管理器与显卡设备要活到解码器收摊：解码器内部持有它们的引用。
     _manager: IMFDXGIDeviceManager,
     _device: ID3D11Device,
@@ -478,55 +426,6 @@ struct Staging {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
-}
-
-/// 读回那一半：跑在独立的读回线程上。
-///
-/// 读回（锁显存表面 + 拆平面）比显卡解码贵一个数量级，留在解码线程上会让下一帧的提交
-/// 白等它；拆出来之后解码线程提交完就走，显卡可以立刻开始解下一帧。
-///
-/// 载荷里的样本要先包一层 [`SendSample`]：windows-rs 的接口类型没实现 `Send`。
-#[allow(dead_code)]
-struct MfReader {
-    read_ctx: ReadContext,
-    /// 这条线程做过 COM 初始化没有（样本是 COM 对象）。
-    com_ready: bool,
-}
-
-/// 跨线程传样本用的小包装。
-///
-/// MF 样本可以在另一条线程上读（读回线程自己会做 COM 初始化），但 windows-rs 的接口类型
-/// 用 `NonNull` 存指针、没实现 `Send`。这里显式承诺：样本只被读回线程独占使用，
-/// 引用计数交给 COM 管理，不会有两个线程同时碰同一个样本。
-#[allow(dead_code)]
-struct SendSample(IMFSample);
-
-// SAFETY: 见 `SendSample` 的说明——载荷只在读回线程上使用，且该线程已做 COM 初始化。
-#[allow(dead_code)]
-unsafe impl Send for SendSample {}
-
-#[allow(dead_code)]
-impl Reader for MfReader {
-    fn read(&mut self, pending: Pending) -> Result<RawFrame, String> {
-        if !self.com_ready {
-            // SAFETY: 读回线程上第一次调用；COM 初始化失败就当这一帧读不回来。
-            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-                .ok()
-                .map_err(|error| format!("读回线程 COM 初始化失败：{error}"))?;
-            self.com_ready = true;
-        }
-        let (sample, width, height) = pending
-            .downcast::<(SendSample, usize, usize)>()
-            .ok_or_else(|| "读回线程拿到的载荷不是样本".to_owned())?;
-        let started = std::time::Instant::now();
-        let frame = self.read_ctx.read_frame(&sample.0, width, height, true)?;
-        self.read_ctx.last_readback = started.elapsed();
-        Ok(frame)
-    }
-
-    fn take_readback(&mut self) -> std::time::Duration {
-        std::mem::take(&mut self.read_ctx.last_readback)
-    }
 }
 
 impl MfBackend {
@@ -716,9 +615,8 @@ impl MfBackend {
         if !is_our_device_buffer(&buffer, &self._device)? {
             return Err("自检帧不是我们显卡设备上的纹理".to_owned());
         }
-        let (width, height) = self.output_size()?;
-        let staged = self.read_ctx.read_frame(sample, width, height, true)?;
-        let locked = self.read_ctx.read_frame(sample, width, height, false)?;
+        let staged = self.read_nv12(sample)?;
+        let locked = self.read_nv12_lock2d_only(sample)?;
         if !frames_match(&staged, &locked) {
             return Err("staging 读回与 Lock2DSize 读到的不是同一帧".to_owned());
         }
@@ -842,31 +740,37 @@ impl MfBackend {
             }
         }
     }
-}
 
-/// 读回要用的一整套上下文：staging 纹理、显卡上下文、输出形式与最近一次读回耗时。
-///
-/// 解码线程与读回线程各持一份（`take_reader` 时给读回线程新的一份），两条线程不会
-/// 同时碰同一块 staging。
-struct ReadContext {
-    staging: Option<Staging>,
-    context: ID3D11DeviceContext,
-    device: ID3D11Device,
-    output: OutputMode,
-    last_readback: std::time::Duration,
-}
+    fn pull(&mut self) -> Result<Decoded, String> {
+        match self.pull_sample()? {
+            Some(sample) => {
+                let started = std::time::Instant::now();
+                let frame = self.read_nv12(&sample)?;
+                self.last_readback = started.elapsed();
+                Ok(Decoded::Frame(frame))
+            }
+            None => Ok(Decoded::Withheld),
+        }
+    }
 
-impl ReadContext {
-    /// 把样本读成画面：先走自己的 staging 纹理，拿不到显存纹理时退回 `Lock2DSize`。
-    fn read_frame(
+    /// 把样本里的 NV12 画面读成 RGBA 或 YUV 平面（优先走自己的 staging 纹理）。
+    fn read_nv12(&mut self, sample: &IMFSample) -> Result<RawFrame, String> {
+        self.read_nv12_with(sample, true)
+    }
+
+    /// 只走 MF 的 `Lock2DSize`：自检拿它当参照，确认 staging 路径读到的确实是同一帧。
+    fn read_nv12_lock2d_only(&mut self, sample: &IMFSample) -> Result<RawFrame, String> {
+        self.read_nv12_with(sample, false)
+    }
+
+    fn read_nv12_with(
         &mut self,
         sample: &IMFSample,
-        width: usize,
-        height: usize,
         allow_staging: bool,
     ) -> Result<RawFrame, String> {
         // SAFETY: 样本在调用期间有效；两条分支都在解锁之后才返回。
         let buffer = unsafe { sample.GetBufferByIndex(0) }.map_err(describe)?;
+        let (width, height) = self.output_size()?;
         if width == 0 || height == 0 {
             return Err("解码器没有给出画面尺寸".to_owned());
         }
@@ -953,7 +857,7 @@ impl ReadContext {
             let mut texture: Option<ID3D11Texture2D> = None;
             // SAFETY: 描述与输出指针都指向本函数里的局部变量。
             unsafe {
-                self.device
+                self._device
                     .CreateTexture2D(&staging_desc, None, Some(&mut texture))
             }
             .map_err(|error| format!("建读回用 staging 纹理失败：{error}"))?;
@@ -1201,33 +1105,6 @@ fn frames_match(a: &RawFrame, b: &RawFrame) -> bool {
     }
 }
 
-/// 预热帧过滤：一整片纯色的画面要被认出来（连接初期解码器还没吃够参考帧时会输出这种帧）。
-#[test]
-fn a_single_color_frame_is_recognized_as_flat() {
-    let mut rgba = vec![0u8; 64 * 64 * 4];
-    for pixel in rgba.chunks_exact_mut(4) {
-        pixel.copy_from_slice(&[255, 0, 0, 255]);
-    }
-    assert!(is_flat(&RawFrame::Rgba {
-        rgba,
-        width: 64,
-        height: 64,
-    }));
-
-    // 正常画面：四个角颜色不同。
-    let mut varied = vec![0u8; 64 * 64 * 4];
-    for (index, pixel) in varied.chunks_exact_mut(4).enumerate() {
-        let x = index % 64;
-        let y = index / 64;
-        pixel.copy_from_slice(&[(x * 4) as u8, (y * 4) as u8, 0, 255]);
-    }
-    assert!(!is_flat(&RawFrame::Rgba {
-        rgba: varied,
-        width: 64,
-        height: 64,
-    }));
-}
-
 /// 自检用：这一帧画面不是一片黑（RGBA 与 YUV 两种形式都认）。
 fn has_content(frame: &RawFrame) -> bool {
     match frame {
@@ -1241,7 +1118,11 @@ fn has_content(frame: &RawFrame) -> bool {
 }
 
 impl Backend for MfBackend {
-    fn submit(&mut self, data: &[u8]) -> Result<Option<Pending>, String> {
+    fn take_readback(&mut self) -> std::time::Duration {
+        std::mem::take(&mut self.last_readback)
+    }
+
+    fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
         let annex_b = if convert::looks_like_annex_b(data) {
             data.to_vec()
         } else {
@@ -1269,90 +1150,37 @@ impl Backend for MfBackend {
         };
 
         self.feed(&payload)?;
-        match self.pull_sample()? {
-            Some(sample) => {
-                let (width, height) = self.output_size()?;
-                Ok(Some(Pending::sample((SendSample(sample), width, height))))
-            }
-            None => Ok(None),
-        }
+        self.pull()
     }
 
-    fn drain(&mut self) -> Vec<Pending> {
+    fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
         // 解码器可以一直把解好的帧压到收到 DRAIN 才吐（本机软件解码器 MFT 实测如此）；
         // 不发 DRAIN 光调 ProcessOutput 只会一直得到 NEED_MORE_INPUT，帧就被管线超时后的
         // discard 一起扔掉了。
         // SAFETY: 只发一条 DRAIN 消息；解码器对象在本结构内一直有效。
         if let Err(error) = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) } {
-            return vec![Pending::Failed(format!(
-                "通知解码器吐出压着的帧失败：{error}"
-            ))];
+            return vec![Err(format!("通知解码器吐出压着的帧失败：{error}"))];
         }
         // DRAIN 之后（直到下一次喂样本为止）的第一个样本必须带 discontinuity 属性。
         self.needs_discontinuity = true;
-        let mut pendings = Vec::new();
+        let mut frames = Vec::new();
         loop {
-            match self.pull_sample() {
-                Ok(Some(sample)) => {
-                    let (width, height) = self.output_size().unwrap_or((0, 0));
-                    pendings.push(Pending::sample((SendSample(sample), width, height)));
-                }
-                Ok(None) => break,
+            match self.pull() {
+                Ok(Decoded::Frame(frame)) => frames.push(Ok(frame)),
+                Ok(Decoded::Withheld) => break,
                 Err(reason) => {
-                    pendings.push(Pending::Failed(reason));
+                    frames.push(Err(reason));
                     break;
                 }
             }
         }
-        pendings
-    }
-
-    fn take_reader(&mut self) -> Option<Box<dyn Reader>> {
-        // 暂时不启用读回线程：解码线程与读回线程拿到的其实是**同一个立即上下文**
-        // （COM 引用计数，克隆不复制对象），而立即上下文不是线程安全的——两条线程同时用它
-        // 拷纹理、映射内存，画面就会读出垃圾（实测先是红屏、随后整屏黑）。
-        // 回到「解码线程自己读回」之后行为与 0.20.3 一致。要再拆线程，得给读回线程一条
-        // 独立的 deferred context 并显式同步，那需要另外验证。
-        None
-    }
-
-    fn read_inline(&mut self, pending: Pending) -> Result<RawFrame, String> {
-        let (sample, width, height) = pending
-            .downcast::<(SendSample, usize, usize)>()
-            .ok_or_else(|| "载荷不是样本".to_owned())?;
-        let started = std::time::Instant::now();
-        let frame = self.read_ctx.read_frame(&sample.0, width, height, true)?;
-        self.read_ctx.last_readback = started.elapsed();
-        if self.warmup > 0 {
-            self.warmup -= 1;
-            // 连接刚开始的那几帧里，解码器还没吃够参考帧，读出来常常是一整片纯色（实测先是纯红、
-            // 再恢复正常）。整帧只有一个颜色的画面没有信息量，丢掉它比让使用者看见一屏红好：
-            // 下一帧马上就到。
-            //
-            // 注意不能把它当作错误发给管线：管线收到错误结果会重置解码器，重置又把预热计数
-            // 清零，纯色帧一直出现就一直重置——0fps、永远红屏。所以只标记「跳过」，
-            // 由解码线程静默丢掉，不打断流。
-            self.skip_result = is_flat(&frame);
-            if self.skip_result {
-                debug!("预热帧是一整片纯色，标记为跳过");
-            }
-        }
-        Ok(frame)
-    }
-
-    fn take_skip(&mut self) -> bool {
-        std::mem::take(&mut self.skip_result)
-    }
-
-    fn take_readback(&mut self) -> std::time::Duration {
-        std::mem::take(&mut self.read_ctx.last_readback)
+        frames
     }
 
     fn discard(&mut self) {
         // 与 `reset` 的分别就在这里：参数集留着，下一条码流的关键帧还指望着它。
         // 但压着的帧必须扔掉，否则它会在下一次 flush 时顶掉后面那次提交的结果。
         self.need_keyframe = true;
-        self.warmup = WARMUP_FRAMES;
         // FLUSH 把流里压着的数据清掉，下一个样本按新流开头处理：DRAIN 留下的 discontinuity
         // 要求随之作废（再带上去反而是在告诉解码器它接在别的流段后面）。
         self.needs_discontinuity = false;
@@ -1363,7 +1191,6 @@ impl Backend for MfBackend {
 
     fn reset(&mut self) {
         self.need_keyframe = true;
-        self.warmup = WARMUP_FRAMES;
         self.needs_discontinuity = false;
         self.parameters.clear();
         self.frame_size = None;
@@ -1388,14 +1215,12 @@ mod tests {
     /// 喂一帧并拿到画面：解码器可以立刻出帧，也可以先压着，等 `drain()` 发 DRAIN 后才吐出来
     /// （本机的软件解码器 MFT 实测就是压到 DRAIN）。压着时 DRAIN 必须恰好吐出一帧。
     fn take_frame(backend: &mut MfBackend, data: &[u8]) -> RawFrame {
-        match backend.submit(data).expect("码流应该喂得进去") {
-            Some(pending) => backend.read_inline(pending).expect("样本应该读得回来"),
-            None => {
+        match backend.decode(data).expect("码流应该喂得进去") {
+            Decoded::Frame(frame) => frame,
+            Decoded::Withheld => {
                 let mut drained = backend.drain();
                 assert_eq!(drained.len(), 1, "DRAIN 后应恰好吐出一帧");
-                backend
-                    .read_inline(drained.remove(0))
-                    .expect("DRAIN 吐出的帧不该失败")
+                drained.remove(0).expect("DRAIN 吐出的帧不该失败")
             }
         }
     }

@@ -11,6 +11,7 @@
 //! 之间的那次交错，判定只能在收到结果的那一侧做。队列按提交顺序填槽，只有队头填满了才往后发——
 //! 后提交的那一帧解得快，也不能抢在还压着的前一帧前面。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -61,67 +62,26 @@ impl std::fmt::Debug for RawFrame {
     }
 }
 
-/// 解码线程交给读回那一半的东西。
-///
-/// 读回（锁显存表面 + 拆平面）比显卡解码本身贵一个数量级，放在解码线程上会让下一帧的
-/// 提交白等它。所以解码线程只把样本交出来，读回由另一条线程做。
-pub(crate) enum Pending {
-    /// 待读回的样本；里面装什么由后端自己定（要 `Send`，因为它要过线程）。
-    Sample(Box<dyn std::any::Any + Send>),
-    /// 解码这一步就失败了：读回线程直接把它当错误结果发出去，保证顺序不乱。
-    Failed(String),
-}
-
-impl Pending {
-    pub(crate) fn sample<T: std::any::Any + Send>(value: T) -> Self {
-        Self::Sample(Box::new(value))
-    }
-
-    /// 取回后端自己放进去的载荷。
-    pub(crate) fn downcast<T: std::any::Any + Send>(self) -> Option<T> {
-        match self {
-            Self::Sample(boxed) => boxed.downcast::<T>().ok().map(|boxed| *boxed),
-            Self::Failed(_) => None,
-        }
-    }
-}
-
-/// 读回那一半：跑在独立的读回线程上，所以必须 `Send`。
-pub(crate) trait Reader: Send {
-    /// 把一个样本读成画面。
-    fn read(&mut self, pending: Pending) -> Result<RawFrame, String>;
-    /// 上一次 `read` 花的时间，取走即清零（硬解指标里单独记「读回」这一格）。
-    fn take_readback(&mut self) -> Duration {
-        Duration::ZERO
-    }
+/// 一次提交的结果：出来了，还是解码器还压着它。
+#[derive(Debug)]
+pub(crate) enum Decoded {
+    Frame(RawFrame),
+    Withheld,
 }
 
 /// 解码线程里真正干活的那一半。整个后端只活在那条线程里，所以不必是 `Send`。
 pub(crate) trait Backend {
-    /// 喂一帧码流并取一个输出样本；解码器还压着帧时返回 `Ok(None)`。
-    fn submit(&mut self, data: &[u8]) -> Result<Option<Pending>, String>;
-    /// 把压着的帧吐出来（管线等久了会要求），每帧一个待读回的样本。
-    fn drain(&mut self) -> Vec<Pending>;
+    /// 解一帧码流。
+    fn decode(&mut self, data: &[u8]) -> Result<Decoded, String>;
+    /// 把压着的帧吐出来（管线等久了会要求）。
+    fn drain(&mut self) -> Vec<Result<RawFrame, String>>;
     /// 管线放弃了还没出结果的提交：只把还压着的帧丢掉，码流状态（参数集）留着，
     /// 后面那一帧关键帧还指望着它——这正是它与 `reset` 的分别。
     fn discard(&mut self);
     /// 码流结束了：丢掉内部状态，准备接下一条以关键帧开头的新码流。
     fn reset(&mut self);
-    /// 把读回那一半交出去（连同它自己的 staging 与显卡上下文），交给读回线程。
-    /// 不支持拆分的后端返回 `None`，由解码线程用 [`Backend::read_inline`] 直接读。
-    fn take_reader(&mut self) -> Option<Box<dyn Reader>> {
-        None
-    }
-    /// 不拆线程时由解码线程直接读。
-    fn read_inline(&mut self, pending: Pending) -> Result<RawFrame, String>;
-    /// 刚读回的这一帧要不要静默丢掉（不当作结果发出去，也不当作错误）。
-    ///
-    /// 预热期的纯色帧用这个：把它当错误发给管线会让管线重置解码器，
-    /// 重置又把预热计数清零——纯色帧一直出现就一直重置，永远没有画面。
-    fn take_skip(&mut self) -> bool {
-        false
-    }
-    /// 上一次读回花的时间（显卡表面 → 内存 → 拆平面），取走即清零。
+    /// 上一次 `decode` / `drain` 里花在「读回」上的时间（显卡表面 → 内存 → 拆平面），
+    /// 取走即清零。硬解指标要把这部分单独记：它通常比显卡解码本身贵一个数量级。
     fn take_readback(&mut self) -> Duration {
         Duration::ZERO
     }
@@ -140,6 +100,12 @@ enum Cmd {
     Reset,
     Discard,
     Shutdown,
+}
+
+/// 一次提交在队列里占的槽。
+struct Slot {
+    generation: u64,
+    result: Option<DecoderResult<DecodedPicture>>,
 }
 
 /// 解码线程报告「初始化结果」的地方。
@@ -325,112 +291,81 @@ fn run(
         }
     };
 
-    // 读回（锁显存表面 + 拆平面）比显卡解码贵一个数量级：放在解码线程上，下一帧的提交
-    // 就得白等它。所以解码线程只把样本交出来，读回由另一条线程做；后端不支持拆分时
-    // （返回 `None`）退回解码线程自己读。
-    let (pending_tx, pending_rx) = mpsc::channel::<(u64, Pending)>();
-    let readback_thread = backend.take_reader().map(|mut reader| {
-        let results = results.clone();
-        let timing = Arc::clone(&timing);
-        let wake = Arc::clone(&wake);
-        std::thread::Builder::new()
-            .name("h264-readback".to_owned())
-            .spawn(move || {
-                while let Ok((generation, pending)) = pending_rx.recv() {
-                    let outcome = match pending {
-                        Pending::Failed(reason) => Err(reason),
-                        other => reader.read(other),
-                    };
-                    timing.record_readback(reader.take_readback());
-                    let result = outcome.map(frame_to_picture).map_err(DecoderError::msg);
-                    // 代号跟着结果一起走：作废的那几代由接收端丢。
-                    if results.send((generation, result)).is_err() {
-                        debug!("解码结果没人取了，读回线程结束");
-                        return;
-                    }
-                    wake.notify_one();
-                }
-            })
-    });
-    let threaded = matches!(readback_thread, Some(Ok(_)));
-    if matches!(readback_thread, Some(Err(_))) {
-        warn!("读回线程起不来，这一路退回解码线程自己读回");
-    }
-
-    // 没有读回线程时由解码线程自己读；两种情况下结果都按提交顺序出去
-    // （读回线程是单线程 FIFO，解码线程自己读也是顺序的）。
-    let mut last_generation = 0u64;
+    let mut queue: VecDeque<Slot> = VecDeque::new();
     while let Ok(command) = commands.recv() {
         match command {
             Cmd::Submit {
                 generation: submitted,
                 data,
             } => {
-                last_generation = submitted;
                 let started = Instant::now();
-                let outcome = backend.submit(&data);
-                timing.record(started.elapsed());
-                let pending = match outcome {
-                    Ok(Some(pending)) => Some(pending),
-                    Ok(None) => None,
-                    Err(reason) => Some(Pending::Failed(reason)),
+                let outcome = backend.decode(&data);
+                let elapsed = started.elapsed();
+                let readback = backend.take_readback();
+                timing.record(elapsed.saturating_sub(readback));
+                timing.record_readback(readback);
+                queue.push_back(Slot {
+                    generation: submitted,
+                    result: None,
+                });
+                // 结果按提交顺序归位：后端可以压着不出，也可以晚一拍才吐出早先提交的画面，
+                // 所以只填最早还空着的槽——写死在刚推入的这一格，会把旧画面算到更新的提交头上。
+                let picture = match outcome {
+                    Ok(Decoded::Frame(frame)) => Some(Ok(frame_to_picture(frame))),
+                    Ok(Decoded::Withheld) => None,
+                    Err(reason) => Some(Err(DecoderError::msg(reason))),
                 };
-                if let Some(pending) = pending {
-                    if threaded {
-                        if pending_tx.send((submitted, pending)).is_err() {
-                            debug!("读回线程已退出，解码线程结束");
-                            break;
-                        }
-                    } else {
-                        let read = backend
-                            .read_inline(pending)
-                            .map(frame_to_picture)
-                            .map_err(DecoderError::msg);
-                        timing.record_readback(backend.take_readback());
-                        if backend.take_skip() {
-                            debug!("预热帧静默跳过，不当作结果发给管线");
-                        } else if results.send((submitted, read)).is_err() {
-                            debug!("解码结果没人取了，解码线程结束");
-                            return;
-                        }
-                        wake.notify_one();
-                    }
+                if let Some(result) = picture {
+                    fill(&mut queue, result);
                 }
             }
             Cmd::Flush => {
                 let started = Instant::now();
                 let drained = backend.drain();
-                timing.record(started.elapsed());
-                for pending in drained {
-                    if threaded {
-                        if pending_tx.send((last_generation, pending)).is_err() {
-                            debug!("读回线程已退出，解码线程结束");
-                            return;
-                        }
-                    } else {
-                        let read = backend
-                            .read_inline(pending)
-                            .map(frame_to_picture)
-                            .map_err(DecoderError::msg);
-                        timing.record_readback(backend.take_readback());
-                        if backend.take_skip() {
-                            debug!("预热帧静默跳过，不当作结果发给管线");
-                        } else if results.send((last_generation, read)).is_err() {
-                            debug!("解码结果没人取了，解码线程结束");
-                            return;
-                        }
-                        wake.notify_one();
+                let elapsed = started.elapsed();
+                let readback = backend.take_readback();
+                timing.record(elapsed.saturating_sub(readback));
+                timing.record_readback(readback);
+                for outcome in drained {
+                    if !has_empty_slot(&queue) {
+                        break;
                     }
+                    fill(
+                        &mut queue,
+                        outcome.map(frame_to_picture).map_err(DecoderError::msg),
+                    );
                 }
             }
             Cmd::Reset => {
+                queue.clear();
                 backend.reset();
             }
             // 只清队列不够：后端里还压着的那些帧会在下一次 flush 时被当成后面提交的结果吐出来。
             Cmd::Discard => {
+                queue.clear();
                 backend.discard();
             }
             Cmd::Shutdown => break,
+        }
+
+        // 只有队头填满了才发；接收端已经收摊（解码器被丢弃）时线程跟着结束。
+        let mut sent = false;
+        while let Some(slot) = queue.front() {
+            if slot.result.is_none() {
+                break;
+            }
+            let slot = queue.pop_front().expect("队头刚检查过存在");
+            let result = slot.result.expect("刚检查过有结果");
+            // 代号跟着结果一起走：作废的那几代由接收端丢，线程这边先查后发挡不住交错。
+            if results.send((slot.generation, result)).is_err() {
+                debug!("解码结果没人取了，解码线程结束");
+                return;
+            }
+            sent = true;
+        }
+        if sent {
+            // 结果一到就叫醒会话循环：它立刻 poll，不必等 8ms 的轮询节拍。
+            wake.notify_one();
         }
     }
     debug!("解码线程结束");
@@ -444,6 +379,17 @@ fn frame_to_picture(frame: RawFrame) -> DecodedPicture {
             height,
         } => DecodedPicture::Rgba(DecodedFrame::new(rgba, width, height)),
         RawFrame::Yuv(picture) => DecodedPicture::Yuv420(picture),
+    }
+}
+
+fn has_empty_slot(queue: &VecDeque<Slot>) -> bool {
+    queue.iter().any(|slot| slot.result.is_none())
+}
+
+/// 把结果填进最早的空槽：`Submit` 拿到的结果与 flush 吐出来的帧都按提交顺序对应那些还空着的格。
+fn fill(queue: &mut VecDeque<Slot>, result: DecoderResult<DecodedPicture>) {
+    if let Some(slot) = queue.iter_mut().find(|slot| slot.result.is_none()) {
+        slot.result = Some(result);
     }
 }
 
@@ -593,23 +539,17 @@ mod tests {
     struct Solid;
 
     impl Backend for Solid {
-        fn submit(&mut self, data: &[u8]) -> Result<Option<Pending>, String> {
-            Ok(Some(Pending::sample(marker_frame(16, 16, data))))
+        fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
+            Ok(Decoded::Frame(marker_frame(16, 16, data)))
         }
 
-        fn drain(&mut self) -> Vec<Pending> {
+        fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
             Vec::new()
         }
 
         fn discard(&mut self) {}
 
         fn reset(&mut self) {}
-
-        fn read_inline(&mut self, pending: Pending) -> Result<RawFrame, String> {
-            pending
-                .downcast::<RawFrame>()
-                .ok_or_else(|| "载荷不是画面".to_owned())
-        }
     }
 
     fn solid() -> BackendFactory {
@@ -634,23 +574,17 @@ mod tests {
     struct SolidYuv;
 
     impl Backend for SolidYuv {
-        fn submit(&mut self, data: &[u8]) -> Result<Option<Pending>, String> {
-            Ok(Some(Pending::sample(yuv_marker_frame(16, 16, data))))
+        fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
+            Ok(Decoded::Frame(yuv_marker_frame(16, 16, data)))
         }
 
-        fn drain(&mut self) -> Vec<Pending> {
+        fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
             Vec::new()
         }
 
         fn discard(&mut self) {}
 
         fn reset(&mut self) {}
-
-        fn read_inline(&mut self, pending: Pending) -> Result<RawFrame, String> {
-            pending
-                .downcast::<RawFrame>()
-                .ok_or_else(|| "载荷不是画面".to_owned())
-        }
     }
 
     fn solid_yuv() -> BackendFactory {
@@ -666,20 +600,17 @@ mod tests {
     }
 
     impl Backend for Withholding {
-        fn submit(&mut self, data: &[u8]) -> Result<Option<Pending>, String> {
+        fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
             let frame = marker_frame(16, 16, data);
             if self.held.len() < 3 {
                 self.held.push(frame);
-                return Ok(None);
+                return Ok(Decoded::Withheld);
             }
-            Ok(Some(Pending::sample(frame)))
+            Ok(Decoded::Frame(frame))
         }
 
-        fn drain(&mut self) -> Vec<Pending> {
-            std::mem::take(&mut self.held)
-                .into_iter()
-                .map(Pending::sample)
-                .collect()
+        fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
+            std::mem::take(&mut self.held).into_iter().map(Ok).collect()
         }
 
         fn discard(&mut self) {
@@ -688,12 +619,6 @@ mod tests {
 
         fn reset(&mut self) {
             self.held.clear();
-        }
-
-        fn read_inline(&mut self, pending: Pending) -> Result<RawFrame, String> {
-            pending
-                .downcast::<RawFrame>()
-                .ok_or_else(|| "载荷不是画面".to_owned())
         }
     }
 
@@ -707,24 +632,18 @@ mod tests {
     }
 
     impl Backend for Gated {
-        fn submit(&mut self, data: &[u8]) -> Result<Option<Pending>, String> {
+        fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
             let _ = self.gate.recv();
-            Ok(Some(Pending::sample(marker_frame(16, 16, data))))
+            Ok(Decoded::Frame(marker_frame(16, 16, data)))
         }
 
-        fn drain(&mut self) -> Vec<Pending> {
+        fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
             Vec::new()
         }
 
         fn discard(&mut self) {}
 
         fn reset(&mut self) {}
-
-        fn read_inline(&mut self, pending: Pending) -> Result<RawFrame, String> {
-            pending
-                .downcast::<RawFrame>()
-                .ok_or_else(|| "载荷不是画面".to_owned())
-        }
     }
 
     fn ready(decoder: &mut MfH264Decoder) {
@@ -893,13 +812,16 @@ mod tests {
     }
 
     impl Backend for OneLate {
-        fn submit(&mut self, data: &[u8]) -> Result<Option<Pending>, String> {
+        fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
             let previous = self.held.replace(marker_frame(16, 16, data));
-            Ok(previous.map(Pending::sample))
+            match previous {
+                Some(frame) => Ok(Decoded::Frame(frame)),
+                None => Ok(Decoded::Withheld),
+            }
         }
 
-        fn drain(&mut self) -> Vec<Pending> {
-            self.held.take().into_iter().map(Pending::sample).collect()
+        fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
+            self.held.take().into_iter().map(Ok).collect()
         }
 
         fn discard(&mut self) {
@@ -908,12 +830,6 @@ mod tests {
 
         fn reset(&mut self) {
             self.held = None;
-        }
-
-        fn read_inline(&mut self, pending: Pending) -> Result<RawFrame, String> {
-            pending
-                .downcast::<RawFrame>()
-                .ok_or_else(|| "载荷不是画面".to_owned())
         }
     }
 
@@ -1043,23 +959,17 @@ mod tests {
     struct Slow;
 
     impl Backend for Slow {
-        fn submit(&mut self, data: &[u8]) -> Result<Option<Pending>, String> {
+        fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
             std::thread::sleep(Duration::from_millis(2));
-            Ok(Some(Pending::sample(marker_frame(16, 16, data))))
+            Ok(Decoded::Frame(marker_frame(16, 16, data)))
         }
 
-        fn drain(&mut self) -> Vec<Pending> {
+        fn drain(&mut self) -> Vec<Result<RawFrame, String>> {
             Vec::new()
         }
 
         fn discard(&mut self) {}
 
         fn reset(&mut self) {}
-
-        fn read_inline(&mut self, pending: Pending) -> Result<RawFrame, String> {
-            pending
-                .downcast::<RawFrame>()
-                .ok_or_else(|| "载荷不是画面".to_owned())
-        }
     }
 }

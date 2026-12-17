@@ -467,7 +467,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         if ui
                             .checkbox(
                                 &mut app.data.settings.low_latency_display,
-                                egui::RichText::new("低延迟界面（重绘节拍减半）").size(LABEL_SIZE),
+                                egui::RichText::new("低延迟显示（关闭垂直同步）").size(LABEL_SIZE),
                             )
                             .changed()
                         {
@@ -475,8 +475,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                         ui.add_space(4.0);
                         ui.label(caption(concat!(
-                            "把界面重绘的合并窗口从 16ms 收到 8ms：画面最多晚半个节拍而不是一个。",
-                            "垂直同步保持开启（关掉它在部分机器上会整屏黑掉）。",
+                            "画面一到就上屏，不再等下一个刷新周期（60Hz 下最多省 16.7ms），",
+                            "同时把界面重绘的合并窗口从 16ms 收到 8ms。代价是可能出现撕裂。",
                             "改完重启程序生效。"
                         )));
                         ui.add_space(10.0);
