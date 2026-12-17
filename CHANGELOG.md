@@ -5,6 +5,23 @@
 看得见的东西升次版本号；**修一个小 bug 也升一次号，走补丁位（`0.2.0` → `0.2.1`）**，让「这次到底
 改了什么」在角标上就能看出来。
 
+## 0.20.2 — 2026-12-17
+
+### 修复
+
+- **修掉 0.20.1 引入的画面花屏/马赛克**：staging 读回固定拷纹理的第 0 个子资源，而视频解码器
+  常把不同帧放在 `Texture2DArray` 的不同层——于是拷到的是别的帧。现在用
+  `IMFDXGIBuffer::GetSubresourceIndex` 取这一帧所在的层再拷。
+- **自检加一道安全网**：同一帧分别用 staging 与 `Lock2DSize` 各读一遍，两者不一致就判自检失败、
+  这一路不宣告 AVC（宁可退回 ClearCodec，也绝不把花屏的画面交出去）。
+
+### 验证
+
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace`（390 项：core 45 / rdp 230 / ui 115）、release 构建全绿。
+- 探针实测 win10-1（RTX 3090 Ti）：能力集 V10.6（avc420+avc444），自检通过（含两条读回路径
+  一致性校验），overdue=0；导出的 1280×1024 画面逐块核对，颜色与位置都正确、不再有马赛克。
+
 ## 0.20.1 — 2026-12-17
 
 ### 修复 / 优化
