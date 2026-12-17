@@ -308,6 +308,7 @@ fn open(
         needs_discontinuity: false,
         frame_size: None,
         timestamp: 0,
+        warmup: WARMUP_FRAMES,
         codec,
         output,
         read_ctx: ReadContext {
@@ -377,6 +378,51 @@ impl Drop for OutputBuffers {
 /// 那正是「一开软件 CPU 高一阵」的另一半。
 static WINNER: OnceLock<GUID> = OnceLock::new();
 
+/// 新码流开头当作「预热」的帧数：这几帧里读到一整片纯色就整帧丢掉（见 [`MfBackend::read_inline`]）。
+const WARMUP_FRAMES: u32 = 4;
+
+/// 这一帧是不是一整片纯色（RGBA 与 YUV 两种形式都认）。
+///
+/// 采样四角与中心五个位置：整片纯红的预热帧在哪都一样；正常画面里五个点同一个颜色的
+/// 概率很低，就算真巧了也只是丢一帧，下一帧马上到。
+fn is_flat(frame: &RawFrame) -> bool {
+    let (w, h) = match frame {
+        RawFrame::Rgba { width, height, .. } => (*width as usize, *height as usize),
+        RawFrame::Yuv(picture) => (usize::from(picture.width()), usize::from(picture.height())),
+    };
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let corners = [
+        (0usize, 0usize),
+        (w - 1, 0),
+        (0, h - 1),
+        (w - 1, h - 1),
+        (w / 2, h / 2),
+    ];
+    // 逐点取颜色：RGBA 取 RGB 三通道，YUV 取亮度值当灰度。
+    let color = |x: usize, y: usize| -> Option<[u8; 3]> {
+        match frame {
+            RawFrame::Rgba { rgba, width, .. } => {
+                let base = (y * *width as usize + x) * 4;
+                rgba.get(base + 2)
+                    .map(|_| [rgba[base], rgba[base + 1], rgba[base + 2]])
+            }
+            RawFrame::Yuv(picture) => picture
+                .luma_row(y)
+                .and_then(|row| row.get(x))
+                .map(|&value| [value, value, value]),
+        }
+    };
+    let first = match color(corners[0].0, corners[0].1) {
+        Some(value) => value,
+        None => return false,
+    };
+    corners[1..]
+        .iter()
+        .all(|&(x, y)| color(x, y) == Some(first))
+}
+
 /// 诊断计数：建设备、自检的实际次数。用来确认多路连接时确实复用了。
 #[cfg(test)]
 pub(crate) static DEVICE_CREATIONS: AtomicU64 = AtomicU64::new(0);
@@ -412,6 +458,8 @@ pub(crate) struct MfBackend {
     output: OutputMode,
     /// 读回那一半（staging 纹理 + 显卡上下文 + 最近一次读回耗时）。
     read_ctx: ReadContext,
+    /// 新码流头几帧的预热计数：这几帧里读到一片纯色就整帧丢掉（见 `read_inline`）。
+    warmup: u32,
     /// 设备管理器与显卡设备要活到解码器收摊：解码器内部持有它们的引用。
     _manager: IMFDXGIDeviceManager,
     _device: ID3D11Device,
@@ -1150,6 +1198,33 @@ fn frames_match(a: &RawFrame, b: &RawFrame) -> bool {
     }
 }
 
+/// 预热帧过滤：一整片纯色的画面要被认出来（连接初期解码器还没吃够参考帧时会输出这种帧）。
+#[test]
+fn a_single_color_frame_is_recognized_as_flat() {
+    let mut rgba = vec![0u8; 64 * 64 * 4];
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&[255, 0, 0, 255]);
+    }
+    assert!(is_flat(&RawFrame::Rgba {
+        rgba,
+        width: 64,
+        height: 64,
+    }));
+
+    // 正常画面：四个角颜色不同。
+    let mut varied = vec![0u8; 64 * 64 * 4];
+    for (index, pixel) in varied.chunks_exact_mut(4).enumerate() {
+        let x = index % 64;
+        let y = index / 64;
+        pixel.copy_from_slice(&[(x * 4) as u8, (y * 4) as u8, 0, 255]);
+    }
+    assert!(!is_flat(&RawFrame::Rgba {
+        rgba: varied,
+        width: 64,
+        height: 64,
+    }));
+}
+
 /// 自检用：这一帧画面不是一片黑（RGBA 与 YUV 两种形式都认）。
 fn has_content(frame: &RawFrame) -> bool {
     match frame {
@@ -1245,6 +1320,16 @@ impl Backend for MfBackend {
         let started = std::time::Instant::now();
         let frame = self.read_ctx.read_frame(&sample.0, width, height, true)?;
         self.read_ctx.last_readback = started.elapsed();
+        if self.warmup > 0 {
+            self.warmup -= 1;
+            // 连接刚开始的那几帧里，解码器还没吃够参考帧，读出来常常是一整片纯色（实测先是纯红、
+            // 再恢复正常）。整帧只有一个颜色的画面没有信息量，丢掉它比让使用者看见一屏红好：
+            // 下一帧马上就到。
+            if is_flat(&frame) {
+                debug!("预热帧是一整片纯色，丢掉");
+                return Err("预热帧".to_owned());
+            }
+        }
         Ok(frame)
     }
 
@@ -1256,6 +1341,7 @@ impl Backend for MfBackend {
         // 与 `reset` 的分别就在这里：参数集留着，下一条码流的关键帧还指望着它。
         // 但压着的帧必须扔掉，否则它会在下一次 flush 时顶掉后面那次提交的结果。
         self.need_keyframe = true;
+        self.warmup = WARMUP_FRAMES;
         // FLUSH 把流里压着的数据清掉，下一个样本按新流开头处理：DRAIN 留下的 discontinuity
         // 要求随之作废（再带上去反而是在告诉解码器它接在别的流段后面）。
         self.needs_discontinuity = false;
@@ -1266,6 +1352,7 @@ impl Backend for MfBackend {
 
     fn reset(&mut self) {
         self.need_keyframe = true;
+        self.warmup = WARMUP_FRAMES;
         self.needs_discontinuity = false;
         self.parameters.clear();
         self.frame_size = None;
