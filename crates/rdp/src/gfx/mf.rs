@@ -605,14 +605,22 @@ impl MfBackend {
         Ok(())
     }
 
-    /// 自检用：检查样本缓冲确实是我们的显卡设备上的纹理，再读成 RGBA。
+    /// 自检用：检查样本缓冲确实是我们的显卡设备上的纹理，再读成画面。
+    ///
+    /// 顺带当 staging 路径的安全网：同一帧分别用 staging 与 `Lock2DSize` 读一遍，
+    /// 两者不一致就判自检失败——宁可这一路不用硬解，也绝不能把花屏的画面交出去。
     fn checked_frame(&mut self, sample: &IMFSample) -> Result<RawFrame, String> {
         // SAFETY: 样本在调用期间有效。
         let buffer = unsafe { sample.GetBufferByIndex(0) }.map_err(describe)?;
         if !is_our_device_buffer(&buffer, &self._device)? {
             return Err("自检帧不是我们显卡设备上的纹理".to_owned());
         }
-        self.read_nv12(sample)
+        let staged = self.read_nv12(sample)?;
+        let locked = self.read_nv12_lock2d_only(sample)?;
+        if !frames_match(&staged, &locked) {
+            return Err("staging 读回与 Lock2DSize 读到的不是同一帧".to_owned());
+        }
+        Ok(staged)
     }
 
     fn output_size(&self) -> Result<(usize, usize), String> {
@@ -745,8 +753,21 @@ impl MfBackend {
         }
     }
 
-    /// 把样本里的 NV12 画面读成 RGBA 或 YUV 平面。
+    /// 把样本里的 NV12 画面读成 RGBA 或 YUV 平面（优先走自己的 staging 纹理）。
     fn read_nv12(&mut self, sample: &IMFSample) -> Result<RawFrame, String> {
+        self.read_nv12_with(sample, true)
+    }
+
+    /// 只走 MF 的 `Lock2DSize`：自检拿它当参照，确认 staging 路径读到的确实是同一帧。
+    fn read_nv12_lock2d_only(&mut self, sample: &IMFSample) -> Result<RawFrame, String> {
+        self.read_nv12_with(sample, false)
+    }
+
+    fn read_nv12_with(
+        &mut self,
+        sample: &IMFSample,
+        allow_staging: bool,
+    ) -> Result<RawFrame, String> {
         // SAFETY: 样本在调用期间有效；两条分支都在解锁之后才返回。
         let buffer = unsafe { sample.GetBufferByIndex(0) }.map_err(describe)?;
         let (width, height) = self.output_size()?;
@@ -759,12 +780,14 @@ impl MfBackend {
         let output = self.output;
         // 先走自己的 staging 纹理（复用同一块，省掉 MF 每帧重新准备的开销）；
         // 拿不到显存纹理时退回 MF 的 `Lock2DSize`。
-        if let Some(frame) =
-            self.read_via_staging(&buffer, width, coded_rows, |data, stride, luma_rows| {
-                convert_frame(output, width, height, data, stride, luma_rows)
-            })?
-        {
-            return Ok(frame);
+        if allow_staging {
+            if let Some(frame) =
+                self.read_via_staging(&buffer, width, coded_rows, |data, stride, luma_rows| {
+                    convert_frame(output, width, height, data, stride, luma_rows)
+                })?
+            {
+                return Ok(frame);
+            }
         }
         // 锁住显存表面后直接换算：不再先整块拷出 NV12 再转换，少一遍整帧内存往返
         // （1080p 一帧约 3MB，解码线程里每帧都跑）。
@@ -799,6 +822,10 @@ impl MfBackend {
         }
         // SAFETY: `GetResource` 成功时给出一个持有引用的接口指针，交给 `ID3D11Texture2D` 管理。
         let source = unsafe { <ID3D11Texture2D as Interface>::from_raw(raw) };
+        // 这一帧在纹理里的哪个子资源：视频解码器常把不同帧放在 Texture2DArray 的不同层，
+        // 固定拷第 0 层会拿到别的帧——画面就是从这里开始花的。
+        // SAFETY: 只读一个属性。
+        let subresource = unsafe { dxgi.GetSubresourceIndex() }.unwrap_or(0);
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: 描述写进本函数里的局部变量。
         unsafe { source.GetDesc(&mut desc) };
@@ -848,8 +875,16 @@ impl MfBackend {
         // 资源会**静默不拷贝**，staging 留着一片零、自检就会读出全黑。这里按子资源拷第 0 层。
         // SAFETY: 两者都是有效纹理；只读源。
         unsafe {
-            self.context
-                .CopySubresourceRegion(&staging.texture, 0, 0, 0, 0, &source, 0, None)
+            self.context.CopySubresourceRegion(
+                &staging.texture,
+                0,
+                0,
+                0,
+                0,
+                &source,
+                subresource,
+                None,
+            )
         };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: 映射结果写进本函数里的局部变量；解除映射前这段内存一直有效。
@@ -1026,6 +1061,47 @@ fn convert_frame(
         OutputMode::Yuv => convert::nv12_to_planes(data, stride, width, height, luma_rows)
             .map(RawFrame::Yuv)
             .ok_or_else(|| "解码出来的 NV12 缓冲比画面小".to_owned()),
+    }
+}
+
+/// 自检用：两条读回路径读到的是不是同一帧（逐行比较）。
+fn frames_match(a: &RawFrame, b: &RawFrame) -> bool {
+    match (a, b) {
+        (
+            RawFrame::Rgba {
+                rgba: x,
+                width: w1,
+                height: h1,
+            },
+            RawFrame::Rgba {
+                rgba: y,
+                width: w2,
+                height: h2,
+            },
+        ) => w1 == w2 && h1 == h2 && x == y,
+        (RawFrame::Yuv(x), RawFrame::Yuv(y)) => {
+            if x.width() != y.width() || x.height() != y.height() {
+                return false;
+            }
+            for row in 0..usize::from(x.height()) {
+                match (x.luma_row(row), y.luma_row(row)) {
+                    (Some(p), Some(q)) if p == q => {}
+                    _ => return false,
+                }
+            }
+            for row in 0..usize::from(x.height()).div_ceil(2) {
+                match (x.u_row(row), y.u_row(row)) {
+                    (Some(p), Some(q)) if p == q => {}
+                    _ => return false,
+                }
+                match (x.v_row(row), y.v_row(row)) {
+                    (Some(p), Some(q)) if p == q => {}
+                    _ => return false,
+                }
+            }
+            true
+        }
+        _ => false,
     }
 }
 
