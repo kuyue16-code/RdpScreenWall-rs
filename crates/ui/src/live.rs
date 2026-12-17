@@ -205,7 +205,7 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
 }
 
 /// 放大视图标题旁的字段，按固定顺序返回，调用方逐列渲染做对齐：
-/// 下行 / 上行 / 解码 / 硬解 / 发布 / 输入 / 上屏。
+/// 下行 / 上行 / 解码 / 硬解 / 读回 / 发布 / 输入 / 上屏。
 ///
 /// 画质、线路压缩、图形管线与本机硬解的可用性不在这行（标题空间有限），仍看悬停提示与格子。
 pub fn metrics_fields(
@@ -223,6 +223,10 @@ pub fn metrics_fields(
                 stats.setup.hardware_decode_available,
                 stats.timings.hardware_decode
             )
+        ),
+        format!(
+            "读回 {}",
+            format_stage_timing(stats.timings.hardware_readback)
         ),
         format!("发布 {}", format_stage_timing(stats.timings.publish)),
         format!("输入 {}", format_stage_timing(stats.timings.input)),
@@ -1269,14 +1273,15 @@ mod tests {
         stats.setup.hardware_decode_note = "没有显卡解码器";
         stats.timings.hardware_decode = Timing::default();
         let fields = metrics_fields(&stats, None, BitrateUnit::Megabits);
-        assert_eq!(fields.len(), 7);
+        assert_eq!(fields.len(), 8);
         assert!(fields[0].starts_with("下行 "), "{:?}", fields[0]);
         assert!(fields[1].starts_with("上行 "), "{:?}", fields[1]);
         assert!(fields[2].starts_with("解码 "), "{:?}", fields[2]);
         assert_eq!(fields[3], "硬解 不可用");
-        assert!(fields[4].starts_with("发布 "), "{:?}", fields[4]);
-        assert!(fields[5].starts_with("输入 "), "{:?}", fields[5]);
-        assert!(fields[6].starts_with("上屏 "), "{:?}", fields[6]);
+        assert!(fields[4].starts_with("读回 "), "{:?}", fields[4]);
+        assert!(fields[5].starts_with("发布 "), "{:?}", fields[5]);
+        assert!(fields[6].starts_with("输入 "), "{:?}", fields[6]);
+        assert!(fields[7].starts_with("上屏 "), "{:?}", fields[7]);
         assert!(
             !fields
                 .iter()

@@ -59,6 +59,9 @@ windows = { version = "0.101.0", features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Dxgi",
+    # 读回用的 staging 纹理描述（`D3D11_TEXTURE2D_DESC` / `DXGI_FORMAT` / `DXGI_SAMPLE_DESC`）
+    # 都在这个 feature 后面。
+    "Win32_Graphics_Dxgi_Common",
     "Win32_System_Com",
 ] }
 

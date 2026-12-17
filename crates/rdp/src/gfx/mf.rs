@@ -21,9 +21,11 @@ use tracing::debug;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-    ID3D11Texture2D,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
     IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
@@ -292,6 +294,11 @@ fn open(
     unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }
         .map_err(|error| format!("通知解码器开始流式处理失败：{error}"))?;
 
+    // 读回要用的立即上下文：只在解码线程上用，不跨线程。
+    // SAFETY: 设备在本函数内有效；上下文由后端持有到收摊。
+    let context = unsafe { device.GetImmediateContext() }
+        .map_err(|error| format!("取显卡立即上下文失败：{error}"))?;
+
     Ok(MfBackend {
         transform,
         provides_samples,
@@ -304,6 +311,8 @@ fn open(
         last_readback: std::time::Duration::ZERO,
         codec,
         output,
+        staging: None,
+        context,
         _manager: manager.clone(),
         _device: device.clone(),
     })
@@ -398,9 +407,25 @@ pub(crate) struct MfBackend {
     codec: Codec,
     /// 交出去的是 RGBA 还是 YUV 平面。
     output: OutputMode,
+    /// 复用的 staging 纹理（尺寸/格式不变就一直用同一块）。
+    staging: Option<Staging>,
+    /// 立即上下文：只在解码线程上用。
+    context: ID3D11DeviceContext,
     /// 设备管理器与显卡设备要活到解码器收摊：解码器内部持有它们的引用。
     _manager: IMFDXGIDeviceManager,
     _device: ID3D11Device,
+}
+
+/// 读回用的 staging 纹理：解码器输出的是 `DEFAULT` 用法的显存纹理，CPU 读不了，
+/// 必须先 `CopyResource` 到 `STAGING` 再 `Map`。
+///
+/// MF 自己的 `Lock2DSize` 每次都重新走一遍这套流程；这里把 staging 纹理留着复用
+/// （只换尺寸/格式时重建），少掉每帧的分配与初始化。
+struct Staging {
+    texture: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
 }
 
 impl MfBackend {
@@ -581,7 +606,7 @@ impl MfBackend {
     }
 
     /// 自检用：检查样本缓冲确实是我们的显卡设备上的纹理，再读成 RGBA。
-    fn checked_frame(&self, sample: &IMFSample) -> Result<RawFrame, String> {
+    fn checked_frame(&mut self, sample: &IMFSample) -> Result<RawFrame, String> {
         // SAFETY: 样本在调用期间有效。
         let buffer = unsafe { sample.GetBufferByIndex(0) }.map_err(describe)?;
         if !is_our_device_buffer(&buffer, &self._device)? {
@@ -720,8 +745,8 @@ impl MfBackend {
         }
     }
 
-    /// 把样本里的 NV12 画面读成 RGBA。
-    fn read_nv12(&self, sample: &IMFSample) -> Result<RawFrame, String> {
+    /// 把样本里的 NV12 画面读成 RGBA 或 YUV 平面。
+    fn read_nv12(&mut self, sample: &IMFSample) -> Result<RawFrame, String> {
         // SAFETY: 样本在调用期间有效；两条分支都在解锁之后才返回。
         let buffer = unsafe { sample.GetBufferByIndex(0) }.map_err(describe)?;
         let (width, height) = self.output_size()?;
@@ -732,6 +757,15 @@ impl MfBackend {
         // 之后；可见高度是 SPS 裁剪后的值，拿它去算色度偏移会把色度读早。
         let coded_rows = height.div_ceil(16) * 16;
         let output = self.output;
+        // 先走自己的 staging 纹理（复用同一块，省掉 MF 每帧重新准备的开销）；
+        // 拿不到显存纹理时退回 MF 的 `Lock2DSize`。
+        if let Some(frame) =
+            self.read_via_staging(&buffer, width, coded_rows, |data, stride, luma_rows| {
+                convert_frame(output, width, height, data, stride, luma_rows)
+            })?
+        {
+            return Ok(frame);
+        }
         // 锁住显存表面后直接换算：不再先整块拷出 NV12 再转换，少一遍整帧内存往返
         // （1080p 一帧约 3MB，解码线程里每帧都跑）。
         with_locked_nv12(
@@ -739,19 +773,112 @@ impl MfBackend {
             width,
             coded_rows,
             height,
-            |data, stride, luma_rows| match output {
-                OutputMode::Rgba => convert::nv12_to_rgba(data, stride, width, height, luma_rows)
-                    .map(|rgba| RawFrame::Rgba {
-                        rgba,
-                        width: u32::try_from(width).unwrap_or(u32::MAX),
-                        height: u32::try_from(height).unwrap_or(u32::MAX),
-                    })
-                    .ok_or_else(|| "解码出来的 NV12 缓冲比画面小".to_owned()),
-                OutputMode::Yuv => convert::nv12_to_planes(data, stride, width, height, luma_rows)
-                    .map(RawFrame::Yuv)
-                    .ok_or_else(|| "解码出来的 NV12 缓冲比画面小".to_owned()),
-            },
+            |data, stride, luma_rows| convert_frame(output, width, height, data, stride, luma_rows),
         )
+    }
+
+    /// 用自己复用的 staging 纹理读回：解码器输出是显存纹理，CPU 读不了，
+    /// 先 `CopyResource` 到 `STAGING` 再 `Map`。拿不到显存纹理时返回 `Ok(None)`，
+    /// 由调用方退回 MF 的 `Lock2DSize`。
+    fn read_via_staging(
+        &mut self,
+        buffer: &IMFMediaBuffer,
+        width: usize,
+        luma_rows: usize,
+        convert: impl FnOnce(&[u8], usize, usize) -> Result<RawFrame, String>,
+    ) -> Result<Option<RawFrame>, String> {
+        let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() else {
+            return Ok(None);
+        };
+        let mut raw: *mut core::ffi::c_void = null_mut();
+        // SAFETY: 只要纹理接口；`raw` 指向本函数里的局部变量。
+        unsafe { dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw) }
+            .map_err(|error| format!("取输出纹理失败：{error}"))?;
+        if raw.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `GetResource` 成功时给出一个持有引用的接口指针，交给 `ID3D11Texture2D` 管理。
+        let source = unsafe { <ID3D11Texture2D as Interface>::from_raw(raw) };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: 描述写进本函数里的局部变量。
+        unsafe { source.GetDesc(&mut desc) };
+
+        let stale = match &self.staging {
+            Some(staging) => {
+                staging.width != desc.Width
+                    || staging.height != desc.Height
+                    || staging.format != desc.Format
+            }
+            None => true,
+        };
+        if stale {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut texture: Option<ID3D11Texture2D> = None;
+            // SAFETY: 描述与输出指针都指向本函数里的局部变量。
+            unsafe {
+                self._device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut texture))
+            }
+            .map_err(|error| format!("建读回用 staging 纹理失败：{error}"))?;
+            let texture = texture.ok_or_else(|| "没有拿到 staging 纹理".to_owned())?;
+            self.staging = Some(Staging {
+                texture,
+                width: desc.Width,
+                height: desc.Height,
+                format: desc.Format,
+            });
+        }
+        let staging = self.staging.as_ref().expect("刚建好或复用");
+
+        // 源可能是 Texture2DArray（视频解码器常按层输出），`CopyResource` 对形状不一致的
+        // 资源会**静默不拷贝**，staging 留着一片零、自检就会读出全黑。这里按子资源拷第 0 层。
+        // SAFETY: 两者都是有效纹理；只读源。
+        unsafe {
+            self.context
+                .CopySubresourceRegion(&staging.texture, 0, 0, 0, 0, &source, 0, None)
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: 映射结果写进本函数里的局部变量；解除映射前这段内存一直有效。
+        unsafe {
+            self.context
+                .Map(&staging.texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .map_err(|error| format!("映射 staging 纹理失败：{error}"))?;
+        let row_pitch = usize::try_from(mapped.RowPitch).unwrap_or(0);
+        let rows = usize::try_from(desc.Height).unwrap_or(0);
+        // NV12：亮度平面占 `Height` 行，色度平面紧跟其后占 `Height / 2` 行。
+        let length = row_pitch.saturating_mul(rows).saturating_mul(3) / 2;
+        let pitch = i32::try_from(row_pitch).unwrap_or(i32::MAX);
+        // SAFETY: 映射期间只读这段内存；切片只在解除映射之前使用。
+        let outcome = unsafe {
+            nv12_slice(
+                mapped.pData as *mut u8,
+                mapped.pData as *mut u8,
+                u32::try_from(length).unwrap_or(u32::MAX),
+                pitch,
+                width,
+                luma_rows,
+            )
+            .and_then(|(data, stride)| convert(data, stride, luma_rows))
+        };
+        // 读没读成都得解除映射：留着不放，下一帧就映射不上。
+        // SAFETY: 映射由上面那次 `Map` 建立，这里成对解除。
+        unsafe { self.context.Unmap(&staging.texture, 0) };
+        outcome.map(Some)
     }
 }
 
@@ -877,6 +1004,29 @@ fn is_our_device_buffer(buffer: &IMFMediaBuffer, device: &ID3D11Device) -> Resul
         return Ok(false);
     };
     Ok(theirs.as_raw() == device.as_raw())
+}
+
+/// 把锁住的 NV12 换算成后端要交出去的形式（RGBA 或 YUV 平面）。
+fn convert_frame(
+    output: OutputMode,
+    width: usize,
+    height: usize,
+    data: &[u8],
+    stride: usize,
+    luma_rows: usize,
+) -> Result<RawFrame, String> {
+    match output {
+        OutputMode::Rgba => convert::nv12_to_rgba(data, stride, width, height, luma_rows)
+            .map(|rgba| RawFrame::Rgba {
+                rgba,
+                width: u32::try_from(width).unwrap_or(u32::MAX),
+                height: u32::try_from(height).unwrap_or(u32::MAX),
+            })
+            .ok_or_else(|| "解码出来的 NV12 缓冲比画面小".to_owned()),
+        OutputMode::Yuv => convert::nv12_to_planes(data, stride, width, height, luma_rows)
+            .map(RawFrame::Yuv)
+            .ok_or_else(|| "解码出来的 NV12 缓冲比画面小".to_owned()),
+    }
 }
 
 /// 自检用：这一帧画面不是一片黑（RGBA 与 YUV 两种形式都认）。
