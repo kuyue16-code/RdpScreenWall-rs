@@ -581,8 +581,12 @@ fn display_column(ui: &mut egui::Ui, dialog: &mut HostDialog) {
     field(ui, "其他显示设置", |ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 9.0;
-            ui.checkbox(&mut dialog.profile.show_connection_bar, "显示顶部连接栏");
-            ui.checkbox(&mut dialog.profile.start_focused, "启动时自动放大查看");
+            theme::checkbox_with_state(
+                ui,
+                &mut dialog.profile.show_connection_bar,
+                "显示顶部连接栏",
+            );
+            theme::checkbox_with_state(ui, &mut dialog.profile.start_focused, "启动时自动放大查看");
         });
     });
 

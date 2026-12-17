@@ -158,6 +158,25 @@ fn format_upload_timing(timing: Option<Timing>) -> String {
     }
 }
 
+/// 一帧从「解包」到「上屏」各段耗时之和（窗口内的平均值相加）。
+///
+/// 不含「输入」：键鼠走独立线程，不在这一帧的链路上。各段的 `max` 不会同时发生，
+/// 所以这里把 `max` 也直接相加，表示最坏情况的上界而不是实测值。
+fn total_timing(stats: &SessionStats, upload: Option<Timing>) -> Timing {
+    let parts = [
+        stats.timings.decode,
+        stats.timings.hardware_decode,
+        stats.timings.hardware_readback,
+        stats.timings.publish,
+        upload.unwrap_or_default(),
+    ];
+    let sum = |pick: fn(&Timing) -> u32| -> u64 { parts.iter().map(|t| u64::from(pick(t))).sum() };
+    Timing {
+        avg_us: u32::try_from(sum(|t| t.avg_us)).unwrap_or(u32::MAX),
+        max_us: u32::try_from(sum(|t| t.max_us)).unwrap_or(u32::MAX),
+    }
+}
+
 /// 悬停时把上下行拆开：屏幕上那一个带宽是两者之和，不说明容易被看成只有下行。
 ///
 /// 顺带报出这一路连接实际谈定的画质、线路压缩与图形管线。
@@ -192,7 +211,7 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
         stats.timings.hardware_decode,
     );
     format!(
-        "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{}\n{}\n{}\n解码 {} · 硬解 {} · 读回 {} · 发布 {} · 输入 {} · 上屏 {}",
+        "下行 {} · 上行 {} · 画质 {}（{} 位色）· 线路压缩{}\n{}\n{}\n解码 {} · 硬解 {} · 读回 {} · 发布 {} · 输入 {} · 上屏 {} · 总计 {}",
         format_bitrate(stats.rx_bps, unit),
         format_bitrate(stats.tx_bps, unit),
         stats.setup.quality,
@@ -210,6 +229,7 @@ pub fn metrics_tooltip(stats: &SessionStats, upload: Option<Timing>, unit: Bitra
         format_stage_timing(stats.timings.publish),
         format_stage_timing(stats.timings.input),
         format_upload_timing(upload),
+        format_stage_timing(total_timing(stats, upload)),
     )
 }
 
@@ -240,6 +260,7 @@ pub fn metrics_fields(
         format!("发布 {}", format_stage_timing(stats.timings.publish)),
         format!("输入 {}", format_stage_timing(stats.timings.input)),
         format!("上屏 {}", format_upload_timing(upload)),
+        format!("总计 {}", format_stage_timing(total_timing(stats, upload))),
     ]
 }
 
@@ -892,7 +913,7 @@ mod tests {
                 None,
                 BitrateUnit::Megabits
             ),
-            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 本秒无帧 · 读回 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 3.0Mbps · 上行 1.0Mbps · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 本秒无帧 · 读回 -- · 发布 -- · 输入 -- · 上屏 -- · 总计 --"
         );
         assert_eq!(
             metrics_tooltip(
@@ -900,7 +921,7 @@ mod tests {
                 None,
                 BitrateUnit::Megabytes
             ),
-            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 本秒无帧 · 读回 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 375KB/s · 上行 125KB/s · 画质 高清（24 位色）· 线路压缩已开启\n图形管线：已请求 · 远端已支持\n本机硬解：可用\n解码 -- · 硬解 本秒无帧 · 读回 -- · 发布 -- · 输入 -- · 上屏 -- · 总计 --"
         );
     }
 
@@ -920,7 +941,7 @@ mod tests {
         };
         assert_eq!(
             metrics_tooltip(&sample, None, BitrateUnit::Megabits),
-            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭\n图形管线：未启用\n本机硬解：不可用\n解码 -- · 硬解 不可用 · 读回 -- · 发布 -- · 输入 -- · 上屏 --"
+            "下行 0bps · 上行 0bps · 画质 流畅（16 位色）· 线路压缩已关闭\n图形管线：未启用\n本机硬解：不可用\n解码 -- · 硬解 不可用 · 读回 -- · 发布 -- · 输入 -- · 上屏 -- · 总计 --"
         );
     }
 
@@ -1282,7 +1303,7 @@ mod tests {
         stats.setup.hardware_decode_note = "没有显卡解码器";
         stats.timings.hardware_decode = Timing::default();
         let fields = metrics_fields(&stats, None, BitrateUnit::Megabits);
-        assert_eq!(fields.len(), 8);
+        assert_eq!(fields.len(), 9);
         assert!(fields[0].starts_with("下行 "), "{:?}", fields[0]);
         assert!(fields[1].starts_with("上行 "), "{:?}", fields[1]);
         assert!(fields[2].starts_with("解码 "), "{:?}", fields[2]);
@@ -1291,6 +1312,7 @@ mod tests {
         assert!(fields[5].starts_with("发布 "), "{:?}", fields[5]);
         assert!(fields[6].starts_with("输入 "), "{:?}", fields[6]);
         assert!(fields[7].starts_with("上屏 "), "{:?}", fields[7]);
+        assert!(fields[8].starts_with("总计 "), "{:?}", fields[8]);
         assert!(
             !fields
                 .iter()

@@ -175,6 +175,28 @@ pub fn apply_fonts(ctx: &egui::Context) {
     ctx.style_mut_of(egui::Theme::Light, scale);
 }
 
+/// 带「已开启 / 已关闭」状态文字的勾选框。
+///
+/// 暗色主题里方块中的勾不够显眼：文字旁直接写出这个开关现在开着还是关着。
+/// 返回 `Response`，调用方照常按 `.changed()` 判断有没有被改。
+pub fn checkbox_with_state(
+    ui: &mut egui::Ui,
+    value: &mut bool,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        let response = ui.checkbox(value, text);
+        let (state, color) = if *value {
+            ("已开启", SUCCESS)
+        } else {
+            ("已关闭", TEXT_FAINT)
+        };
+        ui.label(egui::RichText::new(state).size(size::AUX).color(color));
+        response
+    })
+    .inner
+}
+
 pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
     visuals.panel_fill = BG;

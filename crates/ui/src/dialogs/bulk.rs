@@ -119,13 +119,11 @@ fn body(ui: &mut egui::Ui, app: &mut App, dialog: &mut BulkDialog, action: &mut 
     });
 
     ui.horizontal(|ui| {
-        if ui
-            .checkbox(&mut dialog.skip_duplicates, "跳过重复主机")
-            .changed()
+        if theme::checkbox_with_state(ui, &mut dialog.skip_duplicates, "跳过重复主机").changed()
         {
             refresh(dialog, &app.data.profiles);
         }
-        ui.checkbox(&mut dialog.auto_connect, "导入后自动连接");
+        theme::checkbox_with_state(ui, &mut dialog.auto_connect, "导入后自动连接");
     });
 
     ui.add_space(6.0);

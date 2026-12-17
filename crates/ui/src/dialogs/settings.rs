@@ -307,22 +307,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     // ── 连接 ─────────────────────────────────────────────────
                     section_header(ui, "连接", "启动、证书与声音的默认行为。");
                     card(ui, |ui| {
-                        if ui
-                            .checkbox(
-                                &mut app.data.settings.auto_connect_on_startup,
-                                egui::RichText::new("启动时自动连接全部主机").size(LABEL_SIZE),
-                            )
-                            .changed()
+                        if theme::checkbox_with_state(ui, &mut app.data.settings.auto_connect_on_startup, egui::RichText::new("启动时自动连接全部主机").size(LABEL_SIZE)).changed()
                         {
                             changed = true;
                         }
                         ui.add_space(6.0);
-                        if ui
-                            .checkbox(
-                                &mut app.data.settings.accept_certificate_warnings,
-                                egui::RichText::new("自动接受远程主机的证书警告").size(LABEL_SIZE),
-                            )
-                            .changed()
+                        if theme::checkbox_with_state(ui, &mut app.data.settings.accept_certificate_warnings, egui::RichText::new("自动接受远程主机的证书警告").size(LABEL_SIZE)).changed()
                         {
                             changed = true;
                         }
@@ -332,12 +322,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.add_space(10.0);
                         ui.separator();
                         ui.add_space(10.0);
-                        if ui
-                            .checkbox(
-                                &mut app.data.settings.audio_playback,
-                                egui::RichText::new("播放远程主机的声音").size(LABEL_SIZE),
-                            )
-                            .changed()
+                        if theme::checkbox_with_state(ui, &mut app.data.settings.audio_playback, egui::RichText::new("播放远程主机的声音").size(LABEL_SIZE)).changed()
                         {
                             changed = true;
                         }
@@ -399,12 +384,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         // 刷新率为「自动」时不限帧，没有帧率可固定：开关留在原处，但不可选。
                         let rate_is_capped = app.data.settings.refresh_rate != RefreshRate::Auto;
                         ui.add_enabled_ui(rate_is_capped, |ui| {
-                            if ui
-                                .checkbox(
-                                    &mut app.data.settings.fixed_frame_rate,
-                                    egui::RichText::new("固定帧率").size(LABEL_SIZE),
-                                )
-                                .changed()
+                            if theme::checkbox_with_state(ui, &mut app.data.settings.fixed_frame_rate, egui::RichText::new("固定帧率").size(LABEL_SIZE)).changed()
                             {
                                 changed = true;
                             }
@@ -420,12 +400,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.add_space(10.0);
                         ui.separator();
                         ui.add_space(10.0);
-                        if ui
-                            .checkbox(
-                                &mut app.data.settings.hardware_acceleration,
-                                egui::RichText::new("硬件加速").size(LABEL_SIZE),
-                            )
-                            .changed()
+                        if theme::checkbox_with_state(ui, &mut app.data.settings.hardware_acceleration, egui::RichText::new("硬件加速").size(LABEL_SIZE)).changed()
                         {
                             changed = true;
                         }
@@ -464,12 +439,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             "遇到这种情况换 Vulkan。改完重启程序生效。"
                         )));
                         ui.add_space(10.0);
-                        if ui
-                            .checkbox(
-                                &mut app.data.settings.low_latency_display,
-                                egui::RichText::new("低延迟显示（关闭垂直同步）").size(LABEL_SIZE),
-                            )
-                            .changed()
+                        if theme::checkbox_with_state(ui, &mut app.data.settings.low_latency_display, egui::RichText::new("低延迟显示（关闭垂直同步）").size(LABEL_SIZE)).changed()
                         {
                             changed = true;
                         }
@@ -482,12 +452,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.add_space(10.0);
                         ui.separator();
                         ui.add_space(10.0);
-                        if ui
-                            .checkbox(
-                                &mut app.data.settings.graphics_pipeline,
-                                egui::RichText::new("图形管线（显卡编码与硬解）").size(LABEL_SIZE),
-                            )
-                            .changed()
+                        if theme::checkbox_with_state(ui, &mut app.data.settings.graphics_pipeline, egui::RichText::new("图形管线（显卡编码与硬解）").size(LABEL_SIZE)).changed()
                         {
                             changed = true;
                         }
@@ -530,15 +495,26 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             "硬解路数上限",
                             "同时最多几路会话用显卡解码（默认 10）；超出的那一路不宣告 AVC，服务端退回 ClearCodec / progressive（由本机软件解码）。改动后重连才生效。",
                             |ui| {
-                                if ui
-                                    .add(egui::Slider::new(
-                                        &mut app.data.settings.hardware_decode_limit,
-                                        1..=32,
-                                    ))
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
+                                // 轨道默认用 widgets.inactive.bg_fill（SURFACE_2），与卡片底色
+                                // 一模一样，整条看不见。这里把它换成 BORDER，并打开已选部分的
+                                // 填充色（selection.bg_fill 默认是 25% 透明的 ACCENT，太淡）。
+                                ui.scope(|ui| {
+                                    let visuals = ui.visuals_mut();
+                                    visuals.widgets.inactive.bg_fill = theme::BORDER;
+                                    visuals.widgets.hovered.bg_fill = theme::BORDER;
+                                    visuals.widgets.active.bg_fill = theme::BORDER;
+                                    visuals.selection.bg_fill = theme::ACCENT.gamma_multiply(0.6);
+                                    visuals.slider_trailing_fill = true;
+                                    if ui
+                                        .add(egui::Slider::new(
+                                            &mut app.data.settings.hardware_decode_limit,
+                                            1..=32,
+                                        ))
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                });
                             },
                         );
                         ui.add_space(8.0);
