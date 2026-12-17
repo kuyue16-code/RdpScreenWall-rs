@@ -309,6 +309,7 @@ fn open(
         frame_size: None,
         timestamp: 0,
         warmup: WARMUP_FRAMES,
+        skip_result: false,
         codec,
         output,
         read_ctx: ReadContext {
@@ -460,6 +461,8 @@ pub(crate) struct MfBackend {
     read_ctx: ReadContext,
     /// 新码流头几帧的预热计数：这几帧里读到一片纯色就整帧丢掉（见 `read_inline`）。
     warmup: u32,
+    /// 刚读回的这一帧要不要静默跳过（`take_skip` 取走即清零）。
+    skip_result: bool,
     /// 设备管理器与显卡设备要活到解码器收摊：解码器内部持有它们的引用。
     _manager: IMFDXGIDeviceManager,
     _device: ID3D11Device,
@@ -1325,12 +1328,20 @@ impl Backend for MfBackend {
             // 连接刚开始的那几帧里，解码器还没吃够参考帧，读出来常常是一整片纯色（实测先是纯红、
             // 再恢复正常）。整帧只有一个颜色的画面没有信息量，丢掉它比让使用者看见一屏红好：
             // 下一帧马上就到。
-            if is_flat(&frame) {
-                debug!("预热帧是一整片纯色，丢掉");
-                return Err("预热帧".to_owned());
+            //
+            // 注意不能把它当作错误发给管线：管线收到错误结果会重置解码器，重置又把预热计数
+            // 清零，纯色帧一直出现就一直重置——0fps、永远红屏。所以只标记「跳过」，
+            // 由解码线程静默丢掉，不打断流。
+            self.skip_result = is_flat(&frame);
+            if self.skip_result {
+                debug!("预热帧是一整片纯色，标记为跳过");
             }
         }
         Ok(frame)
+    }
+
+    fn take_skip(&mut self) -> bool {
+        std::mem::take(&mut self.skip_result)
     }
 
     fn take_readback(&mut self) -> std::time::Duration {

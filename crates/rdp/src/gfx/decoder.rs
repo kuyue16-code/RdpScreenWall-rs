@@ -114,6 +114,13 @@ pub(crate) trait Backend {
     }
     /// 不拆线程时由解码线程直接读。
     fn read_inline(&mut self, pending: Pending) -> Result<RawFrame, String>;
+    /// 刚读回的这一帧要不要静默丢掉（不当作结果发出去，也不当作错误）。
+    ///
+    /// 预热期的纯色帧用这个：把它当错误发给管线会让管线重置解码器，
+    /// 重置又把预热计数清零——纯色帧一直出现就一直重置，永远没有画面。
+    fn take_skip(&mut self) -> bool {
+        false
+    }
     /// 上一次读回花的时间（显卡表面 → 内存 → 拆平面），取走即清零。
     fn take_readback(&mut self) -> Duration {
         Duration::ZERO
@@ -375,12 +382,14 @@ fn run(
                             break;
                         }
                     } else {
-                        let result = backend
+                        let read = backend
                             .read_inline(pending)
                             .map(frame_to_picture)
                             .map_err(DecoderError::msg);
                         timing.record_readback(backend.take_readback());
-                        if results.send((submitted, result)).is_err() {
+                        if backend.take_skip() {
+                            debug!("预热帧静默跳过，不当作结果发给管线");
+                        } else if results.send((submitted, read)).is_err() {
                             debug!("解码结果没人取了，解码线程结束");
                             return;
                         }
@@ -399,12 +408,14 @@ fn run(
                             return;
                         }
                     } else {
-                        let result = backend
+                        let read = backend
                             .read_inline(pending)
                             .map(frame_to_picture)
                             .map_err(DecoderError::msg);
                         timing.record_readback(backend.take_readback());
-                        if results.send((last_generation, result)).is_err() {
+                        if backend.take_skip() {
+                            debug!("预热帧静默跳过，不当作结果发给管线");
+                        } else if results.send((last_generation, read)).is_err() {
                             debug!("解码结果没人取了，解码线程结束");
                             return;
                         }
