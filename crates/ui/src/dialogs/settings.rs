@@ -464,6 +464,22 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             "遇到这种情况换 Vulkan。改完重启程序生效。"
                         )));
                         ui.add_space(10.0);
+                        if ui
+                            .checkbox(
+                                &mut app.data.settings.low_latency_display,
+                                egui::RichText::new("低延迟显示（关闭垂直同步）").size(LABEL_SIZE),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(caption(concat!(
+                            "画面一到就上屏，不再等下一个刷新周期（60Hz 下最多省 16.7ms），",
+                            "同时把界面重绘的合并窗口从 16ms 收到 8ms。代价是可能出现撕裂。",
+                            "改完重启程序生效。"
+                        )));
+                        ui.add_space(10.0);
                         ui.separator();
                         ui.add_space(10.0);
                         if ui

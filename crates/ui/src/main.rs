@@ -105,7 +105,17 @@ fn wgpu_options(hardware_acceleration: bool, backend: wgpu::Backends) -> WgpuCon
             setup.native_adapter_selector = Some(Arc::new(software_adapter));
         }
     }
+    if low_latency_display_at_startup() {
+        // 垂直同步让每次呈现都等到下一个刷新周期：60Hz 下最多白等 16.7ms。
+        // 关掉后画面一到就上屏，代价是可能出现撕裂（设置里可随时关回来）。
+        options.surface.present_mode = wgpu::PresentMode::AutoNoVsync;
+    }
     options
+}
+
+/// 启动那一刻设置里的「低延迟显示」。
+fn low_latency_display_at_startup() -> bool {
+    store::resolve().load().settings.low_latency_display
 }
 
 /// 在系统列出的适配器里挑软件渲染器；一个都没有时说明原因。

@@ -525,6 +525,10 @@ pub struct AppSettings {
     /// 改动后重连才生效。
     #[serde(default, deserialize_with = "de_null_default")]
     pub graphics_codec: GraphicsCodec,
+    /// 低延迟显示：关闭垂直同步，并把界面重绘的合并窗口从 16ms 收到 8ms。
+    /// 画面最多能早一个刷新周期（60Hz 下约 16.7ms）上屏，代价是可能出现撕裂。重启程序生效。
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub low_latency_display: bool,
 }
 
 impl Default for AppSettings {
@@ -552,6 +556,7 @@ impl Default for AppSettings {
             graphics_pipeline: true,
             hardware_decode_limit: default_hardware_decode_limit(),
             graphics_codec: GraphicsCodec::default(),
+            low_latency_display: false,
         }
     }
 }
@@ -738,6 +743,7 @@ mod tests {
             "HardwareAcceleration",
             "HardwareDecodeLimit",
             "LowBandwidthMode",
+            "LowLatencyDisplay",
             "PictureQuality",
             "RefreshRate",
             "RenderBackend",

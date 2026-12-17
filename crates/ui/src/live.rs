@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -35,11 +36,17 @@ use crate::layout::MetricsLevel;
 /// 指标一秒一跳，界面要按同样的节奏醒过来一次。
 const STATS_REPAINT_AFTER: Duration = Duration::from_millis(1_100);
 
-/// 外部重绘请求的合并窗口：一个窗口内来的多次请求只触发一次重绘。
+/// 外部重绘请求的合并窗口（毫秒）：一个窗口内来的多次请求只触发一次重绘。
 ///
-/// 取 16ms（约 60Hz）：比大多数显示器的刷新周期略短，既不会让画面明显变迟，又能把
-/// 多路同屏时每秒几百次的请求压到每秒最多 60 次。
-const REPAINT_MERGE_WINDOW: Duration = Duration::from_millis(16);
+/// 默认 16ms（约 60Hz）：比大多数显示器的刷新周期略短，既不会让画面明显变迟，又能把
+/// 多路同屏时每秒几百次的请求压到每秒最多 60 次。打开「低延迟显示」时收到 8ms：
+/// 画面最多晚半个节拍而不是一个。
+static REPAINT_WINDOW_MS: AtomicU64 = AtomicU64::new(16);
+
+/// 启动时按设置调整合并窗口。
+pub fn set_repaint_window_ms(ms: u64) {
+    REPAINT_WINDOW_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// 上一次外部重绘请求的时刻；用来按 [`REPAINT_MERGE_WINDOW`] 合并请求。
 static LAST_REPAINT: Mutex<Option<Instant>> = Mutex::new(None);
@@ -54,11 +61,13 @@ static LAST_REPAINT: Mutex<Option<Instant>> = Mutex::new(None);
 /// 重绘」，在界面本来就醒着的时候不会额外触发重绘，起不到合并作用。
 fn request_repaint_throttled(ctx: &egui::Context) {
     let now = Instant::now();
+    let window =
+        Duration::from_millis(REPAINT_WINDOW_MS.load(std::sync::atomic::Ordering::Relaxed));
     let mut last = LAST_REPAINT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let due = match *last {
-        Some(at) => now.saturating_duration_since(at) >= REPAINT_MERGE_WINDOW,
+        Some(at) => now.saturating_duration_since(at) >= window,
         None => true,
     };
     if !due {

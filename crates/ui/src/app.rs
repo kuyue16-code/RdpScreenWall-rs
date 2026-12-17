@@ -69,6 +69,12 @@ impl App {
         crate::theme::apply_fonts(&cc.egui_ctx);
         let store = store::resolve();
         let data = store.load();
+        // 低延迟显示：重绘合并窗口从 16ms 收到 8ms（垂直同步那一半在 main.rs 里关）。
+        crate::live::set_repaint_window_ms(if data.settings.low_latency_display {
+            8
+        } else {
+            16
+        });
         let mut app = App {
             data,
             store,
