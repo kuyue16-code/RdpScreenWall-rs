@@ -309,7 +309,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut changed = false;
     // 设置项不少，窗口尽量占满可用高度：小屏时靠滚动，大屏时一屏看全，不必频繁上下拖。
     let viewport_height = ctx.viewport_rect().height();
-    let body_max = (viewport_height - 96.0).max(320.0);
+    // 窗口高度不跟着屏幕拉满：内容少时只占它自己那么高，内容多时最多到 560，再多的靠滚动。
+    let body_max = (viewport_height - 96.0).clamp(320.0, 560.0);
     egui::Window::new("设置")
         .open(&mut open)
         .collapsible(false)
