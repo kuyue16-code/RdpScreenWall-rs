@@ -44,11 +44,10 @@ struct PointerRules {
     secondary: bool,
 }
 
-/// 放大视图里整块画面都是远端的（滚轮也归远端）；右键留给本地的格子菜单，
-/// 否则右键会弹远端自己的系统菜单、本地菜单弹不出来。
+/// 放大视图里整块画面都是远端的。
 const FOCUS_RULES: PointerRules = PointerRules {
     wheel: true,
-    secondary: false,
+    secondary: true,
 };
 
 /// 屏幕墙里只转发移动与左/中/侧键，右键和滚轮留在本地。
@@ -345,19 +344,6 @@ pub fn show_focused(app: &mut App, ui: &mut egui::Ui) {
             if let (Some(desktop), Some(rect)) = (tile.desktop, picture) {
                 forward_pointer(app, &tile.id, rect, desktop, ui.ctx(), FOCUS_RULES);
             }
-            // 放大视图里右键也给本地菜单：远端自己的右键菜单不显示，点了画面应出「返回屏幕墙 / 断开」。
-            // 转发时前面已经给 FOCUS_RULES 把右键放行了，这里要把它挡掉，免得远端也弹一次。
-            response.context_menu(|ui| {
-                if ui.button("返回屏幕墙（Esc）").clicked() {
-                    app.exit_focus();
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("断开").clicked() {
-                    app.disconnect_host(&tile.id);
-                    ui.close();
-                }
-            });
             let inside = picture.is_some_and(|rect| pointer_inside(ui.ctx(), rect));
             note_pointer_picture(app, inside.then_some(tile.id.as_str()));
             request_dynamic_resize(app, &tile, area);
@@ -1210,8 +1196,16 @@ mod tests {
             egui::pos2(150.0, 75.0),
         )];
         assert!(pointer_events(&events, picture(), &viewport(), GRID_RULES).is_empty());
-        // 放大视图里也一样：右键留给本地的格子菜单，不发给远端（否则远端自己的系统菜单会弹出来）。
-        assert!(pointer_events(&events, picture(), &viewport(), FOCUS_RULES).is_empty());
+        assert_eq!(
+            pointer_events(&events, picture(), &viewport(), FOCUS_RULES),
+            vec![
+                PointerEvent::Moved { x: 320, y: 160 },
+                PointerEvent::Button {
+                    button: PointerButton::Right,
+                    pressed: true,
+                },
+            ]
+        );
     }
 
     #[test]
