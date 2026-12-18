@@ -7,6 +7,7 @@ use rdp_wall_rdp::manager::DisconnectOutcome;
 
 use crate::dialogs::bulk::BulkDialog;
 use crate::dialogs::host::HostDialog;
+use crate::dialogs::settings::SettingsTab;
 use crate::focus::FocusState;
 use crate::live::{self, Live};
 
@@ -35,6 +36,8 @@ pub struct App {
     pub pointer_on: Option<String>,
     /// 设置窗口是否打开。
     pub settings_open: bool,
+    /// 设置窗口左侧菜单当前选中的分类。
+    pub settings_tab: SettingsTab,
     /// 键盘当前是否被放大视图的远程画面拿走：由 `wall::show_focused` 每帧写入。
     /// 快捷键在绘制前判定，读到的是上一帧的状态——足够准，且避免了「谁有焦点」
     /// 这种跨模块查询。
@@ -90,6 +93,7 @@ impl App {
             live: Live::new(&cc.egui_ctx),
             pointer_on: None,
             settings_open: false,
+            settings_tab: SettingsTab::default(),
             keys_on_remote: false,
             drop_paste: None,
             rendering: cc
