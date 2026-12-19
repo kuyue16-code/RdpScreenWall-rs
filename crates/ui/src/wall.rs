@@ -40,7 +40,8 @@ const FULL_UV: egui::Rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui:
 struct PointerRules {
     /// 滚轮发给远端还是留给本地。屏幕墙里滚轮是网格自己在翻页，不能抢。
     wheel: bool,
-    /// 右键发给远端还是留给本地。屏幕墙里右键是这一格的菜单，不能抢。
+    /// 右键发给远端还是留给本地。屏幕墙里：画面区右键发给远端（远端的右键菜单），
+    /// 标题栏右键留给本地菜单。
     secondary: bool,
 }
 
@@ -50,10 +51,11 @@ const FOCUS_RULES: PointerRules = PointerRules {
     secondary: true,
 };
 
-/// 屏幕墙里只转发移动与左/中/侧键，右键和滚轮留在本地。
+/// 屏幕墙里：移动与左/中/侧键照旧，右键也转发（画面区右键 → 远端自己的菜单）；
+/// 滚轮仍留在本地翻网格。
 const GRID_RULES: PointerRules = PointerRules {
     wheel: false,
-    secondary: false,
+    secondary: true,
 };
 
 /// 绘制屏幕墙：工具栏 + 可滚动的格子网格（每格一路远程画面）。
@@ -686,12 +688,13 @@ fn tile_widget(
     let selected = app.selected.as_deref() == Some(tile.id.as_str());
     let operated = operating == Some(tile.id.as_str());
     let mut picture: Option<egui::Rect> = None;
+    // 标题栏的矩形：右键菜单只在标题栏上弹（见末尾的 context_menu 条件）。
+    let header = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER_HEIGHT));
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.rect_filled(rect, 6.0, theme::SURFACE);
 
-        let header = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER_HEIGHT));
         let body = egui::Rect::from_min_max(
             egui::pos2(rect.left(), header.bottom() + 1.0),
             rect.right_bottom(),
@@ -917,26 +920,34 @@ fn tile_widget(
         }
     }
 
-    response.context_menu(|ui| {
-        let label = if app.focus.is_focused(&tile.id) {
-            "返回屏幕墙（Esc）"
-        } else {
-            "放大查看（F11）"
-        };
-        if ui.button(label).clicked() {
-            app.toggle_focus(&tile.id);
-            ui.close();
-        }
-        ui.separator();
-        if ui.button("连接（Enter）").clicked() {
-            app.connect_host(&tile.id);
-            ui.close();
-        }
-        if ui.button("断开").clicked() {
-            app.disconnect_host(&tile.id);
-            ui.close();
-        }
-    });
+    // 右键的归属：已选中的格子，画面区右键发给远端（GRID_RULES 放行）——本地菜单只在
+    // 标题栏上弹；没选中的格子照旧整格弹本地菜单。
+    let on_header = ui
+        .ctx()
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| header.contains(pos));
+    if !operated || on_header || response.context_menu_opened() {
+        response.context_menu(|ui| {
+            let label = if app.focus.is_focused(&tile.id) {
+                "返回屏幕墙（Esc）"
+            } else {
+                "放大查看（F11）"
+            };
+            if ui.button(label).clicked() {
+                app.toggle_focus(&tile.id);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("连接（Enter）").clicked() {
+                app.connect_host(&tile.id);
+                ui.close();
+            }
+            if ui.button("断开").clicked() {
+                app.disconnect_host(&tile.id);
+                ui.close();
+            }
+        });
+    }
     pointer_on_picture
 }
 
@@ -1189,13 +1200,23 @@ mod tests {
     }
 
     #[test]
-    fn the_grid_keeps_the_right_click_for_its_own_tile_menu() {
+    fn the_grid_forwards_the_right_click_to_the_remote() {
+        // 屏幕墙格子画面区里的右键发给远端（弹远端自己的菜单）；本地菜单只在标题栏上弹。
         let events = [button_event(
             egui::PointerButton::Secondary,
             true,
             egui::pos2(150.0, 75.0),
         )];
-        assert!(pointer_events(&events, picture(), &viewport(), GRID_RULES).is_empty());
+        assert_eq!(
+            pointer_events(&events, picture(), &viewport(), GRID_RULES),
+            vec![
+                PointerEvent::Moved { x: 320, y: 160 },
+                PointerEvent::Button {
+                    button: PointerButton::Right,
+                    pressed: true,
+                },
+            ]
+        );
         assert_eq!(
             pointer_events(&events, picture(), &viewport(), FOCUS_RULES),
             vec![
