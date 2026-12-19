@@ -1112,13 +1112,46 @@ fn forward_keyboard(app: &mut App, host_id: &str, ctx: &egui::Context) {
 
 /// 「动态分辨率」模式下，放大视图的尺寸变化要通知远端。
 ///
-/// 只有这里会调用它，所以「回到屏幕墙就不改远端分辨率」这条规则是由调用位置保证的。
+/// 除当前放大的主机外，其他**已连接、且也是动态分辨率**的主机也一并改成同一尺寸：
+/// 各路画面保持一样的尺寸后，切回屏幕墙时各格不用再各自缩放一遍。
+/// 「只有放大查看时才改远端分辨率」这条规则仍由调用位置保证（屏幕墙里不调用它）。
 fn request_dynamic_resize(app: &mut App, tile: &Tile, area: egui::Vec2) {
     let Some((width, height)) = layout::resize_target(tile.display_mode, area.x, area.y) else {
         return;
     };
     app.live
         .request_resize(&tile.id, tile.display_mode, width, height);
+    let hosts: Vec<(String, DisplayMode, bool)> = app
+        .data
+        .profiles
+        .iter()
+        .map(|profile| {
+            let connected = matches!(
+                app.live.status(&profile.id),
+                Some(SessionStatus::Connected { .. })
+            );
+            (profile.id.clone(), profile.display_mode, connected)
+        })
+        .collect();
+    let targets = mirror_hosts(&tile.id, &hosts);
+    for host_id in targets {
+        app.live
+            .request_resize(&host_id, DisplayMode::Dynamic, width, height);
+    }
+}
+
+/// 放大某一台主机时，哪些**其他**主机该跟着改成同一个分辨率。
+///
+/// 只有「已连接 + 动态分辨率模式」的才跟：没连上的改了也没人收，连接中的发了会打乱
+/// 它自己的首次协商，其他显示模式（拉伸/滚动条）本来就不改远端分辨率。
+fn mirror_hosts(focus_id: &str, hosts: &[(String, DisplayMode, bool)]) -> Vec<String> {
+    hosts
+        .iter()
+        .filter(|(id, mode, connected)| {
+            id != focus_id && *mode == DisplayMode::Dynamic && *connected
+        })
+        .map(|(id, _, _)| id.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -1158,6 +1191,21 @@ mod tests {
             phase: egui::TouchPhase::Move,
             source: egui::MouseWheelSource::Wheel,
         }
+    }
+
+    #[test]
+    fn only_connected_dynamic_peers_mirror_the_focused_resolution() {
+        let hosts = vec![
+            ("focus".to_owned(), DisplayMode::Dynamic, true),
+            ("peer-dynamic".to_owned(), DisplayMode::Dynamic, true),
+            ("peer-offline".to_owned(), DisplayMode::Dynamic, false),
+            ("peer-fit".to_owned(), DisplayMode::Fit, true),
+            ("peer-scroll".to_owned(), DisplayMode::Scroll, true),
+        ];
+        assert_eq!(
+            mirror_hosts("focus", &hosts),
+            vec!["peer-dynamic".to_owned()]
+        );
     }
 
     #[test]
